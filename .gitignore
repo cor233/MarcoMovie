@@ -3,10 +3,28 @@ private/
 tools/
 dist/
 android/build/
+android-tv/build/
+android-mobile/build/
+lite/build/
+lite/build-candidate/
 android/tests/*classes/
 android/tests/*compile/
-android/tests/lib/
+android-tv/tests/*classes/
+android-tv/tests/*compile/
+android-mobile/tests/*classes/
+android-mobile/tests/*compile/
+android/tests/lib/*
+!android/tests/lib/aosp-json/
+!android/tests/lib/aosp-json/**
+android-tv/tests/lib/*
+!android-tv/tests/lib/aosp-json/
+!android-tv/tests/lib/aosp-json/**
+android-mobile/tests/lib/*
+!android-mobile/tests/lib/aosp-json/
+!android-mobile/tests/lib/aosp-json/**
 android/tests/*results.txt
+android-tv/tests/*results.txt
+android-mobile/tests/*results.txt
 __pycache__/
 *.pyc
 *.apk
@@ -20,6 +38,7 @@ __pycache__/
 local.properties
 *.log
 flutter/packages/catpaw_runtime/ios/Frameworks/
+flutter/packages/python_source_runtime/ios/Frameworks/
 
 native-work/
 native-output/

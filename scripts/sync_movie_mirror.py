@@ -26,6 +26,8 @@ PLATFORM_LIMIT = 300 * 1024 * 1024
 PLATFORMS = (
     ('MarcoMovie-{version}-mobile.apk', 'Android 手机 / 平板版 (64位)', 'Android 6.0+ · 原生 64 位 (arm64-v8a) 与 32 位双架构 · 竖屏触控 UI'),
     ('MarcoMovie-{version}-ios-unsigned.ipa', 'iPhone / iPad 版 (IPA)', 'iOS / iPadOS 14.0+ · 支持巨魔 (TrollStore) 直接安装或自签安装'),
+    ('MarcoMovie-{version}-tvos-appletv-unsigned.ipa', 'Apple TV 版 (IPA)', 'tvOS 16.0+ · Siri Remote 大屏遥控 UI · 支持自签工具或巨魔安装'),
+    ('MarcoMovie-{version}-harmonyos-universal.hap', 'HarmonyOS NEXT 通用版 (HAP)', 'HarmonyOS NEXT API 12+ · 手机 / 平板 / 智慧屏单包自适应 · 需签名后安装'),
     ('MarcoMovie-{version}-windows-setup.exe', 'Windows 安装版 (推荐)', 'Windows 10 / 11 · 64 位安装向导 · 内置运行库与快捷方式，支持后续一键更新'),
     ('MarcoMovie-{version}-windows-x64.zip', 'Windows 绿色版 (ZIP)', 'Windows 10 / 11 · 64 位便携压缩包 · 完整解压后运行 marco_movie.exe'),
     ('MarcoMovie-{version}-macos.zip', 'macOS 版', 'macOS · 解压后拖入“应用程序”；未公证，首次打开请右键选择“打开”'),
@@ -53,7 +55,7 @@ def apk_identity(apk):
         data = z.read(entry)
     if struct.unpack_from('<H', data)[0] != 3:
         raise ValueError('Expected binary Android manifest')
-    strings, values = [], {}
+    strings, values, editions, elements = [], {}, [], []
     offset = 8
     while offset < len(data):
         kind, header, size = struct.unpack_from('<HHI', data, offset)
@@ -82,16 +84,29 @@ def apk_identity(apk):
             start, stride, count = struct.unpack_from('<HHH', data, offset + 24)
             if stride < 20 or 16 + start + stride * count > size:
                 raise ValueError('Invalid attributes')
-            if name in ('manifest', 'uses-sdk'):
+            if name in ('manifest', 'uses-sdk', 'meta-data'):
+                attributes = {}
                 for i in range(count):
                     pos = offset + 16 + start + i * stride
                     _, key, raw, _, _, value_type, value = struct.unpack_from('<IIIHBBI', data, pos)
-                    values[(name, strings[key])] = strings[raw] if raw != 0xffffffff else strings[value] if value_type == 3 else value
+                    attributes[strings[key]] = strings[raw] if raw != 0xffffffff else strings[value] if value_type == 3 else value
+                    values[(name, strings[key])] = attributes[strings[key]]
+                if name == 'meta-data' and elements == ['manifest', 'application'] and attributes.get('name') == 'com.pilipala.marcomovie.EDITION':
+                    editions.append(attributes.get('value'))
+            elements.append(name)
+        elif kind == 0x103:
+            name = strings[struct.unpack_from('<I', data, offset + 20)[0]]
+            if not elements or elements.pop() != name:
+                raise ValueError('Unbalanced Android manifest')
         offset += size
     result = {'package': values[('manifest', 'package')], 'versionName': values[('manifest', 'versionName')],
               'versionCode': int(values[('manifest', 'versionCode')]), 'minSdk': int(values[('uses-sdk', 'minSdkVersion')])}
     if result['package'] != 'com.pilipala.marcomovie' or result['minSdk'] < 23 or result['versionCode'] <= 0:
         raise ValueError('Wrong application identity')
+    if editions:
+        if len(editions) != 1 or editions[0] not in ('tv', 'mobile'):
+            raise ValueError('Invalid application edition')
+        result['edition'] = editions[0]
     return result
 
 
@@ -230,7 +245,7 @@ def sync(output):
     output.mkdir(parents=True, exist_ok=True)
     for name, data in files.items():
         target = output / name
-        if target.exists() and target.suffix in ('.apk', '.zip', '.ipa', '.exe') and target.read_bytes() != data:
+        if target.exists() and target.suffix in ('.apk', '.zip', '.ipa', '.exe', '.hap') and target.read_bytes() != data:
             raise ValueError('Immutable asset already differs')
         target.write_bytes(data)
     feed_path.parent.mkdir(exist_ok=True)

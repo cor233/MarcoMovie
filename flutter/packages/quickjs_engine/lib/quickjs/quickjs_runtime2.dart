@@ -53,7 +53,12 @@ class QuickJsRuntime2 extends JavascriptRuntime {
     this.memoryLimit,
     this.hostPromiseRejectionHandler,
   }) {
-    this.init();
+    try {
+      this.init();
+    } on Object {
+      port.close();
+      rethrow;
+    }
   }
 
   _ensureEngine() {
@@ -133,6 +138,12 @@ class QuickJsRuntime2 extends JavascriptRuntime {
     _ctx = jsNewContext(rt);
   }
 
+  /// Renew the native interrupt deadline before each retained source operation.
+  void setOperationTimeout(Duration budget) {
+    _ensureEngine();
+    jsSetOperationTimeout(_rt!, budget.inMilliseconds.clamp(1, 0x7fffffff));
+  }
+
   /// Free Runtime and Context which can be recreate when evaluate again.
   close() {
     final rt = _rt;
@@ -195,7 +206,9 @@ class QuickJsRuntime2 extends JavascriptRuntime {
 
     if (jsIsException(jsval) != 0) {
       jsFreeValue(ctx, jsval);
-      JSError exception = _parseJSException(ctx);
+      // JavaScript may throw a string, a plain object, or a Python exception.
+      // Preserve that failure instead of replacing it with a Dart cast error.
+      final exception = JSError(_parseJSException(ctx));
       return JsEvalResult(exception.toString(), exception, isError: true);
     }
     final result = _jsToDart(ctx, jsval);
@@ -220,6 +233,9 @@ class QuickJsRuntime2 extends JavascriptRuntime {
       close(); // close engine
     } on JSError catch (e) {
       print(e); // catch reference leak exception
+    } finally {
+      JavascriptRuntime.channelFunctionsRegistered.remove(getEngineInstanceId());
+      localContext.clear();
     }
   }
 

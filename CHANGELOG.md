@@ -1,4 +1,960 @@
+## 2026-12-03 iOS / iPadOS 0.8.0 纯原生 Swift / UIKit 重构、ClearLogo 与净洗刮削、iPad 空间视觉与 iPhone Duo 全姿态及 Apple Silicon Mac 安装兼容（iOS 0.8.0）
+
+- [iOS / iPadOS 0.8.0](docs/releases/ios-v0.8.0.md)
+- **纯原生客户端与全链路剧名净洗 / ClearLogo 修复**：独立 `ios/` 原生 Swift / UIKit + C/ObjC++ 客户端（内置 `CPython`、`QuickJS`、`NodeMobile` 与 `AVPlayer` + `libmpv` 双引擎，保持 `com.pilipala.marcoMovie` 无损覆盖升级）；新增 `CanonicalTitleCleaner` 全链路净洗、修复 TMDB ClearLogo `original -> w500` 直出与 HTTP 400/404 误熔断，并在详情页「换源 ↔ 选集」正中间新增 `SourceResourceTitleBarView` 展示原始未裁剪片源名称并支持复制。
+- **多网盘/脚本源加固、iPad 空间视觉与 iPhone Duo 全姿态适配**：补齐多网盘 Cookie 透传、全格式提取码识别、夸克匿名退避重试、Guard 静态提取器扩展与视频站 `HTTP 412` 自愈；落地 iPadOS 16:9 宽屏 Hero、60/40 分屏小窗与 34pt 胶囊选集，以及 iPhone Duo 合盖外屏/横屏内屏右侧竖直液态玻璃 Dock、书本态折痕避让与帐篷态上下分屏播放；引入 `FranchiseAttributionEngine` 并修复播放器铺满/拉伸全屏解锁。
+- **Apple Silicon（M 系列）Mac `.ipa` 直接安装与运行兼容**：开启 `SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD` 与应用分类声明、弱链接 `OpenGLES`、移除阻塞免费自签/Sideloadly/PlayCover 的受限多播权限、完善嵌套 `.dylib`/`.so` 重签与 `SystemKeychainStore` AES-256-GCM 本地加密保险库降级，并适配 Mac 窗口缩放、方向放开与直控音量。
+
+## 2026-12-03 Android 电视 / 盒子 0.7.2
+
+修复了从电视版设置页或播放器打开「弹幕设置」时应用闪退的问题。[电视端发布说明](docs/releases/android-tv-v0.7.2.md)
+
+## 2026-12-03 Android 电视 / 盒子 0.7.1
+
+补全电视搜索键盘的 A–Z，修复旧搜索设置导致的闪退，以及部分片源报错后详情页自动返回的问题。Android 6 电视的默认硬解播放改用独立视频层，改善 4K 播放兼容性。[电视端发布说明](docs/releases/android-tv-v0.7.1.md)
+
+## 2026-12-03 macOS 0.7.3 修复全屏播放时顶部/底部 HUD 与鼠标指针无法自动隐藏（macOS 0.7.3）
+
+- [macOS 0.7.3](docs/releases/macos-v0.7.3.md)
+- **修复全屏播放 HUD 无法自动隐藏与指针残留**：移除 `MarcoPlayerSurfaceContainerView` 会因全屏布局/隐藏重绘合成虚假唤醒的 `.mouseEnteredAndExited` 跟踪项，新增 `MarcoPlayerHudTracker` 零位移指针抖动过滤与 AppKit 实时坐标自愈校验（`NSWindow.mouseLocationOutsideOfEventStream` + 视口边界测量），收窄顶栏交互悬停热区并关闭隐藏期命中测试，完善全屏切换/窗口焦点/`NSMenu` 嵌套菜单生命周期托管与双屏安全隐藏光标。
+- **修复起播播放态同步缺口**：`MarcoLibmpvEngine` 在 `FILE_LOADED` / `PLAYBACK_RESTART` 主动同步 `pause` 状态、`MarcoMdkEngine` 修正 `load()`/`stop()` 初始 `lastPaused = true`，确保首次起播稳定触发 `controller.isPlaying = true` 并启动 HUD 自动隐藏计时；补充 `macos/test_prepare_macos_runner.py` 回归契约测试。
+
+## 2026-12-03 HarmonyOS NEXT 0.2.0 沉浸式首页、原生悬浮导航与续播
+
+- 首页以全宽剧照、影片透明片名和「播放／继续观看」为中心。手机和平板采用随窗口与折痕布局的悬浮 Dock，智慧屏采用遥控焦点导航。
+- 从历史记录续播时保留原站点和剧集。进入播放保留封面至原生首帧，切换音轨和字幕以播放器回执更新选中状态。
+- 手机和智慧屏可配对 Android 蜘蛛网关，由配对设备运行 Android 专用插件。安装方式和真机验证范围见[鸿蒙 0.2.0 发布说明](docs/releases/harmonyos-v0.2.0.md)。
+
+## 2026-12-03 Apple TV 0.2.0
+
+发现首页改为铺到导航背后的全宽剧照，配合影片透明片名和「继续观看」。遥控器切换推荐、选集和换线时保留影片、集数、进度和返回焦点。本版加入 Android 蜘蛛网关配对，并统一保护海报请求的认证信息和下载大小。[Apple TV 0.2.0 发行说明](docs/releases/appletv-v0.2.0.md)
+
+## 2026-12-03 Android Lite 0.5.12 全类型片源兼容引擎重构与正式版核心特性下放（Android Lite 0.5.12）
+
+- [Android Lite 0.5.12](docs/releases/android-lite-v0.5.12.md)
+- **多协议片源兼容引擎重构**：新增 `LiteSourceEngine` 统一调度 CSP（`type=3` / `LiteCspEngine` + 18 项 API 14 宿主兼容与 `LiteLocalProxy`）、T4（`LiteT4Engine`）、声明式规则源（`LiteDeclarativeEngine`：AppV2 / XBPQ / XYQ / AList / WebDAV）与网页嗅探（`LiteWebSniffer`），加固 `LiteCatalog` 与 `LiteMediaProxy`（PNG 切片 `0x47` 剥离、短路由表、HEAD 修复、无扩展名/BOM/Gzip M3U8 与跨域凭证剥离）。
+- **正式版观影特性下放（保持 API 14 单 DEX）**：下放双风格播放 HUD 与拟物矢量规格徽章（`LiteSpecBadgeView`）、无框透明悬浮直播频道栏与 EPG 节目单/返回焦点驻留（`LiteLiveDrawer` / `LiteLiveEpg`）、内置自动/上限/手动缓存清理（`LiteCacheManager`）、源健康检测（`LiteSourceHealth`）、多订阅与 AList/WebDAV 挂载、片头片尾跳过（`LiteSkipStore`）、倍速/字幕/弹幕、智能切源恢复与手机端管理后台升级。
+
+## 2026-12-02 macOS 0.7.2 原生 MDK Metal 杜比视界色彩修复与非网盘资源播放全链路容灾升级（macOS 0.7.2）
+
+- [macOS 0.7.2](docs/releases/macos-v0.7.2.md)
+- **修复杜比视界偏绿/偏紫（新增原生 `MDK · Metal (杜比视界)` 引擎）**：通过 `MarcoMdkBridge.swift` 与 Universal `mdk.framework`（`0.40.1`）接入 Metal 原生杜比视界渲染管线，支持首帧自动分流与运行期 `colormatrix` 检测无缝接力、异常自动回退 `libmpv` 及播放页 `...` 菜单手动切核。
+- **修复非网盘片源播放失败（“无法播放当前视频”）**：补齐 `libmpv` / `MDK` `allowed_extensions=ALL` / `strict=experimental` / `protocol_whitelist` / `tls_verify=0` 并移除 `multiple_requests=1` 与错误 `probesize=0`，修正 `http-header-fields` 逗号分隔符；为 `LocalMediaLease` 接入 `CmsDohResolver` 与 HTTPS TLS 容错客户端；优化 `DiskBlockCache` 非 Range 流式直传与 `400/403/405/500/501` 块 0 自动降级重试；升级 `HeadlessMediaWebSniffer` 自动播放与 `rules`/`clickScript`/自签名证书支持；新增首帧前代理旁路直连回退（`directPlayUrl`）与 `libmpv → MDK` 二次容灾兜底。
+
+## 2026-12-02 macOS 0.7.1 Retina 原画级横版海报升级、超分默认关闭防卡顿、播放画面卡住修复与艺术字精准核对（macOS 0.7.1）
+
+- [macOS 0.7.1](docs/releases/macos-v0.7.1.md)
+- **Retina 高清横版海报与无损解码升级**：首页巨幕与详情页横版底图升级至 TMDB 原画级 `/t/p/original/`（12 MB 上限 + 6s 超时自动回退 `w1280`）、竖版海报升级至 `w780`，原生 ImageIO 在尺寸允许时启用无损原像素直通解码并提升 Retina 档位（`hero 3840` / `landscape 1920` / `card 800`）；修复豆瓣剧照 `/view/photo/raw/` 触发 `HTTP 403` 改用 `/view/photo/l/`，升级缓存键至 `hd3` 自动替换旧模糊图。
+- **Anime4K 超分默认关闭与防卡顿**：新增 `0.7.1` 一次性升级迁移将旧版已开启超分重置为关闭，修复播放页 HUD 关闭超分未持久化写回 `off` 的问题并将临时开启改为仅当前会话生效，优化 `libmpv` 默认缩放与着色器缓存配置并在超分启用时禁用 `interpolation`。
+- **修复进入播放画面卡住不动（有声无画 / 拖动进度条画面不刷新）**：修复 `CAOpenGLLayer` / `CVDisplayLink` / `libmpv` 渲染循环中 `frameRequestInFlight` 丢失重绘永久卡死、未挂载误吞更新帧、非 VSync/Seek 路径漏调 `mpv_render_context_update`、`CVDisplayLink` 恢复及 SwiftUI 动画包裹视频层等 6 项根因。
+- **艺术字（ClearLogo）精准核对与防错配加固**：短/歧义片名禁用 Bing 兜底，拉黑维基百科/图库/图标域名及通用徽标词，强制卡片标题整词边界+影视线索校验与横向宽字标宽高比（`>= 1.45:1`），TMDB 与 B 站/Bangumi 补齐片名与年份核对并确立官方源绝对优先，升级缓存至 `marco_macos_clearlogos_v3` / `clearlogo_v2` 自动清理历史错配图标。
+
+## 2026-12-02 macOS 0.7.0 纯原生 Spatial Cinema 重构、ClearLogo 与高清横版海报全链路升级及片源兼容性百倍提升（macOS 0.7.0）
+
+- [macOS 0.7.0](docs/releases/macos-v0.7.0.md)
+- **100% 纯原生 SwiftUI + AppKit 界面重构与流畅度升级**：彻底移除界面层 `FlutterView`，适配 Mac 刘海/挖孔与左上角窗口按钮避让，重构无框播放页顶栏与 8 入口专题页、沉浸式大海报详情页及顺滑 Apple TV+ 3D 卡片悬停动效，消除反复弹出系统钥匙串密码框的问题，并新增半虚拟化 macOS GPU RenderBox Metal 安全回退（`MarcoMetalCapabilities.supportsRenderBoxMetal`）。
+- **纯原生透明艺术字 ClearLogo + 16:9 高清横版海报清晰度全链路修复**：对齐 iPhone 体验，首页宽屏巨幕与详情页头图支持 TMDB / 国内直连双通道极速拉取 16:9 高清横版海报与官方透明艺术字 ClearLogo；全面提升 Retina 解码档位（`.card 640` / `.landscape 1280` / `.hero 2560`）、修复低档预览缓存锁死高清升级的缺陷、升级豆瓣/TMDB/主流视频站缩略图 URL 并移除伪放大缩略图路径、提高高清横图验收门槛并阻止低清上传图覆盖官方 1080p/4K 剧照。
+- **片源兼容性百倍提升、10 大网盘全源同步与一键核验清理**：升级 `.guard` XOR 多 DEX 深度静态解包（上限 48 MB、`fill-array-data` / `merge/*` 伴生类 / AES Key-IV）、原生支持 `AppGet` / `QiJi` / `App3Q` 加密与域名池、Guard 插件零死路静态兜底、HTTP 403 浏览器 UA 重试与 10 大网盘 Cookie 全订阅源自动同步；新增片源一键联通性核验（重源 4 并发限流防超时）与失效源一键清理，重构搜索页源栏排版消除重叠。
+
+## 2026-12-02 Android 手机 / 平板 0.7.11
+
+- 横屏返回竖屏小窗续播，精简播放提示，改进网盘账号同步与大量搜索结果的内存占用，并修复插件返回首页时可能闪退的问题。[完整更新说明](docs/releases/android-mobile-v0.7.11.md)
+
+## 2026-11-30 Android 手机 / 平板 0.7.10
+
+- 设置首页新增 TMDB 个人 API 入口。Dock 可隐藏一个主入口，搜索可独立显示或并入四键导航栏。[完整更新说明](docs/releases/android-mobile-v0.7.10.md)
+
+## 2026-11-30 Android 手机 / 平板 0.7.9
+
+- 更新「我的」与追剧日历、小窗详情面板、哔哩哔哩合集登录、网盘账号同步和播放手势。[完整更新说明](docs/releases/android-mobile-v0.7.9.md)
+
+## 2026-11-29 Android 电视 / 盒子 0.6.8 大屏聚焦动效重塑、10 大网盘配置中心与全源同步、首页「未完待续」直达续播及沉浸式海报抗噪平滑升级（Android 电视 / 盒子 0.6.8）
+
+- [Android 电视 / 盒子 0.6.8](docs/releases/android-tv-v0.6.8.md)
+- **全界面统一弹簧平移聚焦动效与精炼大屏交互体系**：引入全局一致的物理弹簧平滑移动焦点框（`TvFocusFrame` / `FocusMotion`）覆盖首页、导航栏、设置页与搜索键盘等全屏交互区域，取消搜索输入框异常抖动并提升移动丝滑感与聚焦层级反馈；新增可开关焦距微音效（`TvFocusSound`）与精简启动/首播引导体验。
+- **10 大网盘一级卡片配置中心、跨全源 Cookie 自动同步与紧凑正方形扫码弹窗**：`AccountPanel` 升级为统一展示夸克、UC、百度、阿里、115、光鸭（PikPak）、迅雷、天翼、移动、123 共 10 大网盘的一级卡片矩阵，清理冗余二级弹窗（旧「更多网盘」及嵌套已登录页）与重复配置卡片；新增 `NetdiskCookieSync` 在扫码授权后自动将有效网盘凭据同步至全部已订阅蜘蛛源；重构 `NetdiskQrBubble` 与 `PluginDialogStyler` 扫码弹窗为紧凑均衡的 1:1 正方形极简外框，修复「光鸭/PikPak」识别误归类。
+- **消除浅色海报背景菱形纹与沉浸式封面平滑交叉切换**：将 `ImmersivePoster` 解码配置由 `RGB_565` 全面升级为 32 位 `Bitmap.Config.ARGB_8888`、移除离屏合成 `Paint.DITHER_FLAG`、设置窗口 `PixelFormat.RGBA_8888` 并对高明度浅色海报自动施加柔光压暗与 `HomeAmbient`（`320×180`）明度收敛；重构 `HeroCoverImageView` 与 `PorterDuff.Mode.ADD` 280ms 线性交叉溶解动画并移除竖图直接填入宽框的残影，实现左右切换丝滑零闪暗与零拉宽残影。
+- **首页「未完待续」双卡直达续播专题、全专题/片库直达详情页与搜索联想优化**：在「近期热剧」左侧新增 **「未完待续」** 并排专题（展示最近最多 2 条观看记录、集数角标与进度条），点击后通过 `CatalogScreen.resumeHistoryPlaybackDirect` 跳过详情页直接拉起全屏续播并保护首页返回栈；拦截电视端 `msearch:` 与豆瓣纯元数据卡片并将首页专题栏、片库剧集点击与 3 阶段跨源自动匹配统一留驻 `TvV17DetailScreen` 剧集详情页，绝不跳转搜索页；修复全局搜索联想词上方留白及线路卡片遮挡输入卡片问题。
+
+## 2026-11-29 Android 手机 / 平板 0.7.8 专项升级与稳定性修复：10 项触控交互重构与 Android 16 底层崩溃修复（Android 手机 / 平板 0.7.8）
+
+- [Android 手机 / 平板 0.7.8](docs/releases/android-mobile-v0.7.8.md)
+- **修复 Android 16（384 MB 堆上限机型）多源/多仓并发下的底层 `SIGABRT` 与 Tombstone 诊断截断**：CPython 改为共享 4 线程有界池并默认注入 `socket`/`requests` 超时与连接池复用，移除 `nativeInit` `setenv()` 竞争并补齐 JNI 异常边界，`lib-dynload/*.so` 只读硬化并剔除冗余 `lib*_chaquopy.so` 桩库，跨仓搜索隔离异构外置 `spider.jar` 并对脚本引擎实施 LRU 回收，`CrashReportStore` 支持 AOSP `tombstone.proto` 完整崩溃线程/消息解码与按帧指纹去重。
+- **播放页字幕卡片、全屏角标拖拽与线性弹幕滑轨**：重构字幕调整为紧凑居中卡片，支持左上角 HUD 浮窗全屏贴边自由移动，弹幕设置固定标题栏并全面启用行数（`1–14`）、字号（`10sp–30sp`）、速度（`0.50x–2.00x`）与不透明度（`0%–100%`）线性滑轨。
+- **多仓同步/一键全搜、双栏搜索网格与交互收纳优化**：搜索页支持勾选多仓并发/全搜及默认左右双栏 `2–4` 列海报网格；首页限宽截断超长源名称并支持专题胶囊长按拖拽排序；多仓管理改用双列紧凑小卡片；片源线路 `...` 改用不覆盖母弹窗的锚定气泡菜单并清理液态玻璃旧弹窗回退路径；二级设置增加可折叠进阶分组缓解文字密集。
+
+## 2026-11-28 Android 电视 / 盒子 0.6.7 稳定性、倍速拉流、局域网扫码配置与搜索体验全面修复（Android 电视 / 盒子 0.6.7）
+
+- [Android 电视 / 盒子 0.6.7](docs/releases/android-tv-v0.6.7.md)
+- **修复 Android 6.0 (API 23) 等老机型进详情页/首页偶发 `libRScpp.so` 崩溃**：新增 `UiCompat.setShadowLayer`，在 API 23 及以下自动禁用 `TextView` RenderScript 阴影模糊并将高版本模糊半径钳制在 `25px` 以内。
+- **修复电视播放倍速卡顿与本地代理拉流限速 ~1 MB/s**：升级 `DecoderRenderersFactory` `getCodecOperatingRateV23` 倍速工况率声明、倍速期间自动退出硬解隧道模式与 `MpvPlayer` `framedrop=vo` 音调保护；同步改造 `MediaDiskCache` / `HlsStreamProxy` 为 `OkHttp` 连接池 64 KiB 连续流式直传与异步落盘，`LocalProxy` 启用 `TCP_NODELAY` 与 256 KiB 发送缓冲，消除倍速与大文件代理卡顿。
+- **修复海信 9655 等电视播放 4K/蓝光原盘 `SystemPlayer` `-38` 崩溃与无法回退**：`SystemPlayer` 全链路保护 `MediaPlayer.getTrackInfo` / `getSelectedTrack` / `setPlaybackParams` 等原生异常，蓝光原盘容器（`.iso` / `.bdmv` / `.m2ts`）与系统播放器异常自动无缝回退内置 Media3 解码内核。
+- **修复电视端坚果云 WebDAV 同步报 `HTTP 409 读取失败` 与非 ASCII 路径问题**：支持初始 `GET` 返回 `409` 时先递归创建父目录并重试/视为空库完成首次同步，并统一进行 URL ASCII 百分号归一化编码。
+- **修复蜘蛛「网页配置」手机扫码被拒绝、电视误自开网页与横向 Cookie 输入框无法扫码**：新增仅限时限网盘/配置 `/proxy` 白名单路由的局域网桥接 `TvLanConfigBridge`（保持 `LocalProxy` 严格仅限本机回环），拦截电视自身 `ACTION_VIEW` 与结构化网页配置动作转为本机局域网二维码供手机浏览器打开；补齐横向布局 `EditText`（如 Cookie/授权弹窗）右侧扫码输入按钮。
+- **修复全局搜索焦点乱跳/丢失、低内存电视卡顿无响应与新增按分组搜索**：搜索流式返回期间不再抢夺用户移至顶部来源筛选栏的焦点，优化 `DPAD_UP/DOWN` 焦点归位、`scheduleRender` 防抖、全部计数排序缓存与 `PluginDialogStyler` 预绘制节流；右上角新增「全部分组 / 指定分组」搜索过滤。
+- **优化软件更新下载回退速度与详情页默认偏好源/默认线路**：放大更新下载读写缓冲（128 KiB）与加快首源无进展快速切源；支持按名称变体与网盘家族匹配默认播放线路并支持弹窗切换后即时重绘定位，优选偏好站源在精选直达时排首位。
+
+## 2026-11-28 Android 手机 / 平板 0.7.7 专项修复：平板去沉浸顶栏遮挡与滚动跳位修复、代理流式拉流提速与剧集高清海报升级（Android 手机 / 平板 0.7.7）
+
+- [Android 手机 / 平板 0.7.7](docs/releases/android-mobile-v0.7.7.md)
+- **修复平板/手机关闭首页沉浸式海报后顶栏悬空遮挡与滚动跳位**：`MobileHomePage` 在关闭沉浸式巨幅海报时使 `floatingTopBar` 随滚动 `1:1` 平滑上移收起并离屏隐藏，同步修复首组精选顶距、焦点拦截与异步刷新后滚动位置恢复。
+- **修复本地代理直链与 HLS 拉流限速 ~1 MB/s**：`MediaDiskCache` 与 `HlsStreamProxy` 改造为复用 `OkHttp` 连接池的单连接 64 KiB 连续流式直传、异步有界缓存落盘、`RequestScope` 即时取消及 `LocalProxy` `TCP_NODELAY` / 256 KiB 发送缓冲，显著提升大体积视频吞吐。
+- **修复剧集详情页部分海报模糊问题**：`MobileDetailScreen` 新增海报分辨率单调门控防止低清缩略图覆盖高清图，`ImageLoader` 扩展腾讯/爱奇艺/芒果 CDN 原图升格与 `.webp` / 豆瓣镜像回退，`SeasonParser` 与 `ImmersivePoster` 增加季名/版本后缀剥离回退及百科竖图兜底。
+
+## 2026-11-28 全端联合修复与功能升级：Android 手机 0.7.6、Android 电视 0.6.6、iOS 0.7.13、Windows 0.7.6、macOS 0.6.3、Apple TV 0.1.4、HarmonyOS NEXT 0.1.4（多仓搜索无遗漏、折叠屏半折悬停分屏播放、电视端单一确认退出与选集卡规格对齐、「聚剧|四盘」历史直连与背景防菱形纹）
+
+- **Android 手机与电视端修复多仓全局搜索大量线路显示「未完成」问题**：升级手机端 `MobileSearchPage` 与两端 `SearchCoordinator` 双通道阻塞治理调度，HTTP / Emby / Alist 与原生蜘蛛通道隔离运行，原生通道上限提升并按实际可用空闲线程精确派发（不向阻塞队列超额堆积），同时根据 `400+` 多仓来源数自适应拓展搜索全局超时预算（最高 `360s`），彻底解决搜索未完即大批挂为「未完成」的问题。
+- **Android 手机 0.7.6 新增折叠屏半折悬停 HUD 与画面分离模式并整合全端兼容升级**：[Android 手机 / 平板 0.7.6](docs/releases/android-mobile-v0.7.6.md) 新增 `FoldableTabletopController`，在横向半折悬停态自动开启上下分屏观影模式（`[68°, 142°]` / `[55°, 155°]` 防抖迟滞）：上半区独立呈现视频、弹幕、字幕与轻触顶栏，下半区切换为 `#FF0A0C10` 深邃哑光常驻触控台（返回/锁屏/弹幕/倍速/音效/双行线路画质/选集/字幕/更多/进度条/播放/下一集），支持设置页与播放「更多」面板开关；同步包含结构化 Emby 连接与编辑、局域网投屏媒体中继 `LanCastMediaRelay`、右上角状态定位、底栏按钮自定义及 WebDAV 修复。
+- **全 7 端修复「聚剧|四盘」等聚合盘搜源历史记录无法直接续播问题**：修复部分蜘蛛详情返回 `"0"`/`"1"` 占位 `vod_id` 覆盖真实标识及仅搜索/内联选集源重启后 `/api/detail` 失效导致点击历史记录被迫重新搜索的问题；在 Android 手机、Android 电视、iOS / Windows / HarmonyOS（Flutter）、macOS 与 Apple TV（tvOS）全链路增加占位 ID 保护、清晰分享标识留存、同站静默重搜合并内联选集与历史条目原地键迁移，保留断点直连续播体验。（Android Lite API 14 因不运行 `type=3` `csp_` 插件未受影响，保持 `0.5.11` 不变。）
+- **Android 电视 / 盒子 0.6.6（承接 0.6.5 背景菱形纹修复）**：全面关闭 `MainActivity.row()`、`DanmuSettingsPanel` 与 `DetailScreen` 剧集卡横向行的 `baselineAligned`，引入 `EqualHeightEpisodeRow` 在 `onMeasure` 与 `onLayout` 强制对齐同排选集小卡片上下边界，精简 `TvSeriesScraper` 冗长点号并清晰呈现 `4K · 杜比 · HDR · DD+ · 18.5GB` 等画质与容量信息；将退出弹窗 `confirmExitApp()` 精简为单个默认聚焦的「确认退出」按钮；统一全局搜索结果网格为等宽 `2:3` 竖版海报卡片并移除「全部」省略号；完整保留 `0.6.5` `HomeAmbient` 32 位 `ARGB_8888` 柔光背景；修复播放页右上角进度时间开关、配置中心网盘弹窗越界与聚焦、倍速单剧连播保活回首页重置，以及小米电视 3s（Android 6.0.1 API 23）选剧闪退问题。
+- **Flutter 各端 Emby / 导入页优化**：Flutter 端新增 Emby 空白 `Views` 回退「全部媒体」与 `AddResourceLibraryView` 按钮/错误提示浅深色自适应对比度。
+
+## 2026-11-28 iOS / iPadOS 0.7.12 结构化 Emby 连接与编辑/4K STRM 兼容、局域网扫码直绑 WebDAV、AI 口令持久保存、纯净 Codex 模型列表与 AI 在线弹幕匹配（iOS / iPadOS 0.7.12）
+
+- [iOS / iPadOS 0.7.12](docs/releases/ios-v0.7.12.md)
+- **结构化 Emby 连接与编辑表单及 4K / HTTP 兼容升级**：iOS `连接 Emby 媒体库` 与 `订阅管理 → 编辑 Emby` 新增名称、是否允许云端同步开关、HTTPS 开关（默认 `HTTP / 8096`）、服务器地址、选填路径、端口号、用户名及可切换明文/密文的密码输入；支持 `/emby` 404/405 自动回退裸根路径、同源/升维重定向、标准 `X-Emby-Authorization` 请求头、HTTPS 错连 HTTP 端口中文探测提示、HEVC/AV1/多音轨 4K `DirectPlay`、跨源 `.strm` 播放隔离与 WebDAV / 局域网 `emby_accounts` 双向同步控制。
+- **局域网扫码直绑 WebDAV**：集成 `marco-bind-box-v1` 加密配对与 iOS 原生 `AVCaptureSession` 二维码扫描/剪贴板兜底绑定，一键完成 WebDAV 配置同步与双向合并。
+- **AI 实验室口令钥匙串持久化、模型列表净化与联网弹幕匹配**：解锁后的 `MMAILAB1` 口令自动写入本机 Keychain 重启免重复输入；过滤失效后缀模型解决 Codex `HTTP 400` 并支持自愈回退；新增 `AiDanmuMatcher` 联网检索匹配 B 站 / 弹弹play 在线弹幕并写入播放缓存。
+
+## 2026-11-28 Android 电视 / 盒子 0.6.5 修复首页大屏背景噪点菱形纹（Android 电视 / 盒子 0.6.5）
+
+- [Android 电视 / 盒子 0.6.5](docs/releases/android-tv-v0.6.5.md)
+- **修复电视端背景出现菱形网格纹问题**：将 `HomeAmbient` 缓存背景位图由 16 位 `RGB_565` 恢复为 32 位 `ARGB_8888`（保留双缓冲零 GC 复用并先擦除底色），彻底消除低色深渐变的有序抖动矩阵在大屏拉伸放大时产生的明显菱形纹，恢复纯净平滑的影院级柔光渐变。
+
+## 2026-11-28 Android 电视 / 盒子 0.6.4、Android 手机 / 平板 0.7.4、Windows 0.7.5、macOS 0.6.2、Apple TV 0.1.3、HarmonyOS NEXT 0.1.3 与 Android Lite 0.5.11 全端局域网扫码直绑 WebDAV 与 Emby 连接/4K 直连兼容升级，以及电视端与 macOS 专项修复
+
+- **全端局域网扫码直绑 WebDAV（Android TV / 手机 / Windows / macOS / Apple TV / 鸿蒙 / 精简版）**：新增 `marco-bind-box-v1`（HMAC-SHA256 CTR + Encrypt-then-MAC）端到端加密通道与 `/bind` 协议；电视端与桌面端开启二维码即可直接扫码双向绑定 WebDAV 服务器、账号、加密密码及同步选项并立即执行双向合并；Android 手机端与 HarmonyOS NEXT 端新增应用内相机扫码（支持相册识别与剪贴板兜底），同时完全保留既有人工 URL 双向同步向后兼容。
+- **全端 Emby / Jellyfin 连接表单、路径兼容与 4K DirectPlay 修复**：连接弹窗协议默认切换为 `HTTP（8096）` 并支持 HTTPS 切换、选填端口/路径/名称与裸域名直填（兼容粘贴 `/web/` 完整网址）；登录新增 `/emby` 与根路径 `/` 自动回退、同源及 HTTP→HTTPS 安全重定向、标准 `X-Emby-Authorization` 请求头与 TLS 握手失败无凭据探测明确引导；`PlaybackInfo` 默认放行 HEVC / AV1 / 多音轨 4K `DirectPlay`。
+- **Android 电视 / 盒子 0.6.4 流畅度与源码兼容性修复**：
+  - 修复多仓导入时部分多仓子线路及自定义分组丢失问题，增强常见 JS / `.py` / CatVod 模块及本地代理兼容性。
+  - 优化首页加载、全局搜索并发与超时预算，修复高画质/臻彩剧集海报加载失败，消除首页大图海报快速切换时的卡顿延迟并精简主链路冗余调度。
+  - 新增播放器 `45 分钟` 定时关闭预设、工具栏快捷开关、实时倒计时悬浮胶囊与到期安全退出。
+  - 优化剧集刮削分词与年份标题保留，降低无关联名误匹配与漏集概率。
+  - 优化盘搜与网盘聚合体验：播放页新增「手动搜索弹幕」并记忆绑定分集 ID；全局搜索为网盘资源提供宽卡片完整文件名与画质/码率标签展示；修复同片名二次搜索无结果及历史记录重开提示「原源已失效」问题（支持自动刷新详情地址重试）。
+- **macOS 0.6.2 与 Apple TV 0.1.3 同步合入**：macOS 合入 `CVDisplayLink` 帧同步、4K 臻彩分类识别与网盘优化、Finder 本地导入/窗口记忆、起播阶段测速、无感订阅更新与有界下一集预缓冲；Apple TV 完整合入 19 项播放器控制、6 路流式网盘 Range 代理、焦点恢复与 Swift 模拟器验证架构并升级至 `0.1.3`。
+
+## 2026-11-28 Android 手机 / 平板 0.7.3 三端统一 `MMAILAB1` Ed25519 口令门禁「AI 观影实验室」、默认网盘优先级排序与四向悬浮 Dock、跨站/Windows 双向精准续播、详情页手选同步与离线缓存媒体指纹加固（Android 手机 / 平板 0.7.3）
+
+- [Android 手机 / 平板 0.7.3](docs/releases/android-mobile-v0.7.3.md)
+- **三端统一 `MMAILAB1` Ed25519 离线口令门禁「AI 观影实验室」**：对齐 Windows / iOS 同一套 RFC 8032 Ed25519 离线口令规范（多平台掩码、`shared`、`exp_oauth`、`min_vc` 与过期自动重锁），未解锁隐藏明细能力并全链路拦截未授权推理；支持 BYOK 自备 API 与实验性 PKCE OAuth 双鉴权，隐私空间硬性阻断，并配套加密离线 HTML 发码器。
+- **默认网盘优先级排序、个人媒体库、4K 拖动与四向可定制 Dock**：新增可视化默认网盘排序面板并应用于默认播放线路；补齐个人网盘/文件夹浏览、4K 拖动响应、Android 16 Media3 ABR 轨解析与自动弹幕同步；平板与折叠屏支持顶/底/左/右四向自定义悬浮 Dock。
+- **跨站精准续播、Windows 稳定标识互通与仅订阅无损同步**：`HistoryResumeMatcher` 优先核验集名/线路名/片名季集身份再应用同盘偏好，同站原盘消失（剧集与单集电影）或候选无法辨季时不误切盘、不串季；对齐 Dart / Java 路径与查询归一化（空格、字面加号、编码路径与同名文件）实现 Windows `0.7.3+` ↔ Android 双向续播完整保留 `episodeMediaId`，并修复仅订阅同步无损合并。
+- **详情页手选同步、线路管理与离线缓存查询指纹加固**：竖屏直点剧集卡、分季迟到返回及线路置顶/移动/隐藏按稳定 `lineId` 同步主按钮与分页，隐藏当前线路后保持「待重选」且打开离线缓存默认勾选 `0` 集；详情页传递确切剧集对象/媒体身份给下载选择器，`DownloadManager` 支持同名异源区分、旧 4 段键迁移、同键多值保序及七牛 `e` + `token` 授权参数剥离（保留无凭证 `e=1` / `e=2` 分集区分）。
+- **每次更新后官方渠道防伪与自愿赞助提示**：升级后首次正常启动温和展示一次永久免费防伪提醒、唯一官网渠道（`marcotv.wlj9919.top`）与自愿赞助入口，补齐腾讯视频号社媒标识。
+
+## 2026-11-27 iOS / iPadOS 0.7.11 默认网盘排序与首屏海报提速、4K 杜比视界偏绿慢放修复、播放 HUD 自定义与专属 AI 气泡入口、实时字幕翻译与三态轨道抑制、AI 用量/余额/额度统计及五轮隐私与离线加固（iOS / iPadOS 0.7.11）
+
+- [iOS / iPadOS 0.7.11](docs/releases/ios-v0.7.11.md)
+- **默认网盘优先级排序、更新必弹与首页首屏海报提速**：将「切换盘序」升级为可手动拖拽排序与启停的默认网盘来源优先级设置；修复覆盖升级后未弹出更新欢迎提示的问题；优化首页首屏海报调度与缓存命中以减少进入主页时的空白等待。
+- **4K 杜比视界偏绿慢放修复、三内核切换治理与精准续播**：优化 iOS 端 4K 杜比视界色彩色调映射与三内核（`AVPlayer` / `MPV` / `MDK`）切换释放与续播衔接；推荐换线先跨全部可播线路核验唯一稳定媒体标识再回退，防止同名异片串进度；电影多来源版本不再误拆分为多集。
+- **播放页自定义工具栏、加高「更多」气泡与右侧对称 AI 助手入口**：播放页工具栏支持自定义排序与增删且默认关闭弹幕，加高原生「更多」气泡面板展示 `4` 项设置，右侧新增与锁屏按钮对称的专属「AI 助手」气泡菜单。
+- **AI 字幕实机显示修复、能力聚焦与用量/余额/订阅额度统计**：修复 AI 实时字幕翻译不显示问题，升级 `AVPlayer` 原生字幕轨道三态识别（`text` / `bitmap` / `unknown`）避免未知与图像轨道误隐；精简低效功能并新增用量详情页、个人 API 余额查询、订阅账号 5 小时/周额度展示与完整模型目录拉取（按服务和凭据隔离目录缓存）。
+- **五轮独立复审隐私隔离与离线下载身份加固**：私密会话隐藏全部 AI 入口并在模型/余额/额度/OAuth 刷新/重定向与推理出站前实时复核隐私状态与口令权限；私密海报与收藏动效全链路隔离至私密内存分区且不查公共元数据；离线下载改用每轮共享索引并统一列表与连播队列的原始来源分组键，兼顾改接口合组与私密来源防泄漏。
+
+## 2026-11-27 Android 电视 / 盒子 0.6.3 Apple TV 风格全局搜索升级、分页保焦与多源预算治理、受保护音轨解码回退、网盘过期续播重解、历史页/200 源弹窗流畅度优化及官方防伪二维码提示（Android 电视 / 盒子 0.6.3）
+
+- [Android 电视 / 盒子 0.6.3](docs/releases/android-tv-v0.6.3.md)
+- **Apple TV 风格全局搜索升级、分页保焦与多源预算治理**：新增热搜与最近搜索发现空态并过滤空白/全角空格零请求；全链路贯通「来源 + 影片」二元身份去重以消除含冒号源键（如 `film` 与 `film:hk`）漏片与误回收；分离首批展示与总量上限防止首屏无关页丢弃后页命中；在 24→36+ 分页、慢源迟到与 900 条满额回收时稳住焦点与滚动偏移并支持详情返回原卡，规范 1080p / 720p / 1.3× 字体排版与单 View 海报渲染。
+- **遥控器历史页、200 源切换弹窗与海报墙流畅度优化**：优化历史页冷/热打开与返回帧耗、200 源弹窗快速定位与连续移焦响应，以及多源切换后的首页焦点锚点恢复与本地存储隔离。
+- **音频解码回退、网盘续播重解与长压稳定性修复**：受保护/加密音轨保留可用平台解码器并维持小米设备明文 AC-3 / E-AC-3 软解与 AAC 原选路；修复网盘代理 `HTTP 410` 过期链接重解续播与同线分季改名/移除守卫（不误跳扫码线）；治理 40 轮高频切源/换集线程泄漏（零 `pthread_create` OOM）。
+- **首次启动官方防伪声明与联系/赞助离线二维码入口**：温和展示永久免费防伪提示与唯一官网渠道（`marcotv.wlj9919.top`），设置页与更新页新增官方交流群与自愿赞助离线二维码。
+
+## 2026-11-27 iOS / iPadOS 0.7.10 三端统一 `MMAILAB1` Ed25519 口令门禁与「AI 观影实验室」五大场景、更新防骗与赞助提示、Dock 朝上气泡与扩充菜单、播放 HUD 收纳、流光开屏动画、iPad 桌面冷启动黑屏修复及中文路径订阅兼容（iOS / iPadOS 0.7.10）
+
+- [iOS / iPadOS 0.7.10](docs/releases/ios-v0.7.10.md)
+- **三端统一 `MMAILAB1` Ed25519 离线口令门禁与「AI 观影实验室」五大核心场景**：对齐 Windows / Android 移动端唯一正式公钥与跨端载荷协议（支持 `all`、`ios,android` 等多平台组合、`shared`、`exp_oauth`、`min_vc` 与过期自动重锁，未解锁仅显示单行口令入口并全链路拦截未授权调用，支持剪贴板提取口令与【Marco交流区】跳转）；上线个人 API + 实验性 GPT 订阅 PKCE 双鉴权、`/models` 在线模型拉取，以及 AI 双语字幕工坊、零剧透剧集伴侣、多源画质优选与网盘选集整理、心情策展找片、脱敏排障医生与自定义提示词技能。
+- **更新后首次启动防骗与赞助弹窗及设置「支持开发者」卡片**：每次版本升级后首次进入温和展示一次永久免费防骗声明、唯一官网更新渠道（`marcotv.wlj9919.top`）与自愿赞助入口（直达 `https://marcotv.wlj9919.top/movie/#donate`），并在「设置 → 关于与更新」新增支持开发者卡片。
+- **Dock 朝上弹泡与四栏快捷菜单扩充、播放 HUD 精简与加高「更多」面板**：修复 Dock 长按气泡遮挡底栏问题并扩充主页/直播/片库/设置四栏快捷操作；将播放底栏响度/音轨/内核等低频项收入「更多」面板并将面板纵向高度提升至 `78%` 屏高（上限 `560pt`）。
+- **无方框透明丝带开屏融接动画、iPad 桌面冷启动黑屏修复与中文路径订阅解析**：重做无底框透明金属丝带 `M` 开屏过渡动画；移除 iOS 启动入口跨端通道等待并补齐 `UIScene` 激活首帧唤醒以根治 iPad 主屏幕图标冷启动黑屏；修复含中文路径段的订阅源 URL 百分号编码归一化解析。
+
+## 2026-11-27 Windows x64 0.7.4 AI 实验室跨端统一 Ed25519 口令协议对齐升级（Windows 0.7.4）
+
+- [Windows 0.7.4](docs/releases/windows-v0.7.4.md)
+- **三端统一 `MMAILAB1` Ed25519 离线口令协议对齐**：与 Android 移动端、iOS 完全对齐同一套公钥与跨端载荷规范，补齐 `shared`、`exp_oauth`、`min_vc` 与随机 `n` nonce 字段解析（并在 Windows AI 实验室状态条展示），升级 `matchesPlatform` 支持多平台逗号/分号组合列表（如 `windows,ios`、`android,windows`）及跨端别名归一化（`android-mobile`/`mobile`、`win`/`pc`、`iphone`/`ipad`），将 `AiLabPasscodeStore` 改为动态识别运行平台并保留既有解锁记录无缝兼容；同步升级 `scripts/sign_manifest.py` 支持 `--plat` / `--shared` / `--exp-oauth` / `--min-vc`。
+
+## 2026-11-26 Windows x64 0.7.3 更新后捐赠与防骗提示、「继续观看」竖屏海报墙及 Ed25519 离线口令门禁「AI 实验室」（Windows 0.7.3）
+
+- [Windows 0.7.3](docs/releases/windows-v0.7.3.md)
+- **每次更新后启动的官方渠道、防骗与捐赠支持弹窗**：每次覆盖升级至新版本（按 `version+build` 本机记录）后温和展示一次感谢说明、永久免费防售卖/「激活码」防骗提醒及唯一官方更新渠道（`marcotv.wlj9919.top`），提供直达官网捐赠区（`https://marcotv.wlj9919.top/movie/#donate`）按钮与无倒计时「进入应用」按钮，含打开/复制/手动选取三重兜底；隐私空间与异常恢复期静默，新装与首次声明自动去重；设置页「联系反馈与官方交流」同步新增「捐赠支持作者」入口。
+- **「我的 → 继续观看」升级为 2:3 竖屏影院海报墙**：采用 3–6 列响应式 `2:3` 竖屏海报卡片与虚拟滚动，叠加底部渐变蒙层、剧集胶囊、播放进度条、精确 `mm:ss` / `h:mm:ss` 进度副标题，支持快捷删除、右键菜单（「继续播放」/「删除记录」）与 3 秒撤销恢复。
+- **Windows 设置新增 Ed25519 离线口令门禁「AI 实验室」（一期四项能力与 OpenMinis 风格合规多服务商接入）**：默认锁定，通过全平台统一 `MMAILAB1` Ed25519 离线签名口令纯本机验签解锁（`scripts/sign_manifest.py issue-ai-lab-token`，每次冷启动重新验签防篡改，支持随时重新锁定）；支持 OpenRouter 官方 PKCE 浏览器回环一键授权、GitHub Copilot 官方 RFC 8628 设备码登录与短期会话令牌续期、本机 Ollama / LM Studio 免 Key 自动发现、多服务商 BYOK 实例热切与 `/v1/models` 自动拉取、双档模型路由、Windows 加密凭据存储与日志脱敏、隐私空间硬性阻断及严格防 URL 输出校验，上线搜索「AI 找片」、「我的」页「AI 为你挑片」与详情页「AI 净化选集」。
+
+## 2026-11-26 Windows x64 0.7.2 专项稳定性与体验升级：根治正常关闭崩溃（`0xc0000005`）、修复 MPV 人声增强无声与快速换集恢复/选轨竞态、补齐 MDK 销毁纹理门禁及应用内更新/窗口记忆/跨线保进度（Windows 0.7.2）
+
+- [Windows 0.7.2](docs/releases/windows-v0.7.2.md)
+- **根治 Windows 正常关闭时进程崩溃（`0xc0000005`）与退出生命周期收敛**：统一直接退出与托盘退出的单次幂等入口，在原生窗口拆除前阻断 Flutter 消息转发与销毁子窗口同步重入（含 `WM_DESTROY` / `WM_FONTCHANGE`），确保 `flutter_controller_`、通道与 `window` 在 `CoUninitialize()` 前于 UI 线程按序释放；限定 Windows 预退出钩子与原生销毁标记不污染 macOS / Linux 关闭路径；完整保留「直接退出」与「关闭到托盘 → 恢复 → 退出」两种关闭语义。
+- **修复 MPV 人声增强无声及快速换集滤镜恢复/音轨竞态**：将轻度 / 标准 / 影院人声三档切换为内置 `libmpv-2.dll` 原生支持的 `lavfi=[equalizer=...]` 参数均衡链（旧 `cinemaVocal` 配置冷启动直接有声，立体声与 5.1 声道均稳定输出）；滤镜故障自动恢复原声按播放器实例、媒体会话与任务身份隔离，并绑定音轨事件订阅到当前媒体会话以丢弃旧集迟到选轨事件、保留当前集手选评论轨。
+- **消除 MDK 换集延迟释放纹理跨过窗口销毁的竞态与启动回退加固**：在同一次 `updateTexture` 的 `ReleaseRT` 与 `CreateRT` 之间加入取消与原生销毁门禁（销毁后新增 `CreateRT = 0`，正常换集仍可创建新纹理），完善 MDK 错误流监听与保留断点自动回退 MPV（不覆写用户默认 MDK 设置）。
+- **桌面端官方声明、应用内双形态更新、多屏窗口记忆与性能体验优化**：上线首次启动官方防伪声明与设置页联系反馈入口、`WindowsUpdateSheet`（自动区分 Inno Setup 安装版 / 便携版并校对 SHA-256、防降级）、多屏安全窗口位置/尺寸记忆、跨线路同集识别保进度、直播小窗展开继承频道与备用路线、多源聚合与播中换源，以及 `DownloadService` 异步非阻塞冷启动与「我的」页虚拟滚动优化。
+
+## 2026-11-26 iOS / iPadOS 0.7.9 体验重塑、AI 助手一期与 iOS 27 发热深度治理：无框四列资源库与 Apple 风格图标、Dock 原位弹泡与切页同步、历史海报墙、剧集收纳与多连接高速下载、设置零重复重构、自备 API 的 AI 找片/文件名净化、iPhone 17 Pro Max（iOS 27.0）发热根治及 5 屏功能引导（iOS / iPadOS 0.7.9）
+
+- [iOS / iPadOS 0.7.9](docs/releases/ios-v0.7.9.md)
+- **「添加资源库」无框四列排版与 13 枚 Apple 超椭圆图标**：去除每个图标下方的外框卡片与描边，改为 iPhone 一行 4 个（宽屏 5 列 / iPad 6 列）的纯图标优先对称布局，采用连续超椭圆（$n=5$）光感渐变重新设计全部 13 枚资源库图标。
+- **底部 Dock 长按原位弹泡与切页选中态同步**：iOS 17.4+ 改用瞬态原位菜单锚点直接弹出液态气泡，长按按钮不再悬浮抬起（旧版与 Flutter 回退路径同步取消缩放抬起）；通过长按气泡切换页面后 Dock 选中标签自动同步更新。
+- **观看历史海报墙、剧集下载自动收纳与多连接并发提速**：「片库 → 历史」改为带进度条的 2:3 海报墙，支持长按弹出 `继续播放` / `删除记录` 菜单与 3 秒撤销；离线下载自动将同一部剧收纳为可展开卡片（展示总进度、`已完成 X/Y 集`、合并网速与整剧暂停/继续/删除），底层升级 6 路 HLS 分片并发、`1200ms` 合并落盘、后台 `Isolate` AES-128 解密与 `>= 16 MB` 直链 4 连接 HTTP `206` 分段并发下载。
+- **设置页 5 大分组零重复重构与自备 API「AI 助手」（第一阶段）**：设置页收敛为 `内容与来源 / 播放 / 外观与主页 / 数据与存储 / 通用` 16 个唯一入口，彻底清除同功能重复入口；在「设置 → 通用 → AI 助手」上线纯用户自备 API 能力（默认空地址、Keychain 本地保存密钥、隐私空间硬阻断、缓存与月度配额），首批提供全局搜索「AI 找片」（自然语言搜自有片源）与网盘/目录脏文件名后台智能净化。
+- **治理 iPhone 17 Pro Max（iOS 27.0）发热与重做 5 屏新手引导**：修正 iOS 轻量 `Anime4K` 默认误开启并接通纯 MPV 热状态降级，全系 iOS 禁用 `glasswork.frag`、静态化首页 `aurora`、隐藏播放 HUD 时降至 `0 Hz` 零重建、放宽 `AVPlayer` 时间观察至 `0.5s`、滚动/后台/热压期间挂起可滚动 `UiKitView`、隐藏根 Dock 时置 `isHidden = true` 并将形变帧率限至 `60fps`、海报网格启用 `ResizeImage` 按需解码；同步重做简洁 Apple 风格零常驻动画的 5 屏核心功能新手引导。
+
+## 2026-11-26 iOS / iPadOS 0.7.8 专项体验与发热修复：Dock 单槽长按定向锚点、资源库对称网格与 13 枚统一风格图标、片库筛选空/裸序号清洗及 iPad Pro 2020（iPadOS 15.4）发热治理（iOS / iPadOS 0.7.8）
+
+- [iOS / iPadOS 0.7.8](docs/releases/ios-v0.7.8.md)
+- **修复底部 Dock 长按选中整条且菜单气泡固定靠左**：为 `MarcoNativeLiquidTabCapsuleView` 每个 Tab 槽位增加独立 `previewPillView` 与 iOS 13–15 / iOS 16+ 双版本 `UITargetedPreview` 定向预览代理，长按前复位滑块透镜动画，确保长按任意 Tab 仅抬起该单个按钮并就近正上方弹出菜单。
+- **优化「添加资源库」排版对称性与 13 枚独立统一风格图标**：改为左右 `16pt` 对称外边距的等高居中卡片网格，2 / 3 / 4 列下左右卡片与图标边距严格对称；全部 13 个资源库图标重绘为统一圆角方圆风格并赋予互不重复的专属配色与几何图标。
+- **修复「片库筛选」空白与裸序号按钮**：Dart 与原生 `MarcoNativeFilterSheetController` 双端同步过滤空白、零宽不可见字符、纯符号、空 ID、孤立序号与重复「全部」，并将紧随分组出现的 `①`–`⑤` 等裸续页序号自动继承前缀（如 `热门电影②`、`好莱坞③`）。
+- **治理 iPad Pro 2020（iPadOS 15.4）异常发热（仅 iOS 端）**：停止 `AppleAmbientBackground` 在 iOS 120Hz 屏上的常驻后台呼吸重绘并去除海报 `ShaderMask` 高半径离屏模糊；`GlassworkBackdrop` 在 iOS `< 26` 禁用 54-tap `glasswork.frag` 并限制 `sigma <= 10`（`TileMode.clamp`），接入系统 `thermalState` 热压通知在 `.serious` / `.critical` 时平滑降级 `BackdropFilter`；`AuroraBackground` iOS 端限帧 30fps 且热压暂停；精简竖屏播放与详情页嵌套模糊层；`DeviceQualityProfiler` 补全 `iPad Pro (2018/2020)` 识别且 `IosMpvProfile` 在 iOS `< 16` / 热压下自动关闭 `hdr-compute-peak` 与抖动。
+
+## 2026-11-26 iOS / iPadOS 0.7.7 双包并行升级：首次启动官方防伪声明与联系反馈、SMB2 / 个人网盘直连浏览、iPad 冷启动/全屏/控件排版修复、多窗口方向监听迁移及片尾回看续播加固（iOS / iPadOS 0.7.7）
+
+- [iOS / iPadOS 0.7.7](docs/releases/ios-v0.7.7.md)
+- **安装 / 升级后首次启动官方渠道声明与设置页联系反馈入口**：首次启动展示作者各社媒统一账号名 `PILIPALA来信`（小红书、B站、抖音、公众号、视频号，一键复制）、Marco 官网 `marcotv.wlj9919.top` 与官网防伪提醒；设置页新增「官网交流群」入口并区分打开成功、自动复制成功与双失败手动选取地址，退场/关闭及用户主动复制后不触发过期剪贴板覆写。
+- **个人媒体库与局域网 SMB2 / 个人网盘直连**：新增 SMB2 客户端、媒体文件夹浏览器与个人网盘选片页，扩展夸克 / UC / 百度 / 阿里云盘及 WebDAV / Emby 接入体验。
+- **iPad 冷启动、全屏系统栏、播放 HUD 与多窗口宿主稳定性**：加固冷启动诊断与恢复以消除白屏，修复全屏状态栏/底部横条遮挡及播放控制按钮与时间重叠，完善多窗口宿主迁移与重挂空档期方向监听恢复/退出撤销、画中画（PiP）、硬件音量与蓝牙路由、片尾回看防误跳下一集及精确续播，并同步产出 Xcode 26.6（iOS 15.0+ Liquid Glass）与 Xcode 16.4（iOS 14.0+ 兼容）双未签名 IPA。
+
+## 2026-11-25 macOS 0.6.1 官方渠道安全防伪提示与联系反馈入口：安装/升级后首次启动弹窗及设置页作者各社媒账号与官网交流群链接（macOS 0.6.1）
+
+- [macOS 0.6.1](docs/releases/macos-v0.6.1.md)
+- **安装 / 升级后首次启动官方渠道与安全防伪弹窗（仅 macOS 端）**：启动后最先弹出（需点击「我知道了」确认后再进入 5 幕新手引导或主页，老用户覆盖升级亦弹一次），展示作者各社媒账号名 `PILIPALA来信`（小红书、B站、抖音、公众号、视频号，一键复制）、Marco 官网 `marcotv.wlj9919.top`（直接打开或复制）及防伪安全提醒（「下载软件请认准官网地址，以防不明渠道软件添加病毒等不良内容」）；确认状态仅保存在本机，后续启动不再重复弹出。
+- **设置页「联系与反馈作者」与「官网交流群链接」（仅 macOS 端）**：macOS 设置页新增「联系与反馈作者」分组，展示作者各社媒账号名 `PILIPALA来信`（全平台同名，点击可打开适配 `720×520` 最小窗口的联系面板一键复制）及「官网交流群链接」（直达 `https://marcotv.wlj9919.top`，系统浏览器不可用时自动复制链接并提示）。
+
+## 2026-11-25 Android 手机 / 平板 0.7.2 官方渠道与安全防伪提示升级：安装后首次启动弹窗（作者各社媒账号名与官网防伪提醒）及设置页联系反馈作者与官网交流群入口（Android 手机 / 平板 0.7.2）
+
+- [Android 手机 / 平板 0.7.2](docs/releases/android-mobile-v0.7.2.md)
+- **安装后首次启动官方渠道与安全防伪弹窗**：首次正常启动展示影院曜石底部抽屉弹窗，呈现作者各社媒统一账号名 `PILIPALA来信`（小红书、B站、抖音、公众号、视频号，一键复制）与 Marco 官网 `marcotv.wlj9919.top`（访问/复制）及防伪安全提醒（「下载软件请认准官网地址，以防不明渠道软件添加病毒等不良内容」）；按本机状态文件严格仅展示一次，隐私空间与异常恢复期静默，不叠加启动崩溃弹窗并无缝衔接新手引导。
+- **设置页「联系与反馈作者」与官网交流群入口**：设置首页「互联与系统」新增直达入口，「存储、备份与关于」新增独立分组展示「各社媒账号名（`PILIPALA来信`）」、「官网交流群（`https://marcotv.wlj9919.top/movie/#group`）」与「Marco 官网（`marcotv.wlj9919.top`）」，外部跳转限定官方 HTTPS 域名并在无浏览器时自动复制链接；设置搜索索引完整收录社媒平台、交流群与官网关键词。
+
+## 2026-11-25 Android Lite 0.5.10 安装后首次启动官方声明弹窗与设置页联系反馈入口：展示作者各社媒账号名、官网防伪提醒与官网交流群链接（Android Lite 0.5.10）
+
+- [Android Lite 0.5.10](docs/releases/android-lite-v0.5.10.md)
+- **安装后首次启动官方渠道与安全提示弹窗**：安装或升级后首次启动自动展示作者各社媒账号名（`PILIPALA来信（小红书、B站、抖音、公众号、视频号）`）、`Marco官网：marcotv.wlj9919.top` 以及防不明渠道软件病毒提醒；确认或取消后持久化，后续启动不再重复弹出。
+- **新增「设置与联系反馈」页面**：顶部导航栏新增「设置」标签、首页与扫码配置页同步提供入口，集中展示作者各社媒账号名、Marco 官网与官网交流群链接（`https://marcotv.wlj9919.top/movie/#group`），提供带二维码的扫码/浏览器双模打开弹窗与重看官方声明入口，并整合 HTTPS 代理、扫码配置、多端同步、投屏、线路管理与重置历史等常用设置项。
+
+## 2026-11-25 macOS 0.6.0 桌面播放、字幕避让、弹幕同步与稳定性升级：底栏字幕自动上移避让、片内剧集识别与弹幕精准绑定、弹幕源 WebDAV 三向同步、HLS 206 完整性加固、直播首帧四态状态机及应用内更新（macOS 0.6.0）
+
+- [macOS 0.6.0](docs/releases/macos-v0.6.0.md)
+- **底栏弹出字幕避让与 PGS 解码升级**：底部控制栏出现或拖动进度时自动上移双行文字字幕及 PGS 图像字幕（升级内置 `libmpv` 至 `v0.7.3` 支持 `pgssub`），覆盖窄窗、普通全屏与超宽裁切并保留 ASS 顶部标识；手动/自动收起均等待底栏淡出完毕再复位，画幅、弹幕与拖动区稳定不抖动。
+- **播放器内识别 / 校准本集与防误播外传**：选集内新增「识别／校准本集」，结合用户确认、结构化季集与 MKV 层次标签精准识别并即时重载当前时间点弹幕；防止正作误播或误绑外传/预告，换线同时核对作品、季集与正片类型。
+- **弹幕源 WebDAV 独立同步与多端融合**：支持独立开关与三向合并（保留首行置顶插入、远端重排/新增与主动删除传播），按端点隔离认证凭据与忽略授权选项，修复设置面板编辑与在途关闭同步的数据覆盖问题。
+- **桌面浏览体验、双轨 HLS 校验、直播首帧四态与应用内更新**：统一宽/窄窗「继续观看」与历史真实进度显示（移除 15%/12% 虚构兜底），新增原生窗口位置/尺寸记忆与多屏安全夹回、应用内双源更新与 SHA-256 校验；离线双轨 HLS 严格校验有/无 `Range` 的 `HTTP 206` 范围与实收长度并保留合法 `200` 切片回退；直播首帧升级四态状态机，修复先出音轨后发现视频轨黑屏不恢复及无时钟出画误换源。
+
+## 2026-11-25 Android 手机 / 平板 0.7.1 影院曜石移动界面重构与稳定性升级：平滑 Dock 与海报转场动效、DoH 并发选路与防重复 POST、崩溃提醒智能过滤与单次上报、插件回调引用计数及 CPython 双 ABI 缓存加固（Android 手机 / 平板 0.7.1）
+
+- [Android 手机 / 平板 0.7.1](docs/releases/android-mobile-v0.7.1.md)
+- **影院曜石移动 UI 重构与顺滑动效**：重构悬浮毛玻璃底部/侧边 Dock、原创发现精选内容流、海报专题墙、分级设置页索引、单次防连点底部抽屉与播放 HUD 细节；修复 Dock 向上展开阶梯状弹跳及剧集海报点击/返回弹跳。
+- **DoH 并发选路、POST 幂等与订阅/脚本拉取加固**：修复 Android 6（API 23）`LinkedHashMap.putIfAbsent` 兼容性问题；表单 `POST` 发出后禁止因换 UA 或转 DoH 重复发送；强化多 IP 竞速、同域锁定健康 IP、跨域重新 DoH 解析并剥离凭据，以及拦截页/登录跳转后继续回退备用 IP，线程池限制并发上限并支持即时取消。
+- **崩溃日志智能提醒、插件回调与 CPython 双 ABI 缓存**：启动仅提醒明确前台异常退出，过滤确认后台 LMK 且保护未知前后台旧报告与已提交记录，按报告 ID 去重并防连点重复上报；插件回调改用引用计数防止重复注册单次注销丢同步；内置 CPython 3.11 `lib-dynload` 缓存纳入 ABI 标识并在缺失扩展时自动重解，同步加固构建交付与 `.idsig` v4 验签。
+
+## 2026-11-24 Android 手机 / 平板 0.7.0 独立工程化与稳定性升级：长离线双 MAP HLS 流式选核与单次 Media3 回退、弹幕拖动同步与海报修复、隐私/订阅/墓碑数据保护、小窗与全屏播放统一及低空间更新续传（Android 手机 / 平板 0.7.0）
+
+- [Android 手机 / 平板 0.7.0](docs/releases/android-mobile-v0.7.0.md)
+- **离线双 MAP HLS 跨段播放与超 512 KiB 长清单流式选核**：完整保留多 `#EXT-X-MAP` / `#EXT-X-DISCONTINUITY` 分轨离线清单；`PlaybackController` 移除 512 KiB 前缀截断改为逐行流式扫描（兼容旧版离线文件、零网络 I/O），全局选择 MPV 时自动单次回退 Media3 并显式标注实际内核、保留全局 MPV 偏好，长单 MAP、纯 TS 与普通 MP4 继续尊重用户所选内核。
+- **弹幕同步、首页海报与播放会话统一**：修复连续拖动及暂停恢复后弹幕冻结（`#60`）、首页海报空白/串图（`#71`）、弱网延迟重连篡改当前集与释放态空值保护；统一竖屏小窗与全屏选核/回退/进度保存语义及 IntroDB v4 片头片尾跳过。
+- **隐私数据、订阅一致性、删除墓碑与低空间更新**：隔离私密搜索与进度、消除并发刷新与冷启中断时的订阅/选站串源、旧版同名脚本导入提供「替换 / 保留并新增」保护原首选源、接通幂等删除墓碑防云同步复活、完善故障站恢复隔离与低空间 Range 续传校验。
+
+## 2026-11-24 Android Lite 0.5.9 观影体验与片源适配升级：播放会话与投屏隔离、遥控器容错换线、结构化选集与同集换线保进度、跨季续播隔离、严格 XML / JSON 解析、连续编辑覆盖保留及旧历史/收藏归属保护（Android Lite 0.5.9）
+
+- [Android Lite 0.5.9](docs/releases/android-lite-v0.5.9.md)
+- **播放会话隔离、遥控器容错与投屏控制隔离**：观看历史与续播严格归属实际播放会话，直播切台、自然结束或播放器重建不再覆盖点播历史或误触发下一集；坏线路、无响应或解析超时状态下仍可用遥控器切线或返回，迟到错误与准备定时器不再抢回焦点；投屏控制桥绑定当前投屏会话，退出投屏后不干扰本地播放。
+- **结构化选集、同集换线保进度与跨季冲突隔离**：同时兼容 `vod_play_from / vod_play_url` 与结构化 `vod_play_list`（裸 URL 数组顺序编号），保留同名不同编码线路并合并重叠选集；持久化线路编码实现精准续播；同集换线（`EP2 → 第02集`）保留播放进度，中文/英文季号冲突及跨线路共享短标识冲突保持当前播放并弹出选集，手动选择不同季未看剧集时从头起播且不串用旧进度。
+- **片源解析、严格 MacCMS XML、直播与连续编辑**：支持 HTTP(S) JSON 解析接口传参、按线路路由与全局解析头合并（保留跨域请求头保护）及相对地址补全；严格 `type=0` XML 源正确区分 `ac=list / ac=videolist` 并保留自定义参数；支持仅含直播订阅独立导入、`proxy://` Referer 传递及 M3U 百分号编码请求头解码；连续编辑片源保留既有手动覆盖（区分继承、手动指定与主动清空），显式 XML 源改名保类型、切换至明确 JSON 接口自动改用 `ac=detail`。
+- **订阅切换、搜索错误识别与旧历史/收藏归属保护**：统一手输/扫码/切子仓当前源选择逻辑，首次扫码导入后“当前源”立即可用，历史重排按影片身份恢复焦点；准确区分 HTTP 200 HTML/XML 错误页、JSON 错误码与带 `<!DOCTYPE rss>` 的有效零命中；兼容 `0.5.8` 旧删除墓碑防止复活已删记录，本地存在多来源证据时保护未归属旧历史与收藏并在打开前提供确认或恢复原源入口。
+
+## 2026-11-24 HarmonyOS NEXT 0.1.2 专项稳定性与功能完善：恢复 API 12 最低系统兼容、凭据安全存储与无损迁移、独立更新通道、直播同台换源与暂停防误重开、带请求头首播与原生文档选择器统一（HarmonyOS NEXT 0.1.2）
+
+- [HarmonyOS NEXT 0.1.2](docs/releases/harmonyos-v0.1.2.md)
+- **恢复 API 12 最低系统兼容与 CI 固化**：修复 CI 模板重建导致 `minAPIVersion` / `targetAPIVersion` 被抬升至 `5.0.5(17)` 的问题，锁定 OpenHarmony Flutter 引擎并在打包后强制验证 `minAPIVersion = 50000012`、`arm64-v8a` 与 `37` 项 CatPaw 资产。
+- **凭据安全存储、无损迁移与注销墓碑**：`OhosSystemPlugin` 写入系统 Asset Store（支持长网盘 Cookie 分片）且失败不再静默回落明文 Preferences；升级迁移保留两处异值保护，注销中断后由墓碑记录防止下次启动把已删凭据重新迁回。
+- **鸿蒙独立更新通道与版本比较**：显式识别 HarmonyOS 平台，读取 `/movie/updates/harmonyos.json` 与对应 GitHub Release，校验平台/版本/文件名/大小/SHA-256；手机与智慧屏均区分远端较新、同版与远端较旧，并提供未签名包签名安装指引。
+- **直播同台换源、首帧检测、暂停防误重开与请求头保留**：智慧屏分离“手动换台”与“自动换同台信号”；以 `startRenderFrame` 或有效进度作为首帧证据防止假播放卡死；修复直播主动暂停后因迟到 `playing=true` / `error` 导致自动重开或画面暂停声音继续的问题；`OhosAvPlayerPlugin` 保留 `Referer` 等请求头且界面倍速仅展示可执行档位。
+- **统一触屏/智慧屏原生文档选择器、备份限制与换仓搜索**：触屏与智慧屏订阅/直播/备份导入导出统一走鸿蒙原生文档选择器，统一鸿蒙本地备份 `32 MiB` 限制（WebDAV 保持 `8 MiB` 且不影响其他端旧备份恢复）；智慧屏搜索突破 16 站上限，切仓或换词立即失效并取消旧请求。
+
+## 2026-11-23 Windows x64 0.7.1 专项体验与解码升级：新增 MDK 核显兼容播放引擎、修复全屏隐藏进度条弹幕静止、剧集内刮削与弹幕集号校准、海报精准匹配及动态漫画/动漫区分（Windows 0.7.1）
+
+- [Windows 0.7.1](docs/releases/windows-v0.7.1.md)
+- **新增 Windows MDK（`libmdk` / `fvp`）核显兼容播放引擎（`MdkPlatformPlayer`）**：
+  - 引入 `fvp`（底层 `libmdk` + FFmpeg + `libass`）作为与 `libmpv` 并行的可选 Windows 播放引擎，专为 Intel / AMD 核显与轻薄本电脑优化：默认解码链 `MFT:d3d=11 → D3D11 → DXVA → CUDA → FFmpeg → dav1d`（「兼容缓冲」策略自动置顶 `DXVA` 适配老核显），强制启用 `video.decoder=shader_resource=0` 规避核显驱动格式不兼容，自动配置 Windows 中文字体供原生 `libass` 渲染特效字幕；
+  - 支持在「设置 → 播放」持久化选择引擎、播放页右下角「更多」与播放失败卡片保留进度实时热切，并在 MDK 遇到不兼容流启动失败时自动无缝回退至 MPV 续播。
+- **修复全屏隐藏进度条时弹幕静止不动问题（`DanmuLayer` / `PlayerScreen`）**：
+  - 为 `DanmuLayer` 新增 `positionListenable`（`ValueListenable<int>`）零重建时钟通道，在全屏自动隐藏控制条且关闭底部细进度条时持续向 `DanmuClockInterpolator` 推送精准播放进度并将插值防跑飞保护窗口放宽至 `1000ms`，既保留隐藏 HUD 零整树重建性能优化，又彻底消除弹幕 500ms 后静止的现象。
+- **支持剧集内刮削、快速集数定位与弹幕集数校准（`SeriesScraper` / `SeriesScrapeSheet`）**：
+  - 详情页与播放页新增剧集内刮削与校准能力：自动解析多季、SP/OVA/番外与错位文件名并支持按剧集名/年份/季号重新刮削与手动集号偏移，支持快速定位目标集数，同时将校准后的实际集号同步联动至弹幕匹配，避免找不到想看的集数或弹幕集数错位。
+- **海报与实际剧集精准匹配优化 & 动态漫画与正式动漫区分**：
+  - 强化 `PosterLoader` / `CastAvatarService` / `WindowsDetail` 海报与剧照匹配规则，结合年份、剧种、演员与标题严格校验，过滤人物百科/错误同名影视海报污染；
+  - 升级 `CmsParser` / `CuratedDiscovery` / 分类与元数据识别规则，将「动态漫画 / 漫剧」与正式 3D/2D 动漫清晰区分隔离，避免动态漫画错配正式动漫海报或混入动漫列表。
+
+## 2026-11-23 Windows x64 0.7.0 专项大版本升级：MPV 三档高画质/HDR 动态色调映射、人声响度增强、内置免安装 Python 3.11 运行时、Edge WebView2 动态嗅探与异步 JS、512 MB 落盘块缓存及蓝光原盘 ISO 流式直播（Windows 0.7.0）
+
+- [Windows 0.7.0](docs/releases/windows-v0.7.0.md)
+- **MPV 高画质解码、HDR 动态色调映射与 4 档人声响度增强（`WindowsVideoQualityController`）**：
+  - 彻底解除 Windows 播放端硬编码的 `bilinear` / `dither-depth=no` / `hdr-compute-peak=no` 低画质封印，提供 **「省电兼容 / 高画质 HDR 映射（默认：`spline36` + `mitchell` + `tone-mapping` 回退链 + `hdr-compute-peak=yes` + `gamut-mapping-mode=perceptual`）/ 旗舰超清锐利（`ewa_lanczossharp` + `deband`）」** 三档预设与智能硬解联动（开启 Anime4K 或兼容内核自动切换 `d3d11va-copy`，常规播放优先零拷贝硬解）；
+  - 解耦 `Anime4kController` 关闭回退缩放器逻辑，退出超分时自动恢复当前画质档位缩放器；新增 4 档 `dynaudnorm` **音频响度与人声对白增强**（关闭 / 轻度 / 标准 / 影院人声），桌面播放 HUD 与设置页均可实时切换。
+- **内置官方免安装 Python 3.11.9 Embeddable 原生运行时（`DesktopPythonBridge`）**：
+  - 随包组装锁定真实 SHA-256 的官方 Python 3.11.9 Embeddable 与 `requests`、`urllib3`、`certifi`、`idna`、`charset-normalizer`、`beautifulsoup4`、`soupsieve`、`typing-extensions`、`pyquery`、`cssselect`、`pycryptodome`、`lxml`（`-I` 隔离启动防止宿主机环境变量污染）；
+  - 新增常驻 JSON-RPC 子进程池（`maxSessions = 4` LRU 复用、超时强杀重启、退出清理与 TVBox `Spider` 垫片），Windows 端自动启用原生 CPython 3.11 宿主运行社区 `.py` 源；更新 Inno Setup 安装脚本升级前清理 `{app}\data\python`。
+- **轻量原生 Edge WebView2 插件（`MarcoWebview2Plugin`）**：
+  - 零 NuGet / 免捆绑固定内核，动态探测系统 Evergreen Edge WebView2 Runtime（精简系统缺失时安静降级不崩溃），实现静音离屏 **Stage-3 动态网页嗅探**（`marco_movie/web_sniffer`：204 广告拦截、`rules` 正则匹配与请求头/Cookie 提取、`clickScript` 自动点击、超时释放）及懒加载离屏 **异步 JS / DRPY2 兜底引擎**（`marco_movie/webview_js`：QuickJS 遇到 `DOMParser` / `crypto.subtle` / 浏览器 API 缺失时透明回退）；同步完整支持 `CmsSniffRule` 与 `CmsConfig.ads` 解析持久化。
+- **HLS 点播断层去广告、512 MB 落盘块缓存（`DiskBlockCache`）与蓝光原盘 `.iso` 流式代理（`BlurayIsoProxy`）**：
+  - `LocalMediaLease` 新增 HLS 点播 `#EXT-X-DISCONTINUITY` 短广告片段剥离（直播流零误伤）与 `256 KiB` 对齐 `DiskBlockCache`（默认 `512 MB`，支持 `0 / 256 MB / 512 MB / 1 GB / 2 GB` 调节与一键清理）；
+  - 新增 `BlurayIsoProxy` 按需 `2 KiB` Range 解析本地/SMB/WebDAV/AList/网盘 `.iso` 的 ISO-9660 / UDF 2.50 目录树与 `.mpls` 主正片（过滤循环假轨并提取章节），暴露连续 `HTTP 206` Seek 虚拟 `.m2ts` / `.vob` 流并接入桌面进度条章节打点与跳转；全程保留 `winFastGlass` 无模糊快路径与 `185ms` 桌面平滑转场。
+
+## 2026-11-23 iOS / iPadOS 0.7.0 大版本升级：真·iOS 27 原生液态玻璃与物理弹簧、AVPlayer+MPV 双核画中画与人声增强、内置 CPython 3.14 生态补齐与 HLS 分块缓存/去广告（iOS / iPadOS 0.7.0）
+
+- [iOS / iPadOS 0.7.0](docs/releases/ios-v0.7.0.md)
+- **真·iOS 27 原生液态玻璃宿主体系与弹簧动效（`MarcoLiquidGlass.swift` / `Ios27Spring`）**：
+  - 根控制器升级为真系统原生 `UITabBar` + `UIGlassContainerEffect` 宿主（`configureRootTabChrome` / `setRootTabSelectedIndex` / `setRootTabMinimized` / `setRootTabVisible`）与真 `UIButton.Configuration.glass()` / `.prominentGlass()`，配合滚动连续最小化、横竖屏自适应与二级/播放页无缝弹簧隐显，彻底消除假胶囊与切页闪烁；新增原生 `UIContextMenuInteraction`、无箭头液态生长菜单、悬浮内缩同心圆角 `Ios27LiquidSheet`、原位流体缩放路由与 `Ios27Spring`（`.snappy` / `.smooth` / `.bouncy`）二阶物理弹簧交互；保持 `MinimumOSVersion = 15.0` 完整兼容 iOS 16.4 巨魔安装。
+- **AVPlayer + libmpv 双引擎与高阶视听增强（`MarcoAvPlayerEngine.swift` / `IosMpvProfile`）**：
+  - 新增 Apple 原生低功耗 `AVQueuePlayer` 内核与 `AVPictureInPictureController`（支持 `canStartPictureInPictureAutomaticallyFromInline` 退后台自动画中画与前台恢复）、AirPlay 2 隔空播放选择器及字幕/音轨控制；遇到 `.mkv`/`.flv`/`.ass` 或解码异常时自动在当前毫秒级进度无缝回退 `libmpv` 续播。
+  - 优化 iOS `libmpv` 内存档位（`< 6 GB` 设备 `64 MiB` / `>= 6 GB` 设备 `128 MiB` 可调）、HDR 自动峰值色调映射、4 档动态人声响度增强（`dynaudnorm`）与 Apple Silicon A15+ / M 系轻量化单通道 `Anime4K_Upscale_CNN_x2_S.glsl` 实时超分（内置 `ProcessInfo.thermalState` 过热自动降级保护）。
+- **片源播放链路补齐、离线分块缓存、HLS 去广告与内置 iOS CPython 3.14 扩容**：
+  - 上线 `DiskBlockCache`（`256 KiB` 分块落盘缓存，支持 HTTP `206` Range 与 `Off / 128 MB / 256 MB / 512 MB` 容量限额及一键清理）与点播 `#EXT-X-DISCONTINUITY` HLS 广告段启发式剔除；打通 `CmsClient` -> `WebMediaResolver` 规则/广告过滤（`rules` / `ads` / `WKContentRuleList` 原生广告拦截）与 `MarcoWebSnifferAndJsHost.swift` 离屏 `WKWebView` 异步 JS/DRPY2 兜底；iOS CPython 3.14 新增锁定官方 `pyquery` + `cssselect`、TVBox `Spider`/`localProxy`/`getDependence` 垫片并将并发会话扩容至 `4`（LRU 回收）。
+
+## 2026-11-23 Android 电视 0.6.2 专项修复与多源管理升级：根治播放闪退与原生 SIGABRT、订阅源每日自动更新、多源导入自动分组及网盘与多配置中心兼容（Android TV 0.6.2）
+
+- [Android 电视 / 盒子 0.6.2](docs/releases/android-tv-v0.6.2.md)
+- **修复 0.6.1 播放页闪退与 MPV 原生崩溃（`SIGABRT`）**：
+  - 修复播放器释放后定时器/状态查询继续访问空 `ExoPlayer` 实例引发的 `NullPointerException`（`MoviePlayer.java` 补齐 `released || exo == null` 全量空值守卫，修复崩溃指纹 `0132b0f66069`）；
+  - 强化原生 `libmpv` 渲染生命周期与 32 位电视内存控制：`MpvPlayer` 初始化默认 `vo="null"` / `force-window="no"`、切面与销毁前显式停用 `vo` 再解绑 `Surface`、初始化失败自动回收原生句柄、32 位 `armeabi-v7a` 设备限制 `demuxer-max-bytes` 为 `32 MiB` 并关闭高开销 `hdr-compute-peak`，同步补齐 `mediaBadges()` / `isHdrVideo()` / 轨道与 HDR 回调；`PlaybackController` 为 DRM 流跳过 MPV 并在 MPV 初始化异常时自动回退至 `MoviePlayer`（Media3）。
+- **导入订阅源每日自动更新（`SubscriptionManager` / `SourceController`）**：
+  - 新增每日（24 小时周期）自动刷新已保存订阅源能力（默认开启，可在设置页「每日自动更新订阅」开关控制，或随时在设置页/源管理弹窗点击「立即刷新订阅」手动触发）；
+  - 冷启动延后与返回前台静默检查更新，播放进行中自动延后绝不中断观影；采用原子校验（新订阅校验通过才覆盖，不清空本地缓存，保留用户在片源管理中的自定义启用/隐藏设置）并记录各订阅最后更新时间与状态。
+- **支持导入多个订阅源并自动分组**：
+  - 新增纯 Java 多源合并与自动分组引擎（`SubscriptionManager`）：手机扫码推送页、电视手动输入框均支持一次粘贴多行订阅地址（可选「与当前源合并」复选框，亦支持 `分组名,URL` 自定义分组前缀），自动为每个订阅的站点打上独立分组标签、保留各自独立的 `jar`/`api`/`ext` 依赖、确定性消解重名 `site.key` 冲突并按来源公平上限合并；
+  - 「切换源 / 仓库管理」新增「多源合并 / 删除」与子仓库多选合并功能，可随时将多个已添加订阅源或子仓库一键合并并自动分组。
+- **网盘中心弹窗与各订阅源「配置中心」全面兼容**：
+  - 统一自动识别每个订阅源（含多源合并分组）的专属配置中心站点（支持按当前分组匹配并可在网盘弹窗内一键切换目标配置中心），登录状态按配置中心独立记录，避免不同源之间互相干扰；
+  - 夸克、UC、百度网盘、阿里云盘四盘快捷按钮直接直达对应配置中心动作（非标准 MyDrive 驱动自动平滑降级打开动态配置中心页），新增「更多网盘 (115/天翼…)」与「打开当前配置中心」直达入口，并扩展多网盘 Cookie 文件状态检测。
+
+## 2026-11-22 Android 电视 0.6.1 & 手机/平板 0.6.0：MPV 高画质内核、内置 CPython 3.11、HLS 伪装代理/分块缓存、AList 原生引擎与电视端全面体验升级（Android TV 0.6.1 · Android 手机/平板 0.6.0）
+
+- [Android 电视 / 盒子 0.6.1](docs/releases/android-tv-v0.6.1.md) · [Android 手机 / 平板 0.6.0](docs/releases/android-mobile-v0.6.0.md)
+- **高画质多内核播放体系（MPV + Media3 增强 + 响度增益）**：
+  - 全新集成官方 Maven `dev.jdtech.mpv:libmpv:0.4.1` 可选 **MPV 高画质内核**（`PLAYER_ENGINE = 3`，保留既有 Exo / IJK / 系统播放器选项并支持异常自动回退 Media3），内置 `gpu-next` + `libplacebo` HDR 自动峰值色调映射、`libass` 特效字幕、MIT 许可 `Anime4K_Upscale_CNN_x2_S.glsl` 实时超分着色器及硬解 Direct-Guard 降级保护；
+  - Media3 内核升级至 `media3-datasource-okhttp:1.5.1`（HTTP/2 连接池 + 重试）、按本机显示能力协商杜比视界基底降级（`hasDisplayDolbyVisionSupport`）与 Amlogic/非广色域电视 HDR 窗体防闪策略（`shouldRequestWindowHdrColorMode`）；新增 Media3 `LoudnessEnhancer` 与 MPV 音量增益双路**人声/响度增益**（`0..+12 dB`）。
+- **片源播放链路与源生态全面补齐（HLS 代理 / 分块缓存 / 嗅探规则 / WebView 异步 JS / 内置 CPython 3.11）**：
+  - 新增本地回环 **HLS 伪装分片实时修正代理**（`HlsStreamProxy`）：仅 64 KiB 头部流式探测 3×188 字节 `0x47` TS 同步头即可零全片缓冲剥离伪装 PNG/JPG/GIF 头，重写嵌套 m3u8/Key/Map，并支持可选点播 `#EXT-X-DISCONTINUITY` 广告段启发式过滤；
+  - 新增直链 **256 KiB 分块落盘缓存**（`MediaDiskCache`，`/kcache/<sid>`，完整 HTTP `206` Range 与 `416` 自动降级回退、LRU 容量回收，默认 256 MB，支持关闭至 1 GB 可调）；
+  - 升级 `Cms` 与 `WebResolver`：解析配置 `rules`（`hosts` / `regex` / `exclude` / `script` / `click`）与 `ads` 广告域名列表，支持广告拦截、脚本自动点击、Cookie 透传、RTMP/RTSP 直链捕获与 API 26+ `onRenderProcessGone` 渲染进程崩溃恢复；
+  - 新增离屏 **Blink WebView 异步 JS 兜底引擎**（`WebViewJsEngine`，QuickJS 遇 `Promise` / `DOMParser` / ES2022+ 失败时自动回退）与**内置原生 CPython 3.11.17-0 运行时**（`NativePythonEngine` + NDK r28c 16 KB 对齐 `libmarco_python.so`，内置官方纯 Python `requests`/`urllib3`/`certifi`/`idna`/`charset_normalizer`/`soupsieve`/`pyaes` 及纯 Python `Crypto`/`lxml`/`bs4` 兼容层，无需安装外部 Python 环境）。
+- **电视端 & 手机端重磅新功能与体验升级**：
+  - **AList 原生网盘源引擎（`AlistAccounts` / `AlistEngine`）**：支持挂载多组 AList 服务、自动令牌刷新、自然集数排序、直链播放及中文字幕自动匹配；
+  - **智能音轨/字幕记忆与跨源续播兜底**：新增 `SubtitlePreferenceStore`（双语简体中文优先、智能规避口述影像音轨并按剧集记忆音轨/字幕偏好）与 `HistoryResumeMatcher`（原片源失效时按规范集号与季号跨源精准续播）；
+  - **电视端操控与界面精进**：新增 `TvV17WelcomeHomeScreen` 欢迎首页、`TvPlayerToolbarOrder` 播放器工具栏按键自定义排序与焦点浮泡提示、`EpisodeHoldSwitchOverlay` 长按切集浮层、极简标签页 Apple TV 磨砂风格 `DanmuSettingsPanel`、`TvQrInputHelper` / `RemoteInputServer` 扫码远程输入、`SpiderGatewayServer` 局域网爬虫网关以及可自托管的 `CrashReport*` 崩溃日志一键上报与二维码分享闭环；同步优化直播分组收藏屏蔽（`LivePreferences`）、选片筛选（`VideoFilters`）与手机端 `MobileIosSettings` / `MobileShell` 设置入口。
+
+## 2026-11-22 iOS / iPadOS 0.6.1 专项版本升级：iPhone Duo 全适配、首页连续氛围过渡、底部四按钮重绘动效、独立直播源与日夜模式全面优化（iOS / iPadOS 0.6.1）
+
+- [iOS / iPadOS 0.6.1](docs/releases/ios-v0.6.1.md)
+- **iPhone Duo 原生全适配 & iOS 27.2 SDK 升级**：完整迁移至 `UIScene` / `FlutterImplicitEngineDelegate` 生命周期并关闭 `UIRequiresFullScreen`，移除全部 `UIScreen.main` 静态尺寸依赖；新增 `AppleViewportLayout` 响应式视窗体系，覆盖 5.4" 外屏、7.6" 展开内屏、横竖屏切换与 Split View 分屏动态重排，同时保持 `MinimumOSVersion = 15.0` 完整兼容 iOS 16.4 巨魔安装。
+- **首页连续氛围过渡与零闪白线性卡片转场**：将海报氛围层移至 `CustomScrollView` 后方 Layer 0 根治 Sliver 0 遮罩发灰盖字问题，彻底移除日间圆角白帽；海报下半区经 8 段平滑单色氛围渐变无缝衔接至首栏卡片背后淡出，支持左右滑屏实时插值变色与首栏标题明度自适应反色；消除首页推荐与剧集卡片打开及返回时的闪白跳动。
+- **底部 4 枚导航按钮重绘与独立选中态弹性动效**：重新设计「主页 / 直播 / 片库 / 设置」4 枚双色分层矢量图标，原生 iOS 26/27（`CoreAnimation / CAShapeLayer`）与 iOS 15–18 / 巨魔 Flutter（`CustomPainter`）像素级一致；选中态分别触发影院屏星芒弹出、直播绯红信号波扩散、片库三层胶片卡展开、设置六瓣精密齿轮 60° 机械旋转动效，并升级微光蓝调选中胶囊与横滑联动。
+- **独立直播源管理、自动归类测速匹配台标与流畅直播播放**：新增直播源独立导入弹窗（支持网络地址、本地文件、粘贴内容），提供自动智能分组、品牌台标匹配与延迟测速优选归类（失效频道自动收纳），重做更具呼吸感的直播页排版与居中操作按钮，并优化直播流缓冲策略与多路平滑回退。
+- **夸克代理画质切换修复、日间/夜间对比度治理与 iOS 16.4 巨魔修复**：修复夸克网盘（CatPaw）清晰度切换无法切回本机代理且保留登录态的问题；移除无效液态玻璃滑块；全面修复日间/夜间模式下设置页字号与对比度、搜索栏黑底看不清文字、详情页顶栏按钮可读性及切换日夜不自适应问题；修复 iOS 16.4 巨魔端底部搜索图标漂移。
+
+## 2026-11-22 iOS / iPadOS 0.6.0 专项大版本升级：无边界沉浸海报首页、原创发现与物理海报墙、零拖影原生弹簧转场、双模投屏遥控与收藏明信片（iOS / iPadOS 0.6.0）
+
+- [iOS / iPadOS 0.6.0](docs/releases/ios-v0.6.0.md)
+- **无边界全幅沉浸海报首页与弹性下拉刷新**：移除旧版 `SliverAppBar` 折叠挤压，重构为全出血高挑沉浸海报 + 外置 `ShaderMask` 上下超宽渐隐羽化与溢出氛围光晕，下拉刷新时海报弹性放大不消失且上下滚动零硬分界；首页分类栏与筛选移至「片源最新更新」下方。
+- **原创 Marco 发现页、3 套物理动效与沉浸专题页**：新增横版「光影风向标」、藤蔓合集「月度策划」、「热播剧影榜」、「灵感片单」、「影业档案室」与「口碑典藏馆」，配备黑洞吸入爆散、俄罗斯方块错落堆叠、重力坠落展开 3 套物理入场动效；专题页采用无边框沉浸式顶栏并隐藏右上角动效按钮；设置页新增首页板块独立开关与拖拽排序（历史记录默认关闭）。
+- **零拖影 iOS 18 原生弹簧卡片展开转场（`PosterExpandRoute`）**：飞出期间自动隐去原位卡片并以单一 `RepaintBoundary` 缓存层配合 `SpringSimulation` 弹簧曲线 1:1 展开与跟手右滑回弹，消除中途拖影并精准坍缩回原位。
+- **双模无线投屏、半屏电视遥控与竖屏伴看 / 演职员头像 / 主题 / 明信片**：落地巨魔与自签通用的纯 Dart DLNA + Bonjour 双模无线投屏与半屏遥控器舞台；优化横屏液态玻璃播放页与竖屏伴看模式、演职员真实圆形头像、系统浅色/深色自动跟随与液态玻璃强度滑块、以及 4 款随机边框收藏明信片与灵动岛「已收藏 剧名」提示。
+
+## 2026-11-21 Android 电视端 0.6.0 专项大版本升级：沉浸推荐首页、低内存闪退根治、浅层选集弹窗、无框 HUD 与投屏增强（Android TV 0.6.0）
+
+- [Android 电视 / 盒子 0.6.0](docs/releases/android-tv-v0.6.0.md)
+- **低内存点击剧集闪退与重开循环闪退根治**：首页热门点击改为「优先单源直查当前源，命中即止」两阶段匹配，避免点击剧集时拉起大量重型引擎与失控爬虫触发 LMK 强杀；新增启动连续异常退出熔断守卫、冷启动轻量化（仅预热轻量 HTTP/T4 源并懒初始化 `CspEngine` 代理）、`ImmersivePoster` 按字节限额与 `RGB_565` 缓存回收、移除 HWUI 竞争的 `Bitmap.recycle()`、修复 `syncCastService()` 并发双启与 `Cms.Site` / 演职员哈希空安全。
+- **首页沉浸推荐、遥控焦点策略与设置页丝滑优化**：新增独立热门横幅与「近期热剧 / 热播电影」推荐栏（聚焦框可在第 1～3 卡片自由移动）；`TvFocusFrame` 限定同组相邻卡片平滑滑动并修复设置页一级/二级焦点切换迟滞；移除右侧导航栏并清理无效资源与冗余类精简包体。
+- **播放中返回浅层页收纳选集/选季弹窗 & 无框 HUD / 底部进度条开关**：播放中按返回展示的浅层详情对齐详情页，将选集与多季收纳为「返回全屏播放」旁的弹窗按钮；移除播放页右上角进度与当前时间的外框并用细体/粗窄体清晰区分当前时间与进度时间；播放器「更多」菜单与设置页同步新增「底部细进度条」实时开关。
+- **局域网 DLNA / Bonjour 投屏接收整合**：完整保留并整合 `_marcomovie-cast._tcp.`（`18652`）、分块 SOAP、SSDP v2 与倍速/切集/静音遥控能力。
+
+## 2026-11-21 Windows 0.6.0 桌面专项重构：Quiet Cinema 影院主题、桌面播放 HUD、双模态全幅详情页、真实演职员头像、M3U 内联头直播修复与原生系统托盘（Windows 0.6.0）
+
+- [Windows 0.6.0](docs/releases/windows-v0.6.0.md)
+- **Quiet Cinema Studio 桌面美学与首页自适应重构**：默认切换低饱和深色影院主题（`obsidian`）并修复浅色主题标题栏对比度；首页顶部导航胶囊全宽居中，推荐卡片与历史记录卡片等高对齐且随窗口拉宽自动增加推荐卡片数量；修复 Bing 宽屏海报抓取正则缺陷并强化精确片名校验，同步落地竖图氛围模糊 + 右侧清晰小海报兜底。
+- **桌面播放页 HUD 与交互重构**：全宽桌面进度条、水平中线最左侧锁屏按钮、画面正中播放/快进/快退按钮、缓冲胶囊下移防重叠；「更多」改为 PC 原生紧凑弹层并去除与主工具栏重复项，支持 `Esc` 快捷关闭。
+- **双模态全幅详情页、无框极简布局与真实演职员照片**：详情页有高清横图时呈现全幅大屏剧照、仅有竖图时自动切换深景深氛围模糊背景 + 右侧悬浮高清 `2:3` 完整主海报；收纳式线路/选集/简介栏与圆形演员头像区移除外层卡片框直接悬浮于 `#0A0D13` 画布，并新增百度百科 + Bing 人像双路演员照片解析。
+- **发现筛选、搜索双视图、直播彻底修复与极速托盘关闭**：重做左对齐筛选面板并修复采集源筛选链路；搜索页新增「海报 / 列表」切换与窗口自适应；修复 `LiveCatalogParser` 丢弃 `#EXTINF` 行内 `http-user-agent` / `http-referer` / `#KODIPROP` 请求头及 Windows `libmpv` HTTPS TLS 兼容问题并展示上游真实 HTTP 状态码；新增 Win32 原生右下角系统托盘、设置项「直接退出 / 最小化到托盘」与瞬时隐藏并行回收。
+
+## 2026-11-21 全端统一美学、iOS 26 液态玻璃播放页重构、分片弹幕引擎与桌面 Anime4K（Android TV 0.5.30 · Android 手机/平板 0.5.27 · Android Lite 0.5.8 · Windows 0.5.25 · macOS 0.5.20 · iOS / iPadOS 0.5.35）
+
+> 注：6 个变动端已于提交 `78017bfb79cf4430681436b53cfcf67b77f44e5b` 完成 GitHub Actions 多端构建（运行 `44857333769` / `44857333149` 全通过）、Android 官方正式签名打包（`2549f01e...`）及 GitHub Releases 独立发行；Apple TV 与 HarmonyOS NEXT 保持 `0.1.1` 不变；8 类物理真机 A/B 对照验收尚待后续实机执行。
+
+- [Android 电视 / 盒子 0.5.30](docs/releases/android-tv-v0.5.30.md) · [Android 手机 / 平板 0.5.27](docs/releases/android-mobile-v0.5.27.md) · [Android Lite 0.5.8](docs/releases/android-lite-v0.5.8.md) · [Windows 0.5.25](docs/releases/windows-v0.5.25.md) · [macOS 0.5.20](docs/releases/macos-v0.5.20.md) · [iOS / iPadOS 0.5.35](docs/releases/ios-v0.5.35.md)
+- **跨平台纯文字媒体规格徽章引擎（六端协同）**：Java（`MediaBadges`）、API 14 单 DEX Lite（`LiteBadges`）与 Flutter（`MediaBadges`）共享 `45` 条匹配规则与 `3` 条组合规则（`165/165` 黄金样例三端零差异）；绕过 `URLDecoder` 对 `'+'` 的破坏，统一输出 `4K`、`HDR10+`、`DV · ATMOS`、`DD+ 5.1` 等纯文字胶囊（零第三方商标图形），覆盖 `TvV17DetailScreen`、`MobileDetailScreen`、`LiteActivity`（元数据行与线路胶囊纯文字拼接）、`DetailScreen`、`windows_detail.dart` 及播放页起播规格条。
+- **iOS 26 同心液态玻璃播放页重构与全端 HUD / 触控手势升级（iOS / iPadOS / Android / Windows / macOS）**：
+  - iOS / iPadOS 重构 `IosPlayerChrome`，采用 `40pt` 同心圆角顶栏、整合式规格徽章条、`56/76/56pt` 折射高光中心播控、`5pt -> 10pt` 流体伸缩进度条胶囊及 `<= 7` 项精简胶囊坞，彻底取代旧版右侧 `16` 项拥挤竖条；倍速、定时关闭、画面/内核、音轨、字幕与弹幕设置优先呼出原生 `UISheetPresentationController` 半屏选择面板，零活跃视频纹理多 `UiKitView`、`glasswork.frag` HUD 隐藏零功耗，并完整适配 `UIAccessibility.isReduceTransparencyEnabled` 与 iOS 14–18 回退。
+  - Android 手机/平板与 iOS/iPadOS 完整保留并升级「长按 `>= 350ms` 激活 `2.0×` 倍速 → 左右横滑切换 `1.25× / 1.5× / 2.0× / 3.0×` → 上滑 `>= 48dp` 锁定倍速」状态机，支持两侧双击步进、多指/来电/切集中断复位及 `PlaybackController` 单行放宽复用常驻细进度条；Android TV 保留 `SeekGesture` 遥控加速预览与 `TvMarkerHost`，新增遥控焦点 `3` 秒跳过倒计时与定时关闭；Windows / macOS `DesktopPlayerHud` 支持 `2.5s` 静止隐藏、滚轮音量、`←` / `→` 加速预览、`Esc` 取消、`S` / `[` `]` 倍速与 `D` 弹幕开关（Windows 保持 `winFastGlass` 无模糊底板）。
+- **清洁室 30 秒分片弹幕引擎与字幕置顶 Z 轴修正（Android TV / 手机平板 / Windows / macOS / iOS / iPadOS）**：默认服务地址为空 `""`，仅在用户配置兼容服务或导入本地弹幕文件后生效；实现 `mmdanmu://v1` 来源绑定、有符号有效时钟（负偏移不冻结 `0.0s` 弹幕）、`30s` 窗口拉取与 `60%` 预取、`{w-1, w, w+1}` 三窗口无缝跨界、`HTTP 410` 单飞重试（单窗最多 `1` 次、单集 `<= 3` 次）、`180ms` Seek 防抖取消、线性运动学尾缘无碰撞轨道与 `O(N)` 静态 ReDoS 拦截器（屏蔽词在窗口入缓存时预过滤，不在绘制帧重复匹配）；严格修正双端渲染层序为 `视频 -> 弹幕 -> 字幕 -> HUD`，Android TV 补齐 `30` 帧 `P90` 帧耗时自适应降行（`2..8` 行）。
+- **分级进入转场、极光氛围、F8 丝带加载与 5 幕新手引导（非 Lite 全端）**：Flutter 端提供 `player_enter.frag` 门户转场 + `IosNativeRouteGate.runWithPlaceholders` 单帧无黑洞占位 + 减少动态效果 / 着色器失败 / `> 16ms` 截图三重自动降级（Windows 保持 `185ms` 快速缩放过渡），Android 端分层提供 API 33+ AGSL `RuntimeShader`（全出血竖屏不遮挡首帧）、API 23–32 硬件 `RenderNode`（冻结 `GlassworkSurface` 重采样并保留已缓存模糊材质）与 TV `<= 220ms` 零着色器轻量化缩放；非 TV/Windows 端空态、关于与引导页接入 `aurora` 极光背景，缓冲状态统一升级为 `1.6s` 金属丝带 `M` 加载器；新增适配触控/宽屏/遥控器全焦点链的 5 幕独立新手引导（配 `14` 张程序化生成的 `360×540` 8-bit 索引 PNG 虚构「示例」海报，总计 `320,175` 字节）与最多展示 `3` 次的首播操作提示。
+- **桌面专属 Anime4K `v4.0.1` 实时超分（Windows / macOS）**：内置 MIT 许可 `bloc97/Anime4K v4.0.1` 6 枚官方 GLSL 着色器并经 SHA-256 校验，支持播放器内 **「关闭 / 性能 / 均衡 / 画质」** 热切换（`> 1080p` 提示显卡负载）；Windows 仅在开启预设时临时切至 `spline36`，关闭立即恢复低开销 `bilinear`；移动端、iOS 与 HarmonyOS NEXT 严格隐藏禁用。
+- **跨端隔离与验证边界**：Apple TV 与 HarmonyOS NEXT 本轮保持 `0.1.1` 只读未改，新增 Flutter 逻辑均已通过 `!OhosRuntime.isOhos` 隔离。在提交 `78017bfb79cf4430681436b53cfcf67b77f44e5b` 上已通过 `check_public_content.py`（`1513` 文件）、`sync_readme_versions.py --check`、GitHub Actions 多端流水线 `44857333769` 全 7 任务（含 Windows/macOS/iOS 三端各 `1179` 项 Flutter 测试通过与 `9` 项平台专属跳过、`libmpv-2.dll` `13` 项与 `Mpv.framework` `3` 项媒体回放校验、Xcode `26.6` `.ipa` 编译与 `API 23` 校验）及本地官方正式签名 Android/Lite 打包（`627` 应用类 API 23 字节码校验、`170` 项 `native Guard import` 与 `194` 项 TV Lite JVM / `8` 项 TLS 检查）；8 类物理真机 A/B 对照验收尚待执行。
+
+## 2026-11-20 原生 iOS 26 Liquid Glass 全面升级、全屏影院搜索重构与脚本扩展包/自建网关（iOS / iPadOS 0.5.34）
+
+- [iOS / iPadOS 0.5.34](docs/releases/ios-v0.5.34.md)
+- **原生 iOS 26 Liquid Glass 控件体系与零跳动转场**：接入原生 `UIGlassEffect` 62pt 4+1 悬浮 Dock（下滑折叠为右下角品牌标志圆形玻璃球及原生 `UIMenu`）、不限条数分组片源/仓库 `UIMenu`、原生 `UISegmentedControl`、`UISheetPresentationController` 筛选弹层、居中原生隐私空间密码面板及 `UISwitch` / `UISlider`；通过 `MarcoInteractiveCircleGlassControl` 预尺寸创建与 `IosNativeRouteGate` 路由即时接管，根治跨页黑屏遮挡、暗到明闪烁与图标缩放跳动，并优化观看历史弹窗流畅度与边界渐隐。
+- **全屏液态玻璃影院搜索（B + A + C）**：重构全局搜索为深色影院全屏页 + 底部悬浮液态玻璃搜索胶囊（随键盘平滑抬升）与原生圆形关闭按钮；零态支持可单条删除的最近搜索胶囊与零额外请求的「本源热播」3 列海报墙；搜索结果支持原生分段控件在「智能聚合」（跨源同名归并影院卡 + 色标直达片源胶囊）与「全部海报」间切换，并由横向命中片源筛选条取代旧版窄侧栏。
+- **系统级 iOS 26 设置页与「本地优先」`.so` 线路扩展体系**：重构设置页为 `22pt` 圆角内嵌分组卡片 + 折叠大标题 + 页内搜索；落地热插拔 `marco-adapter-pack-v1` 本地脚本扩展包与可选个人自建 `marco-spider-gateway-v1` 网关（含 UDP `41978` 局域网发现、零依赖自建网关模板 `gateway/` 及设置页内置新手图文教程与一键复制工具）。
+
+## 2026-11-19 鸿蒙智慧屏 Apple TV 同款柔光大屏 UI、全端沉浸式详情与选集重构、无 Node 嵌入式 CatPaw/DRPY/Guard 运行时（Apple TV 0.1.1 · HarmonyOS NEXT 0.1.1）
+
+- [Apple TV 0.1.1](docs/releases/appletv-v0.1.1.md) · [HarmonyOS NEXT 0.1.1](docs/releases/harmonyos-v0.1.1.md)
+- **修复鸿蒙端“安装包缺少 CatPaw 本机运行组件”并双端补齐嵌入式 QuickJS-NG DRPY2 / Guard 运行时**：鸿蒙端新增纯 Dart + QuickJS-NG 进程内运行引擎（`catpaw_embedded_engine.dart` / `catpaw_crypto.dart`）直接加载包内 `libquickjs_c_bridge_plugin.so` 与 `37` 项 `assets/catpaw/` 资产，彻底摆脱外部 Node 依赖；Apple TV 端同步新增 `CatPawCrypto.swift` + `DrpyGuardHost.swift` 并在 `.ipa` 内置 `26` 项 `catpaw/` 与 `6` 项 `js-host/` 资产。
+- **鸿蒙智慧屏 UI 1:1 对齐 Apple TV 客厅视觉规范**：引入 `极光青翠`、`暮色流光`、`深海晨雾`、`暖金影院`、`星云紫夜`、`冰川银雾` 6 套渐变柔光主题、3 档柔光浓度与海报色彩氛围联动；重构居中悬浮玻璃顶栏、16:9 宽屏继续观看（修复默认焦点导致分类胶囊被遮挡问题）、6 列精选片库、玻璃直播/搜索/片库与双栏系统设置工坊。
+- **Apple TV 与鸿蒙双端沉浸式剧集详情页 & Apple TV 选集页布局重构**：双端剧集详情升级为全屏剧照背景 + 多段渐隐遮罩 + 底部磨砂线路/选集坞（含 `4K 云盘` 与 `HLS` 徽标）；重构 Apple TV `EpisodeSelectionView` 为独立顶栏 + 线路切换 + 每页 20 集分组胶囊 + 5×4 零溢出玻璃网格。
+
+## 2026-11-19 iPad 全屏沉浸播放、设置页卡片呼吸感、首页秒开缓存与片源/封面精准度升级（iOS / iPadOS 0.5.33）
+
+- [iOS / iPadOS 0.5.33](docs/releases/ios-v0.5.33.md)
+- **iPad / iPhone 全屏播放自动隐藏顶栏与底部小横条**：开启 `UIViewControllerBasedStatusBarAppearance` 并通过原生 `MarcoFlutterViewController` 接管状态栏与底部 Home Indicator 自动隐藏及边缘手势延后，修复 iPad 全屏观影时系统顶栏和底部小横条常驻不隐藏的问题。
+- **iOS 设置页卡片呼吸感升级与搜索日志 3 行收敛**：重构设置页分组卡片圆角、行高、渐变图标徽章与精炼副标题层级；将全站搜索片源异常提示限制在 3 行高度内并支持独立滚动条上下滑动，避免挤压影视结果网格。
+- **首页秒开快照缓存、CatPaw DoH 防污染与详情封面防错配**：新增首页分类与海报列表快照缓存实现首帧秒显，复用常驻 `drpy-bootstrap-worker` 与 24 小时 `.jar` 磁盘缓存；为本机 `drpy-http` 补齐 `gzip / deflate` 解压与阿里 / 腾讯 DoH 自动回退并优化 WEX / FTY 检索路径；移除详情页无作用域 `img&&src` 兜底并清洗标题内嵌更新集数后缀，修复《兰香如故》等剧集误显顶部推广横幅《主角》封面的问题。
+
+## Android 电视 / 盒子 0.5.26（code 90）
+
+- V17电视界面、导航与大字号焦点、搜索联想及隐私隔离、暂停标记、续播字幕和伪装媒体识别。
+- [变更与实际验证边界](docs/releases/android-tv-v0.5.26.md)。API28隔离包完成合成隐私切换、页面重建、冷进程恢复与限定升级数据回归；Android6原生和真实网盘路径等未覆盖项目明确保留。
+
+## 2026-11-17 新增 Apple TV（tvOS）与 HarmonyOS NEXT（手机 / 平板 / 智慧屏）双系统首发支持（Apple TV 0.1.0 · HarmonyOS NEXT 0.1.0）
+
+- [Apple TV 0.1.0](docs/releases/appletv-v0.1.0.md) · [HarmonyOS NEXT 0.1.0](docs/releases/harmonyos-v0.1.0.md)
+- **原生 Apple TV（`tvos/`，tvOS 16.0+）客户端首发**：基于 Swift 5.9、SwiftUI 与 AVKit 打造 10 英尺大屏遥控焦点界面（顶部导航栏、自适应海报墙、详情选集页、Siri Remote 焦点反馈与系统语音/键盘搜索），内嵌 C 源码静态编译的 QuickJS-NG 脚本宿主，支持 JSON / XML CMS、加密订阅解码、多仓切换与 M3U / TXT 直播。
+- **HarmonyOS NEXT（`flutter/ohos/`，API 12+）通用客户端首发**：单 `.hap` 安装包自适应鸿蒙手机、平板 / 2in1 与鸿蒙智慧屏（大屏自动切换 10 英尺遥控焦点边框与局域网扫码配对界面）；基于鸿蒙 Stage 模型封装原生 ArkTS `AVPlayer` + `XComponent` GPU 硬件纹理零拷贝播放插件（`OhosAvPlayerPlugin`）、系统安全凭据存储插件（`OhosSecureStoragePlugin`）与 CMake 原生 `libmarco_qjs.so` 脚本引擎。
+- **双新系统完整支持 4K 网盘扫码授权、6 路并发 Range 分片代理与全端同步互通**：Apple TV 与鸿蒙（含智慧屏）设置页均内置夸克、UC、百度网盘、阿里云盘四盘扫码授权与本机 `127.0.0.1` 6 路并发滑动窗口分片回环代理（支持尾部索引秒跳与 `401`/`403` 自动刷新）、4K / HDR10 / 杜比视界 / HLG 徽标识别、多音轨与内封字幕切换，并与 Android / iOS / Windows / macOS 完整互通 `marco-movie-sync` v2（WebDAV 云同步与局域网直连同步）及 `marco-movie-backup` 备份文件。
+
+## 2026-11-17 多端片源兼容、交互体验与同步备份升级（Android 手机/平板 0.5.26 · Android Lite 0.5.7 · iOS / iPadOS 0.5.32 · Windows 0.5.24 · macOS 0.5.19）
+
+- [Android 手机 / 平板 0.5.26](docs/releases/android-mobile-v0.5.26.md) · [Android Lite 0.5.7](docs/releases/android-lite-v0.5.7.md) · [iOS / iPadOS 0.5.32](docs/releases/ios-v0.5.32.md) · [Windows 0.5.24](docs/releases/windows-v0.5.24.md) · [macOS 0.5.19](docs/releases/macos-v0.5.19.md)
+- **桌面端交互与沙盒导入修复（Windows / macOS）**：macOS 补齐 `com.apple.security.files.user-selected.read-write` 用户自选文件沙盒权限与内存字节读取兜底，修复本地订阅与离线 `.zip` 配置包选择无响应（`#57`）；Windows 修复中文输入法拼写组合态回车提前触发残缺搜索及直播频道筛选问题（`#27`）；优化桌面播放器鼠标微小位移防抖（需累计位移达标才唤醒控制栏）并将空闲自动收起时间缩短至 `2.2s`（`#50`）。
+- **网盘伪装 `.mp3` 视频识别、本地协议与弹幕推送兼容（全端非电视端）**：夸克、UC、百度、阿里云盘分享自动将 `>= 15 MiB` 的伪装 `.mp3` 识别为视频并在 `mpv` / `ExoPlayer` 优先启用视频轨道与 MP4/MKV/FLV/AVI 容器魔数嗅探（`#31`）；Android `LocalProxy` 新增回环 `/action` 与 `/proxy?do=danmaku` 弹幕/字幕推送接口（保留防跨站来源校验，`#36`）；支持 `clan://` 本地存储协议解析（`#41`）及 `CspEngine` 损坏 JAR 自动清缓存重下与脱敏诊断提示（`#28`）。
+- **Android 6 HTTPS 证书兼容、移动端搜索流畅度与 Lite 单站直导（Android 手机/平板 / Android Lite）**：为 API 14–23 注入 `[系统信任库 + ISRG Root X1]` 复合 TLS 信任链并补齐 `SniOverrideSocketFactory` 全重载 SNI 透传（`#55`）；Android 手机端多源并发搜索增加 `220ms` 节流、触摸滑动期间延后重排与条目视图复用（`#45`）；Android Lite 支持单采集站 JSON/XML 接口地址直接包装导入（`#55`）。
+- **WebDAV 仅同步订阅源模式与 JSON 备份文件读写（Windows / macOS / iOS / iPadOS / Android 手机/平板）**：WebDAV 同步新增「同时同步观看历史与收藏」开关（关闭后仅同步订阅源并保留远端已有历史/收藏数据，实现多设备共用订阅但观看记录隔离，`#44`）；桌面端与 iOS 备份恢复弹窗支持直接导出与选择 `.json` 备份文件（`#47`）。
+
+## 2026-11-16 Windows 柔光界面更新（Windows 0.5.22）
+
+- [Windows 0.5.22 更新说明](docs/releases/windows-v0.5.22.md)
+- 新增顶部导航、柔光渐变与自定义图片背景，重排首页、发现、直播、收藏历史、详情和设置。
+- 播放器新增底部悬浮控制栏，原有功能集中在常用操作与「更多」菜单，保留完整播放、网盘、离线下载、同步备份与隐私空间能力。
+- 新增背景持久化、无效图片、缩小窗口与详情操作的专项回归检查。
+
+## 2026-11-15 4K 网盘秒拉秒解析、6 路并发分片代理与同站死链回捞升级（Android TV 0.5.25 · Android 手机/平板 0.5.25 · iOS / iPadOS 0.5.31 · Windows 0.5.21 · macOS 0.5.18）
+
+- [Android 电视 / 盒子 0.5.25](docs/releases/android-tv-v0.5.25.md) · [Android 手机 / 平板 0.5.25](docs/releases/android-mobile-v0.5.25.md) · [iOS / iPadOS 0.5.31](docs/releases/ios-v0.5.31.md) · [Windows 0.5.21](docs/releases/windows-v0.5.21.md) · [macOS 0.5.18](docs/releases/macos-v0.5.18.md)
+- **4K 网盘原画 6 路并发分片回环代理与首尾秒拖（全端）**：Flutter 端（iOS / iPadOS / Windows / macOS）新增 `NetdiskRangeProxy`，Android 端（电视 / 手机与平板）升级 `LocalProxy` 分片预取引擎，默认启用 `6 路 × 1 MB` 滑动窗口并发分片拉流（最多缓存 `24 MB`），完整支持 `HEAD` 与 `HTTP 206 Partial Content` 字节区间请求、MKV/MP4 文件尾部索引秒跳（自动中止旧偏移预取，防止缓冲阻塞）及上游 `401` / `403` 签名过期实时刷新重连。
+- **MacCMS / 玩偶系 4K 网盘全站兼容与同站同名死链自动回捞（iOS / iPadOS / Windows / macOS）**：新增统一 `WoggNetdiskAdapter`（覆盖玩偶哥哥、木偶、蜡笔、剧透、快影、虎斑、蜗牛、多多、闪电、至臻、米粒、星剧社等 20+ 套 4K 弹幕/原盘站点）与 PanSou 四盘均衡聚合（易搜、米搜、盘搜、聚剧等，按网盘类型轮询配额防单一死链霸榜）；修复详情页真实下载容器提取避免抓偏推荐位，当主条目网盘分享全部取消或目录为空时，自动并发回捞同站其他画质/版本同名条目补齐可用剧集。
+- **夸克 / UC / 百度 / 阿里网盘分享解析加固与自愈能力提升（全端）**：补齐夸克与 UC 桌面/移动双 UA 自动切换及临时转存根目录空间清理兜底，修复百度网盘子目录原始 `sekey` 透传契约与直链解码兼容，对已取消分享、空目录及 RAR/7z/分卷压缩包资源给出精准中文诊断而非笼统报错。
+- **本机 CatPaw / DRPY 回环引擎防挂死自愈与抗 DNS 污染（全端）**：修复 iOS 前后台挂起后 Node / QuickJS 回环端口失活导致的 `Connection refused` 连锁报错，加入健康探活、退避重启与 6 Worker 并发搜索隔离；全端内置并发 RFC 8484 DoH（阿里 / 腾讯 DNSPod）清洁 IP 解析与 HTTPS SNI 保持重连，并补齐 Android 端 `Spider.client()` / `safeDns()` / `multiReq` 及 QuickJS `//bb`（`CATOP`）字节码与本地 `js-host` 公共库兜底。
+
+## 2026-11-15 电视端 HDR10/HEVC 画质与交互焕新、全端播放器防误触锁屏及全新金属胶片 M 品牌图标（Android TV 0.5.24 · Android 手机/平板 0.5.24 · Android Lite 0.5.6 · iOS / iPadOS 0.5.27 · Windows 0.5.20 · macOS 0.5.17）
+
+- [Android 电视 / 盒子 0.5.24](docs/releases/android-tv-v0.5.24.md) · [Android 手机 / 平板 0.5.24](docs/releases/android-mobile-v0.5.24.md) · [Android Lite 0.5.6](docs/releases/android-lite-v0.5.6.md) · [iOS / iPadOS 0.5.27](docs/releases/ios-v0.5.27.md) · [Windows 0.5.20](docs/releases/windows-v0.5.20.md) · [macOS 0.5.17](docs/releases/macos-v0.5.17.md)
+- **HDR10 防闪烁与 HEVC / 杜比视界偏绿色彩修复（Android TV / Android 手机与平板）**：新增 HDR 持续激活保护（`hdrSessionActive`），在 HDR10 / HLG / Dolby Vision 片源播放期间禁止将视频输出从硬件 `SurfaceView` 切换为 `TextureView`，并在 HDR 会话内停用 UI 层高频 Alpha 渐变动画与高光重绘以消除面板 HDR 模式反复切换导致的频闪；针对 HEVC 缺失色彩元数据或杜比视界 Profile 5（`dvhe.05` / `dvh1.05`）专有 IPT-PQ-C2 色彩空间不被设备解码器支持的情况，补齐分辨率自适应 BT.709 / BT.601 默认色彩标准（不覆盖已声明的 BT.2020 HDR 元数据）、硬件 HEVC 解码器优先排序及 Profile 5 软解/不支持设备的安全回退与提示，解决画面偏绿偏紫问题。
+- **电视端右上角全屏时长/时钟胶囊、片头片尾专属图标与首页退出二次确认（Android TV）**：全屏播放且控制栏收起时，右上角新增黑曜石半透明胶囊常显「已播时长 / 总时长 · 现在时间」（拉起底部工具条或弹层时自动隐藏，支持在设置中开关）；重新设计现代悬浮卡片模式下的「片头 `[→`」与「片尾 `←]`」专属几何矢量图标，彻底与「下一集 `▶|`」图标区分；电视端首页按遥控器返回键（且无侧栏/弹窗打开）时新增二次退出确认弹窗（默认聚焦「继续观看」防误退）。
+- **选集详情页豆瓣评分与烂番茄指数精准展示（Android TV / Android 手机与平板）**：扩展 CMS 详情字段（`vod_douban_score` 等）与简介文本（含 PTGen 全角空格 `◎豆瓣评分　8.9`、「烂番茄新鲜度高达 94%」等格式）双通道结构化提取，严格过滤 `0.0` / `10.0` 等无效占位分值，在选集/详情页清晰展示真实「豆瓣 ★ X.X」与「烂番茄 XX%」徽标（无真实数据时绝不伪造展示）。
+- **播放器防误触锁屏模式（Android 手机与平板 / Windows / macOS / iOS / iPadOS）**：播放控制栏新增一键「锁屏」开关；锁屏后自动收起全部控制条并拦截双击暂停、滑动快进快退/亮度/音量调节、返回键及桌面窗口标题栏误触，轻触/单击画面仅浮现独立「解锁」胶囊按钮，安心握持或全屏观影不怕误触。
+- **全平台金属胶片丝带 M 品牌图标焕新（全端）**：统一升级 Android 电视端图标与横幅 Banner、Android 手机自适应/单色图标、Android Lite 图标、Windows `.ico`、macOS `.icns`、iOS / iPadOS AppIcon 及应用内品牌标识为全新黑曜石底金属胶片丝带「M」视觉设计。
+
+## 2026-11-14 全平台订阅线路分组编删、电视扫码搜索与 Dock 投屏升级（Android TV 0.5.23 · Android 手机/平板 0.5.23 · Android Lite 0.5.5 · iOS / iPadOS 0.5.26 · Windows 0.5.19 · macOS 0.5.16）
+
+- [Android 电视 / 盒子 0.5.23](docs/releases/android-tv-v0.5.23.md) · [Android 手机 / 平板 0.5.23](docs/releases/android-mobile-v0.5.23.md) · [Android Lite 0.5.5](docs/releases/android-lite-v0.5.5.md) · [iOS / iPadOS 0.5.26](docs/releases/ios-v0.5.26.md) · [Windows 0.5.19](docs/releases/windows-v0.5.19.md) · [macOS 0.5.16](docs/releases/macos-v0.5.16.md)
+- **订阅源各线路手动分组、单条编辑与单条/批量删除（全端）**：Windows、macOS、iOS / iPadOS、Android 电视、Android 手机/平板及 Android TV Lite 全版本「切换片源 / 线路管理」新增分组筛选胶囊栏与「管理分组 / 批量分组 / 批量删除 / 恢复已删线路」操作；支持对任意单条线路手动移动或新建分组、手动编辑线路名称/分组/API 地址/解析 `playUrl`/扩展 `ext`/可搜索开关、一键重置为订阅原始参数以及删除与恢复单条线路；修改按订阅原始站点标识持久化，刷新或重导订阅后自动保留用户自定义分组与编删设置。
+- **电视端搜索二维码手机扫码输入（Android TV / Android Lite）**：电视端全局搜索页与 Lite 搜索页新增「扫码输入 / 手机扫码输入」入口，生成带一次性随机令牌的局域网手机网页输入二维码；手机扫码后可直接打字或语音输入片名推送至电视并立即触发搜索，免除遥控器逐字母选词输入。
+- **电视端新增投屏接收功能并常驻 Dock 栏（Android TV / Android Lite）**：电视端右侧/顶部悬浮 Dock 栏（及 Lite 顶栏与首页快捷栏）新增「投屏」入口；同时内置 UPnP / DLNA 标准媒体渲染器（支持主流视频 App 在同一 Wi-Fi 下直接搜索「Marco Movie TV / Lite」投屏播放并同步进度与音量）与局域网扫码网页直投遥控器（支持直接推送 `.m3u8` / `.mp4` 直链、附带可选 `Referer` / `User-Agent` 及手机端播放/暂停/快进快退/音量控制）。
+- **片源防拦截回退、更多 `Wex` / `FTY` / `WoGG` 兼容与全端稳定性加固**：补充 `JumiTV` 与多套 `Wex` / `FTY` / `WoGG` 结构化纯数据提取适配器，优化站点镜像自动切换、Cloudflare / 验证码拦截识别及本机回环代理绕过；升级全端凭据安全存储、原子文件持久化、WebDAV 坚果云子目录与 ETag 并发保护、桌面端拖拽/滚轮与播放快捷键及未适配线路灰显原因提示。
+
+- [Engineering/CI] CI 构建与工程架构现代化（Lane G § G1–G6）：
+  - G1 (Flutter 目录结构规范化与路径同步)：
+    - 将 `flutter/src` 规范化迁移至 Flutter 标准的 `flutter/lib` 目录结构；同步更新 `flutter/prepare_platform.py`（增加弃用防护与异常拦截）、CI 工作流触发路径（`.github/workflows/http-source.yml`）、开源合规检查（`scripts/check_public_content.py`）及全平台构建脚本文档。
+  - G3 (CI 隔离触发分支对齐与构建检查自动化)：
+    - 修正 `.github/workflows/android-update-isolation.yml` 触发分支指向 `main`；验证 `scripts/test_lite_jvm.py` 自动化集成至全平台 CI 流程。
+  - G4 (生产故障诊断与脱敏日志管道)：
+    - 实现 `AppLog` 日志管道与双层循环缓冲区（内存最近错误 + 磁盘滚动文件 `error.log` / `error.log.old` 各 512KB，总容量严格限定不超过 1MB）；自动挂钩 `FlutterError.onError` 与 `PlatformDispatcher.instance.onError` 全局未捕获异常；
+    - 严苛红线：内建 6 轮全自动脱敏过滤，涵盖 Bearer/Basic 授权头、Cookie/Set-Cookie、URL 内嵌凭据、敏感 URL Query 参数（token, sign, password, key 等）及私有 token/cookie 字段，确保绝无凭据外泄；
+    - 桌面端与 iOS 设置页提供「导出诊断日志包」一键导出与剪贴板复制功能。
+  - G5 (播放器 Stream 订阅生命周期安全释放与海报缓存内存治理)：
+    - `player_screen.dart:dispose()` 统一保存并显式取消全部 10 个 `_player.stream.*.listen` 订阅，防止后台泄漏播放状态与持有废弃上下文；
+    - `poster_image.dart` 海报缓存改造：新增 500 容量限制的 `LruMap`，替换 7 处无界静态海报缓存，海报尺寸预解码采用 `ImageDescriptor.encoded` 并保证 `finally` 块中立即释放原生图片显存。
+  - G6 (版本号单一可信源与 README/构建脚本动态同步)：
+    - `scripts/build_lite.py` 动态加载 `android/edition-versions.json`，解决构建版本硬编码与发版脱节问题；
+    - 同步 `README.md` 第 5 行各端版本号至当前真实发版版本；新增 `scripts/sync_readme_versions.py` 脚本支持 `--check` 校验，并纳入 CI 自动化质量门禁。
+
+- [Security/All] 全平台安全加固（Lane F § F1–F8）：
+  - F1 (平台级安全凭据存储与无损迁移)：
+    - Flutter: 新增 `SecureCredentialStore` 抽象并基于 `flutter_secure_storage`（`9.2.4`）接入平台安全凭据存储（Windows 采用 DPAPI，iOS / macOS 采用系统 Keychain），`StorageService` 维持内存缓存同步访问，启动自动对旧版 SharedPreferences 明文及旧混淆凭据文件执行写入成功后才删除旧数据的迁移（旧文件解密失败时保留为 `.bak` 备份并提示用户重新输入，底层持久化失败时显式抛出异常），SharedPreferences 不再驻留敏感明文凭据；
+    - Android: 新增 `SecureStorage`，采用 `AndroidKeyStore` 托管密钥的 AES-256-GCM（系统随机生成 IV）加密存储敏感配置凭据（具体是否具备硬件级密钥隔离取决于设备系统实现），在后台同步线程确认密文 `commit()` 成功后安全清除旧版 `movie` 明文，KeyStore 不可用时保留明文存储，密钥永久失效时自动移除别名并提示重新输入密码；
+    - TV Lite: 新增 `SecureStorage`，基于设备特征盐与随机 IV 采用 AES/CBC/PKCS5Padding 加密持久化凭据，兼顾 API 14+ 旧电视系统兼容与静态配置防窃取。
+  - F2 (基于 PBKDF2-SHA256 的加盐隐私 PIN 密码防护)：
+    - Flutter: 基于 `package:crypto` 在后台 `Isolate.run` 中执行 16 字节随机盐与 100,000 次迭代的 PBKDF2-HMAC-SHA256 密码哈希派生与恒定时间比较（界面同步展示加载状态），新哈希格式为 `pbkdf2:sha256:<len>:100000:<salt>:<hash>`；支持旧版单次 SHA-256 哈希及明文 PIN 密码在首次验证通过后平滑无感升级。
+  - F3 (明文 HTTP WebDAV 敏感凭据保存二次警示)：
+    - Flutter / Android / TV Lite 三端在用户配置带有密码且使用明文 `http://` 的 WebDAV 服务时，在保存或测试连接前弹出二次确认警告对话框（Flutter 端仅在服务地址或密码发生变化时弹出），提示局域网明文传输密码风险，经用户显式确认后方可提交。
+  - F4 (非受信任明文 HTTP Spider 插件预警与仅 HTTPS 插件策略开关)：
+    - Android 电视与手机设置中新增「仅允许 HTTPS 插件」（`only_allow_https_plugins`）安全策略开关（默认关闭）；开启时严格拦截所有明文 HTTP 插件下载并防止跨协议重定向；未开启时遇到缺少 MD5 校验的明文 HTTP Spider 插件自动记录安全警告并弹出 Toast 提示。
+  - F5 (Ed25519 签名更新清单按需校验与发布 CLI 工具)：
+    - Flutter: 引入零外部依赖纯 Dart RFC 8032 Ed25519 签名验证器与规范化 JSON 摘要验签；更新公钥常量默认留空（正式启用需项目所有者离线生成密钥对，私钥不进入仓库）；配置公钥后，未包含 `signature` 字段的线上清单记录日志并按兼容逻辑继续解析，包含 `signature` 字段时校验签名并仅解析签名覆盖的 `payload`（拒绝外层篡改字段），验签失败则跳过当前来源继续尝试备用通道（如 GitHub Releases）；
+    - CLI: 新增纯 Python RFC 8032 更新清单签名工具（`scripts/sign_manifest.py`），不含内置测试密钥，支持离线生成密钥文件并通过命令行参数（`--key-file`）或环境变量（`MARCOMOVIE_SIGN_KEY_FILE`）读取私钥文件对更新清单签名。
+  - F6 (现代 TLS 传输协议与根证书链兼容加固)：
+    - Android: 配置 `network_security_config.xml`，移除非受信任的全局明文流量声明，并打包内置 Let's Encrypt `ISRG Root X1` 根证书（`res/raw/isrg_root_x1.crt`）；
+    - TV Lite: `build_lite.py` 构建时打包 Conscrypt 2.5.2 引擎（`classes.dex` 及 `lib/armeabi-v7a/libconscrypt_jni.so`），并在 `NetworkTls` 中装配内嵌 ISRG Root X1 的复合 `X509TrustManager`（缓存复用 `SSLContext`、`TrustManager` 与 `SSLSocketFactory`；Conscrypt 加载抛出 `Throwable` 时记录日志并自动回退至系统 TLS），解决旧版 Android 4.0-7.0 (API 14-24) 电视机因根证书过期导致的 HTTPS SNI 与 Let's Encrypt 证书握手失败问题。
+  - F7 (TV Lite ConfigServer 局域网配对端点生命周期加固)：
+    - TV Lite `ConfigServer` 设定 5 分钟固定生命周期（`SESSION_LIFETIME_MS = 300,000`），ServerSocket 动态超时超时自动退出监听；单次请求设定 20 秒超时（`REQUEST_TIMEOUT_MS = 20,000`）；进入请求立即验证对端是否为局域网/回环地址（`isAllowedLanPeer`），非局域网请求即刻返回 403 Forbidden，过期会话返回 410 Gone 并主动关闭套接字。
+  - F8 (Flutter 局域网同步端点会话超时与套接字优雅关闭)：
+    - `LanSyncServer` 增加会话超时主动守护定时器（`_expiryTimer`），到期自动优雅释放 ServerSocket；当客户端在会话过期后访问时，响应 HTTP 410 Gone 并等待响应刷新完毕后通过微任务异步关闭套接字，防止端口长期暴露被外部扫描利用。
+
+- [Conformance/All] 三端规范一致性测试套件与解析对齐（Lane H § H1–H4）：
+  - 建立三端（Flutter / Android Java / TV Lite Java）通用的 20 组规范一致性测试用例库（`shared/conformance/case_01` 至 `case_20`），全面覆盖 UTF-8/UTF-16 BOM、透明 GZIP、图片隐写、2423 Hex-AES 解密、Base64 混淆、尾随逗号与注释剥离、JSON null 容错、缺省类型自动推断、无扩展名脚本源、相对路径解析、多仓聚合与 StoreHouse、数据列表分页展开、高级播放列表（`vod_play_list` / `player_info`）、请求头安全继承与扩展优先级、XML 采集源、解析器回退、混合线路直链优先排序与超大扩展参数拦截；
+  - 实现 Flutter 端一致性测试运行器（`flutter/test/conformance_test.dart`），对齐 Header 白名单继承与平台能力映射；
+  - 实现 Android 端 pure-JVM 独立一致性测试运行器（`android/tests/run_conformance_checks.py` & `ConformanceChecks.java`），修复 BOM 过滤、`data.list` 嵌套解析与 `vod_play_list` 复杂线路映射；
+  - 实现 TV Lite 端一致性测试运行器（`scripts/test_lite_conformance.py` & `LiteConformanceChecks.java`），补齐纯 JVM StAX/XML Pull 与 Base64 隐写兼容，并在 CI 工作流中全自动运行三端一致性防护回归。
+
+- [Android] 性能与稳定性优化（Lane E § E1–E5）：
+  - E1: 播放进度高频更新解耦为内存书签秒级刷新，磁盘持久化节流至最多每 15 秒写入一次；暂停、退出、切集与后台切出保持即刻保存；JSON 序列化与持久化移入后台单线程守护执行器（`playback-storage`）并全量采用 `.apply()`；完成全项目 22 处 `.commit()` 审计，UI 线程全面消除同步阻塞写盘，仅在致命未捕获异常退出前保留 1 处强刷；
+  - E2: `SourceController` 订阅保存（`ConfigStore.write`）从主线程移至后台 worker 执行器异步落盘并声明 `synchronized` 同步写保护，消除主线程 `fsync` 导致的抽帧卡顿；
+  - E3: 手机端 ZIP 扩展包导入支持手动跟随跨协议 HTTP/HTTPS 3xx 重定向（最多 5 跳），自动维护并透传重定向 Cookie，拦截非法协议与凭据注入，强制 `finally` 释放网络连接防套接字泄漏，严格校验 28 MB 上限；
+  - E4: 弹幕拉取重定向跨域时自动剥离 `Authorization`、`Proxy-Authorization`、`Cookie` 等源站敏感凭据，同域重定向安全继承并保留有效会话凭据；
+  - E5: 动态获取应用真实版本号组装播放器 User-Agent（兜底 `MarcoMovie/0.5.22`），替换硬编码的 `0.2.0`；全面消除 11 处缺失 `Locale.ROOT` 的大小写转换，杜绝土耳其语等特异 Locale 下引起的 `.ZIP` 扩展名失效、海报防盗链失效、频道搜索异常与剧集规整错位。
+
+- [Flutter/Storage] 存储架构升级与播放进度节流（Lane D2 § D4）：
+  - 将订阅配置（subscriptions.json）与观看历史（watch_history.json）从 SharedPreferences 迁移至独立原子 JSON 文件；
+  - 保持同步 API 内存缓存与原子替换写文件（.tmp 写入、flush 刷新、安全重命名）；
+  - 启动自动无损迁移旧版 SharedPreferences 存储并清理旧键；修复非 UTF-8 异常字节与损坏历史隔离备份（watch_history_corrupt_<ts>.json）及写保护锁，防止崩溃损坏文件被破坏性覆盖；
+  - 订阅文件（subscriptions.json）支持字节级容错读取与安全 UTF-8 解码；
+  - 连续播放进度写入节流至最多每 30 秒落盘一次，暂停、完播、切集、后台及退出时即时强制落盘；支持数据目录注入隔离测试。
+- [Flutter/UI] 未适配片源灰显展示与诊断原因（Lane D2 § D5）：
+  - 站点列表保留全部解析站点，暴露 availableSites 供仅需可用站点的调用方使用；
+  - 对齐全平台统一 7 种能力状态（ok、needs-jar、unsupported-type、adapter-missing、ext-too-large、custom-site-url、parser-required）与标准中文提示；
+  - 站点选择器未适配站点灰显展示（0.52 透明度、暗化边框、淡化未适配角标、隐藏星标），点击弹出诊断提示对话框而不切换线路；
+  - 片源总数统一显示为“可用 X / 共 Y”，默认启动片源自动优选可用站点。
+- [Android/Lite] 统一配置拉取策略与站点可见性（Lane C2 § C5, C6）：
+  - 配置拉取双 UA 自动回退：默认 okhttp/3.15 请求，遇到 HTTP 错误或 HTML 网页拦截时自动回退至 Safari 桌面 UA 重试；
+  - 跨重定向保留同域 Cookie（最多 5 跳），跨不同域重定向时严格剥离 Authorization 与 Cookie 敏感请求头；
+  - 接受全部 2xx 响应状态码（200-299）；
+  - 网页拦截精确诊断：当配置地址返回 HTML 网页（Content-Type 为 text/html 或内容以 <!doctype / <html 开头）时，明确提示“地址返回的是网页而不是配置（可能需要登录或被拦截）”；
+  - TV Lite 解除 identity 编码限制，支持透明 gzip 解压缩；
+  - Android gunzipIfNeeded 增加解压炸弹保护，解压超过 4MB 上限时显式抛出错误，不再静默截断；
+  - 建立全平台统一的 7 种站点能力状态（ok、needs-jar、unsupported-type、adapter-missing、ext-too-large、custom-site-url、parser-required）及标准中文解释；
+  - Android 站点选择器片源计数显示为“可用 X / 共 Y”，点击不可用站点时弹出具体原因；TV Lite 站点列表不可用站点灰显并附带具体原因说明。
+- [Android/Flutter/Lite] 修复坚果云 WebDAV 同步 404 错误：根目录自动追加 MarcoMovie/ 子目录，补齐递归父目录 MKCOL 创建，优化 404/409 诊断提示。
+- [Windows/macOS] 桌面端交互体验优化：支持鼠标拖拽滚动；横向列表支持滚轮横向滚动与悬停翻页箭头；半屏贴靠（宽度≥700）保持侧边栏导航；设置最小窗口尺寸（720x520）；播放器新增快捷键（M 静音、N/P 切集、[] 调速、Ctrl/Cmd+W 退出）。
+- [Android/Lite] 订阅解析与格式容错：增强 JSON null 容错（新建 Json.java，使用 JSONObject.NULL 覆盖测试）；缺少 type 的 HTTP 站点默认按 CMS 0/1 解析；支持无扩展名 type 3 脚本源（严格排除 .jar 与 /csp_ 路径）；完善 ext 相对路径解析（支持 http/https/file 来源）；TVBox 2423 结束标记强制偶数对齐并过滤空白。
+- [Flutter] 订阅解析与性能优化：播放线路保留全部解析线路并优先排序直链；观看历史与订阅配置增加内存缓存，避免主界面重复全量解析卡顿；TVBox 2423 密文结束符强制偶数位对齐。
+- [WebDAV/All] 同步可靠性升级：支持 ETag 并发冲突检测与 412 重试；三端防覆盖合并与历史损坏自动备份；私密源记录隔离保留；桌面端关窗前安全推送；Android 同步对话框内存泄露与崩溃防护；播放中推送频率节流。
+
+## 2026-11-12 全平台观影交互、片源网盘兼容与桌面沉浸式升级（Android TV 0.5.22 · Android 手机/平板 0.5.22 · iOS / iPadOS 0.5.25 · Windows 0.5.18 · macOS 0.5.15）
+
+- [Android 电视 / 盒子 0.5.22](docs/releases/android-tv-v0.5.22.md) · [Android 手机 / 平板 0.5.22](docs/releases/android-mobile-v0.5.22.md) · [iOS / iPadOS 0.5.25](docs/releases/ios-v0.5.25.md) · [Windows 0.5.18](docs/releases/windows-v0.5.18.md) · [macOS 0.5.15](docs/releases/macos-v0.5.15.md)
+- **单部影片独立片头片尾与播放交互优化（全端）**：将片头、片尾时长由全局共用重构为按单部影片（`site + vodId`）本机独立记录（严格隔离隐私空间且不写入多端同步载荷）；播放页点击片头/片尾按钮时优先自动代入并保存当前播放进度（或距片尾剩余秒数），并提供一键恢复与微调步进；同时新增独立开关的「播放页常显时间」功能，可在控制栏隐藏时于画面右上角常驻显示当前时间。
+- **首页交互统一、海报防闪与观影记录即时刷新（全端）**：移除首页底部的「加载更多影片」按钮，全端改为向下滚动接近底部时自动加载下一页；分类筛选面板改为默认收起、再次点击当前分类或筛选按钮展开；优化手机与各端海报内存缓存复用与列表键值映射，修复连续快速翻页时封面闪烁问题；补齐播完自动退出与返回时的观看历史持久化及首页即时刷新。
+- **多订阅 `Wex` 插件兼容与网盘解析稳定性提升（Windows / macOS / iOS）**：在不执行外部原生 `.so` / DEX 的前提下，新增 32 套 `Wex` 纯数据提取与直连/网盘协议适配器（支持瓜子、独播、文才、小枫、贱片、师兄、粉猪、咸鱼、追剧、柚子等线路）；引入系统代理异常自动直连回退（`ResilientHttpClient`），修复网盘分享目录翻页、预热剧集尚未发布分享链接及跨盘备选自动回退异常，并清理详情页底层 `FormatException:` 前缀。
+- **Windows 沉浸式窗口栏、中文安装向导与升级防重复建标，以及全平台更新日志自动归纳**：Windows 端隐藏传统系统灰白标题栏并升级为无边框沉浸式渐变顶栏（全屏自动隐藏）；Windows 安装程序切换为简体中文界面，修复覆盖升级时在桌面重复新增快捷方式图标的问题；同时在全端应用内更新页与下载镜像站上线更新内容自动摘要与分类归纳展示。
+
+## 2026-11-12 全平台多端网络同步 v2 上线（Android TV 0.5.21 · Android 手机/平板 0.5.21 · Android Lite 0.5.4 · iOS / iPadOS 0.5.24 · Windows 0.5.17 · macOS 0.5.14）
+
+- [iOS / iPadOS 0.5.24](docs/releases/ios-v0.5.24.md) · [Windows 0.5.17](docs/releases/windows-v0.5.17.md) · [macOS 0.5.14](docs/releases/macos-v0.5.14.md) · [Android 电视 / 盒子 0.5.21](docs/releases/android-tv-v0.5.21.md) · [Android 手机 / 平板 0.5.21](docs/releases/android-mobile-v0.5.21.md) · [Android Lite 0.5.4](docs/releases/android-lite-v0.5.4.md)：全平台打通统一的 `marco-movie-sync` v2 多端网络同步协议（向下兼容 v1 与 `marco-movie-backup`），同时支持用户自配 WebDAV（坚果云 / Nextcloud / Alist / 群晖 NAS 等，支持多级目录 `MKCOL` 自动创建、启动静默拉取与进度/收藏/订阅变更自动防抖推送）与同一局域网 5 分钟随机令牌点对点双向免云盘直连同步（`/configure/<token>/sync`）。
+- 新增默认开启的「同时同步我的订阅源配置」独立开关：新安装的手机、平板、电脑或电视只需连接 WebDAV 或扫码局域网同步一次，即可一步拉取公开订阅仓库、观看历史进度与收藏列表并自动激活可用片源；关闭开关时仅同步观看进度与收藏且完整保留云端已有订阅（Android Lite 写回时亦无损保留标准版/桌面端的多份订阅）；同时为 Android 手机/平板开放「已添加源」（`ConfigLibrary`）多订阅切换与删除同步，并在跨端打开缺失源站的历史/收藏条目时自动回退至聚合搜索。
+- 严格执行隐私与凭据本机隔离：隐私空间（私密订阅、私密站点及其历史与收藏，含混合订阅中带 `isPrivate` / `private` / `hidden` / `space:"private"` 或「隐私 / 私密」分组的条目）、本机 `file://` 文件配置、四大网盘账号 Cookie / Token 及 Emby 凭据均严格保留在本机，绝不写入 WebDAV 或局域网同步载荷，也不会被远端同步覆盖。
+- 691 项 Flutter 自动化测试、16 项 Android `CloudSync` v2 离线协议检查、67 项 Android Lite API 14 单 DEX / JVM 检查、API 23 模拟器回归及多端原生构建（`b851a910ff321820f5ac3354c39387e028de7bdd`，多平台构建 `43147174023`、片源回归 `43147174099`、API 23 回归 `43147174165`、公共内容守卫 `43147173948`）全部通过，未声明特定第三方外部 WebDAV 服务及全部实体机型的穷举验收。
+
+## 2026-11-12 iOS / iPadOS 0.5.23 多订阅插件规则适配、选集页秒开提速与豆瓣 / 烂番茄真实评分恢复
+
+- [iOS / iPadOS 0.5.23](docs/releases/ios-v0.5.23.md)：在不执行外部 DEX / JAR / `.so` 的前提下，新增 21 套 `Guard` 纯数据提取与协议适配器（补齐多版本插件包 `AppTT` 映射与 `mmshare://` 网盘分享自动展开）及纯 Dart `CspRuleEngines`（`csp_XBPQ` / `csp_XYQ` / `csp_XPath*`）、`api.php/v1.vod` 与相对路径 JSON 配置支持；「切换片源」自动过滤纯提示/推送伪站点并默认收起未适配折叠组。
+- 优化详情选集页（`DetailScreen`）加载链路：进入详情页自动取消后台搜索与翻页任务，`JsSourceHost` 支持 `detail` / `play` 高优插队，`CmsClient` 引入持久连接池复用、5 分钟详情缓存与并发 Single-Flight 合并，网盘超时收敛至 `8s`，推荐卡片改为直连点播源 4 路并发首胜竞速并支持已有剧集首帧直出、延后次要百科资料请求。
+- 恢复选集页经标题与年份核验的真实豆瓣评分（`豆瓣 ★ X.X`）与烂番茄新鲜度（`烂番茄 XX%`）徽章，支持源站字段与公开检索结果双通道提取及负缓存；对应剧集无真实评分数据时严格隐藏徽章，绝不估算。
+- 688 项 Flutter 自动化测试、无 JIT `CatPaw` 回归及多端原生构建（`77dc5924f44fb7f8d5f55871f8828997ce6d1e35`，构建记录 `43092631701`、iOS 运行时回归 `43092631818`、片源回归 `43092631681`、内容守卫 `43092631795`）全部通过，未声明实机与私人账号全片验收。
+
+## 2026-11-11 Android 手机 / 平板 0.5.20
+
+- [手机 / 平板端 0.5.20](docs/releases/android-mobile-v0.5.20.md)：将手机端“我的云盘”（`AccountPanel`）重构为与 iOS 端一致的全屏二级页面（黑曜石深灰卡片、盘序优先横幅与夸父 / 优汐 / 嘟嘟 / 阿狸双层网盘卡），并修复 `PluginDialogStyler` 因窗口默认内边距与定宽容器导致扩展网盘弹窗右侧按钮越界被裁切的问题，统一为 iOS 深灰玻璃胶囊样式。
+- 修复浏览独立扩展片源后覆盖 `CspEngine` 全局代理加载器导致本地代理直播源（如“牛播一”）报“没有可识别的频道”的问题，补充 `Source.copy()` 令牌隔离、GB18030 / GBK 与前置 `#EXTVLCOPT` 直播列表解析，以及直播流去 `Range` 预探测、IJK 兼容解复用与 HLS / TS 双向自动回退。
+- 随手机端安装包内置 16KB 页面对齐的 `arm64-v8a` Media3 原生解码扩展（FFmpeg 音频、libgav1 AV1、libvpx VP9，`decoders-1.5.1-arm64-v1`），修复 64 位手机“解码组件”显示未能加载的问题。
+
+## 2026-11-11 Windows 0.5.16 4K 连续缓冲与硬解优化、海报人物防误拉及界面流畅度提升
+
+- [Windows 0.5.16](docs/releases/windows-v0.5.16.md)：重构 `CloudMediaLease` 与 `LocalMediaLease` 为 `4 MiB` 阈值零停顿连续推流（消除逐分片 `StreamIterator` 套接字暂停），将桌面端 `libmpv` 点播内存缓冲提升至 `256–512 MiB`、`cache-pause-wait` 调至 `4–5s`、启用 Windows `auto-safe` / `d3d11va-copy` 硬解与 `bilinear` 轻量缩放并支持播放中持续卡顿自动降档，解决 4K 资源“放一秒卡一秒”问题。
+- 修复豆瓣 `subject_suggest` 未拦截 `celebrity` 人物词条与 `/view/personage/` 头像路径导致《谷雨》（2026）等剧集海报拉取错误的问题；补齐影视年份匹配、`title@year` 缓存隔离、百科人物/节气过滤与源站有效海报保护，并升级磁盘缓存至 `marco_poster_cache_v5` 自动清理旧污染缓存。
+- 新增 Windows 桌面 UI 渲染与路由快路径（关闭逐组件离屏 `BackdropFilter` 拷贝、采用 185ms 单层 `RepaintBoundary` 页面过渡、按需构建当前底栏标签页、移除全视口滚动 `ShaderMask` 并改为静态降采样缓存模糊背景与按键精准海报通知），大幅改善切换动画与滚动掉帧。
+- 686 项 Flutter 自动化测试与 Windows x64 原生构建及打包 `libmpv` 回放回归（`b2a23f1b082ca471b6d9f4d4590d09cf0d46527a`，构建记录 `43051022050` / `130629223487`、片源回归 `43051022516`、内容守卫 `43051021918`）全部通过，未声明用户私人网盘账号实机全片验收。
+
+## 2026-11-11 Windows 0.5.15、macOS 0.5.13 与 iOS / iPadOS 0.5.22 内置本地媒体代理网关与三级二次解析更新
+
+- [Windows 0.5.15](docs/releases/windows-v0.5.15.md) · [macOS 0.5.13](docs/releases/macos-v0.5.13.md) · [iOS / iPadOS 0.5.22](docs/releases/ios-v0.5.22.md)：新增内置本机 `127.0.0.1` 通用媒体流代理网关（`LocalMediaLease` / `PlayerLocalMediaSession`），在进程内统一接管防盗链 `Referer`、`Origin`、`User-Agent` 与动态 `Set-Cookie` 会话，跨域 `302` CDN 跳转保留防盗链头并剥离源站敏感凭据，支持无后缀 `#EXTM3U` 重写、未加密 TS 伪装图片头剥离与分离音轨伴随代理。
+- 新增三级二次解析与网页媒体提取器（`WebMediaResolver`），支持片源 `playUrl`、`site.playUrl` 与订阅级 `parses` 多解析器轮询（兼容自定义请求头与 JSON / HTML 解析接口）、MacCMS `player_aaaa` `encrypt` 0/1/2 与双层 `<iframe>` 直链提取，并在 iOS / macOS 接入原生非持久化静音 `WKWebView` 媒体嗅探（`HeadlessMediaWebSniffer`）兜底。
+- 修复 `CmsClient` 拉取订阅与片源接口遇到同域重定向时丢失 `Set-Cookie` 的问题；将 `CloudMediaLease` 的 `.m3u8` 重写与去 `Range` 保护扩展至夸克、UC、百度全部网盘通道，并在本地缓存与离线下载中保留 `parses` 配置。
+- 677 项 Flutter 自动化测试与多端原生构建及 `libmpv` / `Mpv.framework` 回放回归（`738f650d744161e84bf8ba32964da98df65f4bf4`，构建记录 `43023663465`）全部通过，未声明用户私人账号实机全片验收。
+
+## 2026-11-11 iOS / iPadOS 0.5.21 电视直播修复、原生多级设置重构与 T4 / Appgz / AppTT 片源适配
+
+- [iOS / iPadOS 0.5.21](docs/releases/ios-v0.5.21.md)：修复电视直播 `proxy://` 包装地址解包、自动过滤不支持的本机 `127.0.0.1` 代理源、自动绕过失效本机系统 HTTP 代理，并支持单频道多线路自动回退起播。
+- 移除一级设置页版本号并归位至「关于与更新」（内嵌软件更新卡片）；将各级设置项、网盘账号中心、「切换片源」与「管理线路」统一重构为原生 iOS 系统设置风格全屏 `CupertinoPageRoute` 二级 / 三级页面，支持侧滑返回且不再与底部 Dock 重叠。
+- 修复 iOS `NodeMobile` 无 ICU 环境下 `TextDecoder({ fatal: true })` 导致 `T4` 点播源误报 `guard_artifact_invalid` 的问题；修复 `SourceHttp` `POST` 请求 `Content-Length` 头并正式启用 `csp_AppgzGuard`（瓜子）与新增 `csp_AppTTGuard`（热播）直连点播协议适配。
+- 665 项 Flutter 自动化测试与多端原生构建回归（`6b2c7b7c0972d54c1159a5f941fc6c62c957b0a2`，构建记录 `43002694017`）全部通过。
+
+## 2026-11-11 Android 电视 / 盒子 0.5.20
+
+- [电视端 0.5.20](docs/releases/android-tv-v0.5.20.md)：新增默认启用的新版悬浮卡片播放界面（支持在播放设置中与经典工具栏切换），按屏幕物理分辨率比例自适应控制卡片、弹窗与各级字号，重绘全套圆形按钮与上拉菜单矢量图标、重做右上角细体双圆点时钟，并修复 Android 9（API 28）`SeekBar` 兼容性。
+- 保留 Dock 导航栏原版胶囊毛玻璃外框，将内部滑动焦点框收敛为低调方形圆角样式；将电视端“观看历史”重构为带集数角标、百分比与底部进度条的竖版海报墙。
+- 优化 `FocusMotion`、`GlassSelection`、`GlassworkSurface`、`TvScrollView` 与 `HomeAmbient` 的焦点动画、着色器矩阵复用与毛玻璃节流采样，改善滚动切换与连续移焦帧率。
+
+## 2026-11-11 iOS / iPadOS 0.5.20 与 macOS 0.5.12 四大网盘跳转登录、百度播放与并发搜索修复
+
+- [iOS / iPadOS 0.5.20](docs/releases/ios-v0.5.20.md) · [macOS 0.5.12](docs/releases/macos-v0.5.12.md)：修复阿里云盘扫码确认后因官方 `bizExt` 采用 GBK 中文编码导致的验证报错；为 iOS / iPadOS 新增原生 `WKWebView` 授权壳层（`marco_movie/netdisk_auth`），打通百度网盘（`bdnetdisk://com.baidu.passport/grantweb` 原生授权页）、阿里云盘（本机免密 / 淘宝跳转 / 验证码与相册扫码）、夸克及 UC（iPhone / iPad 独立 `appkey` 协议）本机跳转授权与扫码双通道登录。
+- 修复带提取码百度网盘分享 `sekey` 二次编码及区域 CDN 重定向问题、夸克分享目录末页误报与详情页失效备用分享刷屏折叠、全站搜索共享插件包并发下载争抢报错，以及 iOS 设置页底部 Dock 高遮罩遮挡问题。
+- 658 项 Flutter 自动化测试及多端原生构建回归（`ba5e9a0240af0d2b8dd4a770e65430e4ac861a4a`）通过，未声明用户私人账号实机全片验收。
+
+## 2026-11-11 Android 手机 / 平板 0.5.19
+
+- [手机 / 平板端 0.5.19](docs/releases/android-mobile-v0.5.19.md)：将手机端设置页改为页面内一级分类 → 二级详情全屏导航（移除底部弹窗抽屉），并将网盘账号中心、全部剧集、通用选择器及扩展弹窗统一改为屏幕居中悬浮液态玻璃卡片。
+- 修复 `PluginDialogStyler` 使用系统资源 ID 调用 `View.setTag` 导致点击云盘内按钮闪退的问题；恢复正片详情选集页自动切换高清竖版海报并保留续作/分季序号隔离。
+- 优化播放资源拉取速度：进入详情或切换页面立即释放后台多源检索与扩展锁竞争，优先采用同档位网盘直连原画地址，跳过云盘与本地代理多余的预探测请求并并行预备播放器。
+
+## 2026-11-11 Android 手机 / 平板 0.5.18
+
+- [手机 / 平板端 0.5.18](docs/releases/android-mobile-v0.5.18.md)：扩展续作阿拉伯数字与罗马数字双向检索及漫剧降权排序，修复详情页竖版封面被模糊搜索覆盖导致的漫剧串图与分季误串联。
+- 重构手机端设置页为与 iOS 端一致的液态玻璃双列/单列胶囊网格与底部面包屑抽屉；重设计顶栏网盘账号中心，并为扩展原生登录/扫码弹窗加入运行时液态玻璃主题层。
+- 移除详情页无评分时的估算分数，统一全集/分季/筛选/Emby/隐私空间深色玻璃弹窗，补齐底部安全区、直播分组分页加载、收藏移除与横屏集数标题。
+
+## 2026-11-11 Windows 0.5.14 网盘高码率无限加载修复
+
+- [Windows 0.5.14](docs/releases/windows-v0.5.14.md)：修复本地 `CloudMediaProxy` 在 `libmpv` 分段 `Range` 探测关闭套接字后未及时取消上游网盘流导致的带宽争抢与 `429` 并发限流（并发上限提升至 16、改为 256 KB 分批回压刷新，并修复百度跨域重定向请求头过滤异常）。
+- 修复 4K 原画首帧解码在 `00:00` 提前解除起播监控及 `_videoWidth == 0` 阻断自动降档的问题：首帧需推进至少 250 ms 才确认起播，首播窗口（`< 3s`）持续缓冲 12 秒无进展时自动降档至下一可用清晰度（如 `原画 -> 4K -> 超清`）或备选网盘线路，并在失败浮层提供手动“切换画质”入口、缓冲期间保持控制栏常显。
+- 修复 Windows 端 `libmpv` `cache-on-disk` 创建临时缓存失败报错并保留 `demuxer-lavf-o` 协议白名单与分段重试配置；657 项 Flutter 与原生解码库回归检查通过，未声明用户真实网盘账号全片验收。
+
+## 2026-11-11 Android 电视 / 盒子 0.5.19
+
+- [电视端 0.5.19](docs/releases/android-tv-v0.5.19.md)：Dock 栏 6 个图标改为 `1:1` 原生像素对齐高清绘制；顶部 Dock 模式下左上角品牌标志固定在顶层并与 Dock 栏齐平，不随内容下移。
+- 分类栏取消“更多分类”与尾部“筛选”按钮，单行横向滑动完整展示全部类目；切入具体分类自动展示三行筛选，下移浏览海报时自动折叠为单行已选摘要条（未选条件则收起）。
+- 修复 CatPaw / T4 扩展筛选参数未透传、XML 分类字段缺失及 CMS 站点筛选失效问题。
+
+## 2026-11-11 Windows 0.5.11 / macOS 0.5.10 录屏反馈修复
+
+- [Windows 0.5.11](docs/releases/windows-v0.5.11.md) · [macOS 0.5.10](docs/releases/macos-v0.5.10.md)。
+- 修复实际桌面订阅的另一版插件适配、夸克原画媒体会话及轮换、大文件 Range 与 HLS 请求，并补齐起播超时和跨订阅搜索区分。
+- 两端各 578 项检查与原生构建通过，包含打包解码库的合成鉴权 HEVC/MKV 进度和定位检查。真实账号原片与物理 Mac 验收范围见[复核记录](docs/desktop-recording-regressions-20261111.md)。
+
+## 2026-11-11 Android 电视 / 盒子 0.5.17
+
+- [电视端 0.5.17](docs/releases/android-tv-v0.5.17.md)：分类获得焦点立即切换，分类栏与 Dock 使用连续滑动的液态玻璃选中框。
+- 筛选改为分类栏下可展开、收起的三行；Dock 可放在右侧或顶部，图标重绘为清晰矢量路径。
+- 设置及长更新说明改为小步滚动；修复取消旧请求后仍可能发送兜底请求的并发问题，保留多源及加载优化。
+- API 23 电视模拟器 337 项检查通过，未作实体电视验收。
+
+## 2026-11-10 Android 电视 / 盒子 0.5.16
+
+- [电视端 0.5.16](docs/releases/android-tv-v0.5.16.md)：分类入口提前显示，取消过时请求并限制详情预取，减少后台任务造成的额外等待；复用已有剧集与有效缓存。
+- 支持多次添加订阅并保留旧源，在片源面板的“已添加源”中切换；同一地址再次导入更新原订阅。
+
+## 2026-11-10 Windows 0.5.10 / macOS 0.5.9 iOS 反馈同类问题修复
+
+- [Windows 0.5.10](docs/releases/windows-v0.5.10.md) · [macOS 0.5.9](docs/releases/macos-v0.5.9.md)。
+- 修复百度扫码会话和状态、网盘线路标签与自动跨网盘恢复、旧观看记录／收藏编号及播放器按钮重复点击误触背景手势。
+- 补齐原分享子目录、提取码、部分目录提示、分享取消与暂停后播放代理生命周期；保留原文件和真实网盘归属。
+- Windows 568 项、macOS 568 项 Flutter 测试及原生构建通过，安装包、SHA-256 与对应源码已独立发布。真实账号和 4K/HDR 实机播放仍需验证。
+
+## 2026-11-10 Windows 0.5.9 / macOS 0.5.8 原片源拉取修复
+
+- [Windows 0.5.9](docs/releases/windows-v0.5.9.md) · [macOS 0.5.8](docs/releases/macos-v0.5.8.md)。
+- 修复原片源被替换、旧详情混入其他来源线路及网盘脚本未读取正确登录凭据的问题；保留原目录、文件和真实画质。
+- 两端原生构建与各 461 项 Flutter 测试通过，安装包、SHA-256 和对应源码已独立发布；真实账号及影片播放仍需实机验证。
+
+## 2026-11-10 Android 电视 / 盒子 0.5.15
+
+- [电视端 0.5.15](docs/releases/android-tv-v0.5.15.md)：电影、剧集等分类获得焦点后自动切换，无需再次按确认；快速移开焦点时取消待执行的切换，避免过时分类抢回页面。
+
+## 2026-11-10 审阅修复维护版本
+
+- [Windows 0.5.8](docs/releases/windows-v0.5.8.md)
+- [macOS 0.5.7](docs/releases/macos-v0.5.7.md)
+- [Android 手机 / 平板 0.5.16](docs/releases/android-mobile-v0.5.16.md)
+- [Android 电视 / 盒子 0.5.14](docs/releases/android-tv-v0.5.14.md)
+- [Android Lite 0.5.2](docs/releases/android-lite-v0.5.2.md)
+
 # 版本记录
+
+## 未发布 — 订阅兼容修复中
+
+Android 手机/平板（0.5.14）与电视（0.5.12）的已验证升级与修复已按各平台独立版本号发布。以下跨端验证及实验仍在继续，不能视为 iPhone 或其他端已更新。
+
+- Python 请求保留二进制内容，修复 Session Cookie 属性与同名 Cookie 的域隔离。
+- 为指定版本 T4 插件加入本机配置解析和共享适配，保留真实分页、影片及剧集标识；两条样例已取得目录、详情和 HLS 清单，其中一条搜索仍要求网站验证。
+- 补充 Appgz 加密协议协议实验与自动测试；实际线路未完成验证，暂不开放应用入口。
+- 增加 iOS 原生运行回归，ARM64/iOS 26.2、Intel/iOS 18.5 各 28 项通过；完整 iOS 构建与 172 项 Flutter 测试通过，仍不代表实机起播已验收。
+- 每次正式更新按平台和版本记录新增、修复、验证范围及已知限制，并同步到镜像站现有更新记录区域，保留旧版本说明和站点样式。
+
+iPhone 仍需完成指定订阅及插件线路的独立运行、实际播放验收后再发包。详见 [iPhone 发布条件](docs/ios-source-acceptance.md)。
+
+## Android 4.0+ 轻量版 0.5.1 — 2026-11-09
+
+完整说明：[Android 4.0+ 轻量版 0.5.1](docs/releases/android-lite-v0.5.1.md)。
+
+- 完善电视端大屏多列网格与遥控器高对比焦点体系：新增统一顶部导航栏、4～5 列海报网格、2～3 列片源网格与低内存异步海报缓存加载器（`LiteImageLoader`），修复横向分类胶囊缺少焦点高亮的问题。
+- 升级影视详情页与大剧集分组：新增海报横幅、多播放线路标签栏、剧集区间分组标签栏（`1-40集`、`41-80集`……解除 150 集截断限制）、跨源换源、观看历史断点续播与收藏夹持久化（`LiteStore`）。
+- 新增遥控器屏幕字母/数字键盘、全站聚合搜索与电视直播模块（支持 `TXT` `#genre#`、`M3U` `#EXTINF` 与 `proxy://` 内联直播源及全屏上下键换台）。
+- 升级电视播放器 OSD 控制栏（4.5 秒自动隐藏、长按方向键阶梯加速快进、画面比例切换、连播下一集），扩展支持 MacCMS XML（`type=0`）、`GZIP` 与 `2423` Hex-AES 配置解码，并新增 `LiteMediaProxy` 本地回环 HTTP 媒体代理（桥接 TLS 1.2 HTTPS、自定义请求头、MP4 `Range` 与 `.m3u8` 分片地址重写）。
+
+## Windows 0.5.5 — 2026-11-09
+
+完整说明：[Windows 0.5.5](docs/releases/windows-v0.5.5.md)。
+
+- 恢复并完整适配 `👽玩偶哥哥┃4K弹幕`、`💡聚剧┃四盘`、`🎈盘搜┃四盘`、`🦋易搜┃四盘`、`🐌盘她┃夸父`、`🐞盘他┃嘟嘟`、`🌶️抠抠┃搜搜`、`🌈优汐┃搜搜`、`🧲新6V┃磁力` 等高质量四盘/4K弹幕线路，在「切换片源」中直接显示为可用并支持片库拉取、分类筛选、搜索与直连播放。
+- 全面扩展 `CspBridge` 通用 `csp_*` 站点适配，完整支持 `王二小放牛娃` 等主流 TVBox / 影视仓订阅中的 `花卷┃4K`、`观影┃4K`、`七味┃4K`、`盘库┃4K`、`虎斑┃4K`、`木偶┃4K`、`多多┃4K`、`快影┃4K`、`蜡笔┃4K`、`闪电┃4K`、`剧透┃4K`、`立播┃4K`、`原盘┃4K`、`蜗牛┃4K`、`盘迷┃4K`、`逸动┃4K` 及全系列秒播、漫剧、短剧、动漫、听书、儿歌、音乐、体育、虎牙/斗鱼/哔哩直播线路。
+
+## macOS 0.5.4 — 2026-11-09
+
+完整说明：[macOS 0.5.4](docs/releases/macos-v0.5.4.md)。
+
+- 恢复并完整适配 `玩偶哥哥┃4K弹幕`、`聚剧┃四盘`、`盘搜┃四盘`、`易搜┃四盘` 等四盘/4K弹幕线路，并全面支持 `花卷┃4K`、`观影┃4K`、`七味┃4K`、`盘库┃4K`、`虎斑┃4K`、`木偶┃4K`、`多多┃4K` 等主流 TVBox / 影视仓 `csp_*` 全系列点播、动漫、短剧、听书、儿歌、音乐、体育与直播源。
+
+## Windows 0.5.4 — 2026-11-09
+
+完整说明：[Windows 0.5.4](docs/releases/windows-v0.5.4.md)。
+
+- 完整同步 TVBox / 影视仓主流 `csp_*` 点播与直播站点跨端适配（`饭太硬` 订阅内全部 36 个非网盘点播/直播源均可用）：覆盖 `厂长┃不卡`、`海绵┃不卡`、`立播┃不卡`、`瓜子┃不卡`、`糯米┃秒播`、`文采┃秒播`、`热播┃多线`、`茉莉┃多线`、`剧圈┃多线`、`荐片┃多线`、`AI剧┃弹幕`、`易听┃音乐`、`有声┃小说`、`八八┃看球`、`多多┃回放`、`吃瓜┃看球`、`一直播┃直播` 等。
+- 新增远程 `drpy2.min.js` 规则与 `assets://js/lib/cheerio.min.js`、`crypto-js.js`、`cat.js` 模块内置解析支持，并在 Guard 脚本源失败时自动回退 `CspBridge` 聚合接口。
+- 优化「切换片源」面板：自动隐藏纯网盘类与空壳占位条目，将未适配插件收起为底部折叠项，并升级为双列/三列响应式网格与搜索过滤。
+
+## macOS 0.5.3 — 2026-11-09
+
+完整说明：[macOS 0.5.3](docs/releases/macos-v0.5.3.md)。
+
+- 完整同步 TVBox / 影视仓主流 `csp_*` 点播与直播站点跨端适配（`饭太硬` 订阅内全部 36 个非网盘点播/直播源均可用），支持远程 `drpy2.min.js` 与 `assets://js/lib/` 模块加载，并优化「切换片源」双列/三列网格与网盘/未适配折叠体验。
+
+## Windows 0.5.3 — 2026-11-09
+
+完整说明：[Windows 0.5.3](docs/releases/windows-v0.5.3.md)。
+
+- 修复含行首 `//` 或 `/* */` 注释的 TVBox / 影视仓配置及内嵌 `#EXTINF` `rules` 正则规则的配置导入失败问题。
+
+## macOS 0.5.2 — 2026-11-09
+
+完整说明：[macOS 0.5.2](docs/releases/macos-v0.5.2.md)。
+
+- 修复含行首 `//` 或 `/* */` 注释的 TVBox / 影视仓配置及内嵌 `#EXTINF` `rules` 正则规则的配置导入失败问题。
+
+## Windows 0.5.2 — 2026-11-08
+
+完整说明：[Windows 0.5.2](docs/releases/windows-v0.5.2.md)。
+
+- 同步订阅源与多仓兼容增强：支持 GZIP 压缩配置、图片隐写（`**`+Base64）、`2423` Hex-AES 加密配置、顶层 `jar` 与 `parses` JSON 解析列表回退、站点 `ua` 与 `ext.header`/`ext.headers` 请求头提取，以及本地 `.zip` 离线订阅包导入。
+- 同步脚本与扩展片源运行能力：支持 HTTP T4（`type: 4`）、本地 DRPY 规则（保留规则编码）、CatVod JS Spider（ES Module / CommonJS 词法依赖预载）、Python Spider 会话保持与本机代理，以及已移植 Guard 源（`Dm84`、`Auete`、`Bttwoo`、`T4`、`FY` 及图形验证码弹窗）。
+- 同步直播目录与直播源增强：新增 `LiveCatalogParser`，支持 TVBox `proxy://?do=live&type=txt&ext=` 直播目录解包、`lives[].api` 脚本直播源（`liveContent`）、嵌套 `groups`/`channels` JSON 直播结构、`#EXTVLCOPT:` / `#EXTGRP:` / `|Referer=...` 频道请求头及 Base64 / `**`+Base64 / Hex-AES 编码直播列表。
+- 切换分类筛选、切换直播源或离开详情页时主动取消过期请求；延续 0.5.1 原生无边框真全屏与平台独立更新通道。
+- 限制：其余尚未完成跨平台移植的 33 条 Guard / Android 插件线路不属于本版已完成范围。
+
+## macOS 0.5.1 — 2026-11-08
+
+完整说明：[macOS 0.5.1](docs/releases/macos-v0.5.1.md)。
+
+- 新增桌面端原生无边框真全屏播放：双击播放画面、`F`/`F11` 和全屏按钮统一切换真全屏，`Esc` 先退出全屏并恢复原窗口状态。
+- 同步订阅源、多仓、脚本源（HTTP T4、DRPY、CatVod JS、Python Spider、已移植 Guard 源）与直播目录（`LiveCatalogParser`、`lives[].api`、`proxy://?do=live&type=txt&ext=`、Base64 直播列表、`parses` 解析回退）完整适配。
+- 切换为按 macOS 独立检查更新（`updates/macos.json`），切换筛选、直播源或离开详情页时主动取消过期请求。
+- 0.5.0 客户端首次升级请从下载页手动下载 macOS 0.5.1 应用包；限制同上，未完成的 33 条插件移植不计为已支持。
+
+## Android 手机 / 平板 0.5.13 — 2026-11-09
+
+完整说明：[Android 手机 / 平板 0.5.13](docs/releases/android-mobile-v0.5.13.md)。
+
+- 优化首页分类（电影、剧集、综艺、动漫等）下滑刷新与分页加载体验：在选定任意非推荐分类时下拉刷新或下滑加载下一页，直接刷新或追加当前分类内容，不再默认重置弹回「推荐」页；同时保持横向分类胶囊栏与纵向列表的滚动位置稳定。
+
+## Android 手机 / 平板 0.5.12 — 2026-11-09
+
+完整说明：[Android 手机 / 平板 0.5.12](docs/releases/android-mobile-v0.5.12.md)。
+
+- 新增首页推荐卡片（「今日首推」巨幕卡片）独立开关（`show_hero_banner`，默认开启）：可在「设置 -> 界面外观与偏好」以及「完整高级设置 -> 首页与壁纸」中随时开启或关闭首页顶部的推荐大卡，支持与配置备份还原互通，切换后返回首页立即生效。
+
+## Android 电视 / 盒子 0.5.11 — 2026-11-09
+
+完整说明：[Android 电视 / 盒子 0.5.11](docs/releases/android-tv-v0.5.11.md)。
+
+- 修复云盘配置中心（`csp_MyDriveGuard` / `csp_MyDrive`）点击「登入自己网盘」或右侧导航栏「网盘」按钮时弹出 `扩展来源请求失败：JsonSyntaxException` 或 `IOException` 错误框的问题：在 `CspEngine` 中通过反射解包 `BaseSpiderGuard` 内层 `Spider` 实例并精确检测是否覆写 `Spider.action(String)`（`supportsCustomAction()`），对原生实现 `action` 的网盘扩展不再于返回空串后误调用 `detailContent`，并在首次触发交互前自动预热 `homeContent(true)`。
+- 修复 `PanConfig`、`Wexconfig`、`Config` 等通过 `detailContent` 触发弹窗的配置中心在返回空串时被 `CspEngine.detail` 判定为 `IOException("插件返回空结果")` 的问题：新增独立 `CspEngine.detailAction(String)` 接口，允许配置扩展静默弹出原生二维码/凭据对话框并返回空串。
+- 修复在 `csp_WexconfigGuard`、`csp_WexokconfigGuard`、`csp_Config` 等非 `MyDrive` 订阅下点击右侧「网盘」面板中的「网盘登录与启用」「网盘优先顺序」「网盘搜索顺序」时直接弹出 `LoginShow`、`panSortShow`、`panSourceSortShow` 字符串提示框的问题：为 `Wexconfig`/`Wexokconfig` 映射真实动作码（`quarkcookie`、`ucpancookie`、`aliyuntoken`、`panpaixu` 等），为 `csp_Config` 等通用配置中心动态读取分类与操作卡片列表供用户点选，并在 `SourceController.sourceAction` 拦截内部动作标识符回显。
+- 修复在 `MyDrive` 已登录网盘分类（如夸父、优汐、阿狸）下点击 JSON `vod_id`（`{...}`）云盘视频文件时被误判为配置动作卡片的问题。
+
+## Android 手机 / 平板 0.5.11 — 2026-11-09
+
+完整说明：[Android 手机 / 平板 0.5.11](docs/releases/android-mobile-v0.5.11.md)。
+
+- 同步修复 `csp_MyDriveGuard`、`csp_PanConfigGuard`、`csp_WexconfigGuard`、`csp_WexokconfigGuard` 与 `csp_Config` 等全系列云盘配置中心的交互报错（`JsonSyntaxException` / `IOException`）与内部动作码（`LoginShow` / `panSortShow` / `panSourceSortShow`）弹窗问题，支持底部抽屉动态拉取各配置中心的网盘扫码与排序操作。
+
+## Android 手机 / 平板 0.5.10 — 2026-11-09
+
+完整说明：[Android 手机 / 平板 0.5.10](docs/releases/android-mobile-v0.5.10.md)。
+
+- 新增全局搜索结果**线路筛选栏**（`MobileShell.renderSearchTab`）：在并发搜索结果上方提供横向滑动的片源胶囊条（`全部 (N)` + 各命中片源 `片源名 (k)`）以及一键呼出底部抽屉的「`筛选线路 ▾`」快捷按钮；随并发搜索返回实时刷新各线路命中计数，点击任意片源即可过滤仅查看该线路结果，且进入影视详情页后返回自动保持筛选状态。
+- 修复 `饭太硬`、`王二小放牛娃`、`玩偶哥哥` 等多个扩展片源的弹幕无法正常获取与渲染的问题：在 `LocalProxy` 补齐 `/proxy?do=ck` 端口探测响应（`200 ok`）与请求行 UTF-8 解码，在 `CspEngine` 实时同步内层 `DexClassLoader` 代理端口并新增 `com.fongmi.android.tv.event.RefreshEvent.danmaku(String)` 异步宿主事件桥接，并在 `DanmakuView` / `DanmakuData` 增强跨协议重定向、本机代理鉴权头注入、XML 非法控制字符清理与未转义特殊字符（`&` / `<`）容错解析。
+- 修复部分电视直播频道提示“这条剧集需要解析或使用了特殊协议，基础版尚未支持”及无后缀 HLS 直播源播放失败的问题：在 `PlaybackController.openPlayer` 与 `LiveController.playLive` 中将 `LocalProxy.rewrite` 前置到协议校验之前，支持 `proxy://`、`rtmps://`、`rtsps://`、`mmsh://`、`srt://`、`webrtc://`、`webview://` 网页嗅探及多线路自动择优与故障回退，修复 `LiveCatalog` 带 `?` 查询参数直播地址的 `$线路名` 尾缀剥离，并在 `MoviePlayer` 为无 `.m3u8` 后缀的直播流开启 MIME 嗅探与 HLS 容器自动回退重试。
+
+## Android 电视 / 盒子 0.5.10 — 2026-11-09
+
+完整说明：[Android 电视 / 盒子 0.5.10](docs/releases/android-tv-v0.5.10.md)。
+
+- 同步修复 `饭太硬`、`王二小放牛娃`、`玩偶哥哥` 等多个扩展片源的弹幕获取与解析链路：补齐 `LocalProxy` `/proxy?do=ck` 端口探测响应与 UTF-8 查询解码、内层 `DexClassLoader` 代理端口同步、`com.fongmi.android.tv.event.RefreshEvent.danmaku(String)` 异步弹幕推送桥接，以及 `DanmakuData` XML/JSON 容错解析。
+- 同步修复电视直播频道提示“这条剧集需要解析或使用了特殊协议，基础版尚未支持”及无后缀 HLS 直播流起播失败的问题：前置 `LocalProxy.rewrite` 代理重写，扩展 `rtmps`/`rtsps`/`mmsh`/`srt`/`webrtc`/`webview` 协议支持与多线路自动回退，修复带查询参数直播 URL 的 `$线路名` 剥离，并为无 `.m3u8` 扩展名的直播地址开启 HLS 嗅探与自动回退。
+
+## Android 电视 / 盒子 0.5.9 — 2026-11-09
+
+完整说明：[Android 电视 / 盒子 0.5.9](docs/releases/android-tv-v0.5.9.md)。
+
+- 修复双层加载器（`Init.loader()` + `InitOrigin`）网盘配置中心（`csp_PanConfigGuard` / `csp_PanConfig`）点击网盘配置偶发闪退的问题：在 `CspEngine` 中递归穿透内层 `DexClassLoader` 并将当前 `MainActivity` 绑定至 `InitOrigin.get().d`，将 `Application.mActivityLifecycleCallbacks` 注册及首次生命周期回放收敛至主线程执行，移除每次扩展请求重复重放 `onActivityCreated`/`onActivityStarted`/`onActivityResumed` 导致的 `android.R.id.content` 视图树并发修改，并在 `MainActivity.requestPermissions` 拦截插件后台线程发起的权限请求与扩展异常帧（`com.wexfnw.*` 及内层 `BaseDexClassLoader`）。
+- 修复点击网盘扫码登录及配置中心卡片无反应、不弹二维码的问题：`SourceController.sourceAction` 在扩展 `Spider.action(id)` 返回空串时自动回退调用 `detailContent(id)` 以触发 `PanConfig` 系插件内置的扫码/凭据弹窗，屏蔽占位详情 JSON 覆盖插件二维码弹窗，并在扫码弹窗关闭或切换开关后自动刷新当前配置分类状态；同时支持顶部“网盘与账号”面板（`AccountPanel`）直接唤起夸克、UC、百度、115、天翼、移动、光鸭、迅雷、123、哔哩等网盘扫码登录、网页配置中心推送与网盘线路排序，且电视端配置中心直接平铺展示全部 12 个网盘分类标签。
+
+## Android 手机 / 平板 0.5.9 — 2026-11-09
+
+完整说明：[Android 手机 / 平板 0.5.9](docs/releases/android-mobile-v0.5.9.md)。
+
+- 同步修复 `csp_PanConfigGuard` / `csp_PanConfig` 网盘配置中心点击网盘扫码登录、手动输入 Cookie/Token、清空凭据、网页配置中心及代理加速开关无反应的问题，支持 `action` 空响应自动回退 `detailContent` 触发插件原生弹窗，并在弹窗关闭后自动刷新当前网盘分类卡片状态。
+- 同步增强内层 `DexClassLoader`（`InitOrigin`）的 `Activity` 上下文绑定、主线程生命周期回调安全封装与顶栏“网盘与账号”抽屉面板全网盘扫码入口适配。
+
+## Android 手机 / 平板 0.5.8 — 2026-11-09
+
+完整说明：[Android 手机 / 平板 0.5.8](docs/releases/android-mobile-v0.5.8.md)。
+
+- 重构设置页左侧图标体系（`MobileShell.SettingIconView` + `SettingsScreen`）：告别同一子菜单共用单一图标的样式，为全部 22 类设置项（剪贴板粘贴、配置源码 `</>`、本地文件夹、电视直播天线、片源双向切换、模块化插件、播放器内核、硬件解码芯片、HDR 屏幕、连播下一集 `⏭`、片头片尾时间轴跃迁、字幕视窗、四角缩放、`Aa` 导航字标、毛玻璃图层、动态闪电、清空回收桶、更新云标、心电诊断脉冲、备份保险箱等）定制专属语义化矢量图标与多色圆角徽章。
+
+## Android 电视 / 盒子 0.5.8 — 2026-11-09
+
+完整说明：[Android 电视 / 盒子 0.5.8](docs/releases/android-tv-v0.5.8.md)。
+
+- 为电视端设置各层级条目（`SettingsScreen` + `MobileShell.SettingIconView`）全面配备 22 种专属语义化矢量图标与多色圆角徽章，使每项设置内容拥有直观对应的图形标识。
+
+## Android 电视 / 盒子 0.5.7 — 2026-11-08
+
+完整说明：[Android 电视 / 盒子 0.5.7](docs/releases/android-tv-v0.5.7.md)。
+
+- 优化选集详情页（`DetailScreen` + `ImmersivePoster` + `ImageLoader`）国外电影与国内动漫的 16:9 横版剧照/海报获取：将失效返回空列表的 `subject_suggest` 接口升级为 `m.douban.com/search` 多候选评分排序检索并拉取 `rexxar/api/v2/movie/{id}/photos` 横版剧照，将 `img4`–`img9.doubanio.com` 重写为 `img1.doubanio.com` 解决 CDN 防盗链挑战，并为哔哩哔哩番剧检索补齐 `buvid3` Cookie 与 `eps[0].cover` 横版封面回退及 `年番`/续集片名归一化匹配。
+- 修复字幕调整页（`PlaybackControls.showSubtitleAdjuster`）进入方向键位置微调时底层设置页面跟随滚动的问题：调节期间不再每次按键触发 `SettingsScreen` 全量重绘（改为关闭弹窗时刷新一次），同时锁定底层 `ScrollView` 焦点穿透与滚动位置，并将方向键事件闭环拦截在弹窗内。
+- 将电视端选集详情页（`DetailScreen.buildRatingAndCastRow`）评分升级为**豆瓣评分（`豆瓣 ★ X.X`）**与**烂番茄指数（`烂番茄 XX%`）**双徽章展示，并实时接入 `ImmersivePoster.resolveDoubanRating` 回填真实豆瓣评分。
+
+## Android 手机 / 平板 0.5.7 — 2026-11-08
+
+完整说明：[Android 手机 / 平板 0.5.7](docs/releases/android-mobile-v0.5.7.md)。
+
+- 优化影视选集详情页（`MobileDetailScreen`）竖版海报展示视野与标题区纵向排版：将海报展示窗口扩展至屏幕高度的 `85%`，并将片名、年份标签及豆瓣/烂番茄评分区域整体下移，大幅增加上半幅高清海报的完整露画面积。
+- 同步优化 `PortraitBackdropView` 海报构图重心与渐进磨砂模糊起始边界，使磨砂模糊紧贴下移后的片名顶部平滑过渡，兼顾大画幅海报视觉冲击力与下方简介/选集按钮的清晰阅读。
+
+## Android 手机 / 平板 0.5.6 — 2026-11-08
+
+完整说明：[Android 手机 / 平板 0.5.6](docs/releases/android-mobile-v0.5.6.md)。
+
+- 重构首页换源弹窗（`SourcePicker`）排版布局：将单列超宽卡片升级为双列（横屏/平板三列）高密度网格，合并顶部标题栏与片源计数徽章及“默认偏好源”入口，大幅减少卡片空白并提升同屏可见片源数量。
+- 优化播放页右侧竖置工具条与底部进度条布局：将右侧工具条收窄为紧凑胶囊（横屏 `48dp` / 竖屏 `52dp`）并拉长可视高度、上移至进度条上方，底部进度条实现左右等距居中对齐。
+- 修复手机从竖屏旋转为横屏后再转回竖屏时，界面未能恢复竖屏布局（卡在横屏 5 列与右侧导航栏）的问题。
+- 修复设置页底部抽屉选择器在部分场景下窗口宽度坍缩为窄条的显示异常。
+- 设置页内只有开启/关闭两种状态的选项全部升级为 iOS 风格胶囊拨杆开关（`IosSwitchView`），点击平滑切换且无需弹出抽屉。
+- 优化设置页卡片点击触控反馈：采用高对比毛玻璃表面高亮与微缩放动效，消除整卡半透明闪烁与整页重绘跳变。
+- 软件更新全面重构为 iOS 系统更新（`通用 -> 软件更新`）视觉风格，并确保检查更新与 APK 下载均优先拉取高速镜像站资源，失败自动无缝回退 GitHub；支持各平台版本号独立推进（`android/edition-versions.json`）。
+- 修复“我的云盘┃配置”片源下功能卡片（如“登入自己网盘”、“清除 Cookie”）被过滤或误入详情页导致配置失效的问题。
+
+## Android 电视 / 盒子 0.5.6 — 2026-11-08
+
+完整说明：[Android 电视 / 盒子 0.5.6](docs/releases/android-tv-v0.5.6.md)。
+
+- 修复 0.5.3–0.5.5 点击配置网盘（“我的云盘┃配置”及右侧导航栏“网盘与账号”面板）时闪退或被自动重置片源的问题：同步 `CspEngine` 插件生命周期至当前活跃 `MainActivity`、识别 `vod_tag="action"` 配置卡片并跳过后台详情预取。
+- 同步重构首页换源弹窗（`SourcePicker`）为三列紧凑网格布局，合并顶部标题栏、片源计数与“默认偏好源”胶囊按钮，消除大屏卡片多余留白。
+- 同步修复全屏字幕调节与样式抽屉窗口尺寸声明时机，确保在所有大屏设备上稳定铺满全屏。
+- 设置页布尔开关项升级为 iOS 风格胶囊开关（`IosSwitchView`），遥控器确认键原地平滑切换，消除整页刷新闪烁。
+- 软件更新页同步升级为 iOS 系统更新卡片式高级 UI，且更新检查与安装包下载均优先拉取镜像站资源，失败自动回退 GitHub；建立 `android/edition-versions.json` 独立版本机制，后续各端按各自节奏独立推进版号。
+
+## Android 手机 / 平板 0.5.5 — 2026-11-08
+
+完整说明：[Android 手机 / 平板 0.5.5](docs/releases/android-mobile-v0.5.5.md)。
+
+- 播放界面工具条重构为右侧竖置胶囊条，支持上下滑动选择功能，并与底部时间轴留出安全间距互不遮挡。
+- 影视选集详情页新增豆瓣评分（`豆瓣 ★ X.X`）与烂番茄新鲜度（`烂番茄 XX%`）双评分徽章展示。
+- 影视选集详情页海报背景升级为从片名纵向位置起向下渐进磨砂模糊与暗色过渡，上半幅人物主体保持高清锐利，下半幅文字阅读清晰无干扰。
+- 设置页内所有自定义配置项（含开关项与多档位选择项）统一改为底部抽屉选择器交互，移除点击直接循环切换模式。
+- 修复设置页及子页面条目需要二次点击（先聚焦再触发）的问题，全部改为触屏单击立即响应；适当加大各级设置卡片内边距与间距，增强版面呼吸感。
+- 手机端字幕调节直接进入全屏调试模式，支持双指捏合缩放字号、单指按住任意拖拽位置、水平/垂直中轴线指引与磁吸对齐，以及字号/粗细双滑轨与 8 款样式抽屉选择。
+- 播放界面左右滑动快进/快退时同步展示顶部与底部双进度条，且快进/快退倍率随手指滑动速度线性加速。
+
+## Android 电视 / 盒子 0.5.5 — 2026-11-08
+
+完整说明：[Android 电视 / 盒子 0.5.5](docs/releases/android-tv-v0.5.5.md)。
+
+- 电视端字幕调节升级为全屏实时预览效果：配备画面中心十字中轴线指引，支持遥控器方向键四向微调字幕水平/垂直位置、独立滑轨调节字幕大小、独立滑轨调节字体粗细，以及右侧滑出抽屉菜单选择 8 款字幕颜色与底衬样式。
+- 保持与手机端 `0.5.5`（`versionCode 55`）基线同步，延续杜比视界/HDR 工具条零掉帧呼出、快进纯进度条及分类焦点自动切换能力。
+
+## Android 手机 / 平板 0.5.4 — 2026-11-08
+
+完整说明：[Android 手机 / 平板 0.5.4](docs/releases/android-mobile-v0.5.4.md)。
+
+- 修复手机播放页工具条整块黑色蒙版及旋转横屏后与画面显示区域错位的问题；横竖屏工具栏统一为底部居中胶囊条。
+- 选集详情页仅保留右上角单一换源按钮（切换时同步记住默认线路），移除播放按钮下方的重复“默认播放线路”入口。
+- 修复设置页及各三级子页面顶部与系统状态栏（手机时间/挖孔区域）重叠的问题，并为子页面补充顶部返回导航头。
+- 修复豆瓣多节点（`img1`/`img2`/`img9`）海报大图升级失败回退低清缩略图的问题，并支持选集页自动匹配官方高清竖版封面与剧集预览图。
+- 选集页主播放按钮精简为单行“播放 · 第 X 集”，续播时间与线路统一由下方小字展示。
+
+## Android 电视 / 盒子 0.5.4 — 2026-11-08
+
+完整说明：[Android 电视 / 盒子 0.5.4](docs/releases/android-tv-v0.5.4.md)。
+
+- 修复豆瓣多节点（`img1`/`img2`/`img9`）海报大图升级时因固定改写域名导致回退低清缩略图的问题，提升选集页与首页海报清晰度。
+- 保持与手机端 `0.5.4`（`versionCode 54`）基线同步，延续 0.5.3 杜比视界/HDR 工具条零掉帧呼出、快进纯进度条、字幕四向调节及分类焦点自动切换能力。
+
+## Android 电视 / 盒子 0.5.3 — 2026-11-08
+
+完整说明：[Android 电视 / 盒子 0.5.3](docs/releases/android-tv-v0.5.3.md)。
+
+- 移除播放控制层 `PixelCopy` 截帧模糊、全屏透明硬件层切换与字幕 `requestLayout()` 重排，彻底解决杜比视界/HDR 硬解播放时呼出工具条掉帧卡顿的问题。
+- 播放中按左右方向键快进/快退时仅展示纯净进度条、时间与倍速提示，隐藏其余工具栏；按上/下或菜单键展开完整工具条。
+- 字幕调节支持上下调高度（`0..180dp` 实时预览）、左右调字号、确认键切换 6 种字体颜色与底衬样式；移除电视端无法点击的触控“完成”按钮，实时保存并按返回键退出。
+- 首页分类导航栏支持遥控器焦点移动到位后自动切换分类内容（无需二次确认）；新增“导航栏字体与按钮大小”自定义（`85%`–`140%`）及自适应排版。
+
+## Android 手机 / 平板 0.5.3 — 2026-11-08
+
+完整说明：[Android 手机 / 平板 0.5.3](docs/releases/android-mobile-v0.5.3.md)。
+
+- 修复首页横向分类胶囊滚动时与右侧“筛选”按钮文字重叠的问题。
+- 修复选集详情页封面海报低清模糊（新增豆瓣/TMDB 大图多级回退并移除下半部低清涂抹层）及播放按钮多行文件名溢出问题。
+- 修复“选择片源”、“网盘与账号”、“导入或更新配置”等弹窗列表穿透、偏左溢出及按钮背景缺失/挤压成竖条的问题。
+- 修复播放页底部工具栏裁切与顶部“返回/全屏”按钮背景；新增导航栏字体与按钮大小自定义（`85%`–`140%`）及自适应排版。
+
+## Android 电视 / 盒子 0.5.2 — 2026-11-08
+
+完整说明：[Android 电视 / 盒子 0.5.2](docs/releases/android-tv-v0.5.2.md)。
+
+- 重构电视端全幅海报沉浸式选集页，后台小窗返回选集页时自动收起为顶部紧凑播放胶囊条，不遮挡选集列表。
+- 电视播放底部工具条常显 9 项核心控制（下一集、选集、换源、倍速、音轨、解码、片头、片尾、更多），换源菜单支持画质/线路切换与一键跨源检索。
+- 新增海报二级磁盘缓存（`posters_v2`）、首页磁盘快照秒开（`home_snap_v1`）与焦点悬停预取详情；海报拉取与剧集解析并发执行。
+- 首页移除冗余“继续播放”栏，保留 4 卡历史记录行并支持 2 秒级同步落盘断电续播；修复全局按钮与卡片遥控器焦点放大边缘被裁切的问题。
+- 增强 TVBox / 影视仓图片隐写、`2423` Hex-AES、MacCMS XML（`type=0`）与 `parses` 解析兼容；通过 24 套回归检查并在小米电视真机验证。
+
+## Android 手机 / 平板 0.5.2 — 2026-11-08
+
+完整说明：[Android 手机 / 平板 0.5.2](docs/releases/android-mobile-v0.5.2.md)。
+
+- 新增海报二级磁盘缓存（`posters_v2`）与同图并发请求合流去重，提升首页与详情页图片加载速度。
+- 强化播放进度 2 秒级同步持久化与退出前立即提交，提升异常退出后的断电续播可靠性。
+- 播放器换源菜单支持多画质切换、线路切换与一键跨源搜索同名影片；支持配置 `parses` 解析列表回退。
+- 同步 TVBox / 影视仓图片隐写、`2423` Hex-AES、MacCMS XML（`type=0`）与 Base64 直播源识别；保留横屏安全区自适应控制栏与整包 16KB 页对齐校验。
+
+## Android 手机 / 平板 0.5.1 — 2026-11-08
+
+完整说明：[Android 手机 / 平板 0.5.1](docs/releases/android-mobile-v0.5.1.md)。
+
+- 横屏播放控制区按实际画面、刘海和系统导航区域自适应，修复进度条超出边界；无需手动设置。
+- 合并历史与继续播放入口，修复目录编号进入搜索框及 Android 6 字幕回调兼容问题。
+- 改进 JS、Python、本地包与 HTTP T4 请求；预编译自带 Python 兼容模块，降低初始化开销。
+- 完善 TVBox 与插件直播目录读取；CatPaw 本机运行组件完成 API 23 兼容和手机版 16KB 打包检查。
+- 验证：Android 16 模拟器 122 项源检查、54 项自适应播放检查，完整构建和正式签名包校验通过。未宣称全部机型真机播放已验收。
+- 从 0.5.0 首次升级需在下载页手动选择手机包；后续使用独立更新通道。33 条插件的完整跨端验收与完整 CPython/原生扩展仍未完成。
+
+## Android 电视 / 盒子 0.5.1 — 2026-11-08
+
+完整说明：[Android 电视 / 盒子 0.5.1](docs/releases/android-tv-v0.5.1.md)。
+
+- 修复 Android 6 点击字幕选项的旧系统回调崩溃；统一历史入口，最新记录可继续播放。
+- 修复目录转搜索的编号问题，改进来源筛选、脚本实例保留与直播目录读取。
+- 同步 JS、Python、本地包、HTTP T4 与 CatPaw 兼容修复；电视包保留 ARM 32 位，采用独立更新通道。
+- 验证：Android 6 模拟器 122 项源、25 项字幕、96 项首页/历史记录检查通过，正式签名和包内容校验通过。
+- 从 0.5.0 首次升级需手动选择电视包。本次不更新 Lite、iPhone、macOS 或 Windows 安装包；未完成插件移植不计为已支持。
+
+## Windows 0.5.1 — 2026-11-07
+
+仅 Windows 发布；其他端保持各自版本。完整说明：[Windows 0.5.1](docs/releases/windows-v0.5.1.md)。
+
+- 双击播放画面、F/F11 和全屏按钮统一切换无标题栏真全屏；Esc 先退出全屏。
+- 退出全屏或返回详情恢复窗口大小、位置或最大化状态，按钮反映实际全屏状态。
+- 按平台独立检查更新，保留来源返回的真实剧集信息及尚未适配线路的状态。
+- 验证：83 项 Flutter 测试、Windows 构建及 Windows 11 实际播放器全屏交互通过。
+- 限制：33 条 Guard / Android 插件的完整跨平台移植不属于此版已完成内容。
 
 ## 0.5.0 — 2026-11-07
 

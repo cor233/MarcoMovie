@@ -1,0 +1,32 @@
+name: Apple TV open film artwork
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/scripts/appletv-film-presskit.py'
+      - '.github/workflows/appletv-film-presskit.yml'
+permissions:
+  contents: read
+jobs:
+  presskit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - run: command -v inkscape || (sudo apt-get -qq update && sudo apt-get -y --no-install-recommends install inkscape)
+      - run: python3 -m venv "$RUNNER_TEMP/film-tools" && "$RUNNER_TEMP/film-tools/bin/pip" install Pillow==11.3.0
+      - name: Collect Tears of Steel press stills and title
+        run: '"$RUNNER_TEMP/film-tools/bin/python" .github/scripts/appletv-film-presskit.py "$RUNNER_TEMP/film-art"'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tears-of-steel-press-art
+          path: ${{ runner.temp }}/film-art
+          if-no-files-found: error
+          retention-days: 5
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tears-of-steel-selected-originals
+          path: ${{ runner.temp }}/film-art/originals
+          if-no-files-found: error
+          retention-days: 5

@@ -1,11 +1,12 @@
 package com.pilipala.glass;
 
 import android.graphics.Bitmap;
+import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
 import android.graphics.LinearGradient;
+import android.graphics.Matrix;
 import android.graphics.Paint;
-import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.RectF;
 import android.graphics.Shader;
@@ -47,18 +48,37 @@ public final class GlassworkSurface extends Drawable
     private static final ArrayList<WeakReference<GlassworkSurface>> SURFACES = new ArrayList<>();
     private static final ThreadPoolExecutor WORK =
             new ThreadPoolExecutor(0, 1, 15, TimeUnit.SECONDS, new ArrayBlockingQueue<Runnable>(4));
-    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+
+    private static final class MainHolder {
+        static final Handler INSTANCE = new Handler(Looper.getMainLooper());
+    }
+
+    private static Handler mainHandler() {
+        return MainHolder.INSTANCE;
+    }
+
     private final View target;
     private final View backdrop;
     private final Options options;
     private final float radius;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-    private final RectF rect = new RectF();
-    private final Path shape = new Path();
-    private Bitmap material;
+    private final RectF rect = new RectF(), srcRect = new RectF();
+    private final Matrix shaderMatrix = new Matrix();
+    private final int[] screen = new int[2], base = new int[2];
+    private Bitmap material, shaderBitmap;
+    private BitmapShader materialShader;
+    private LinearGradient bevelShader;
+    private float bevelTop = Float.NaN, bevelBottom = Float.NaN;
     private ViewTreeObserver observer;
+    private ViewTreeObserver targetObserver;
     private boolean attached, pending, dirty = true, scheduled;
-    private int generation, opacity = 255;
+    private int generation,
+            retryCount,
+            opacity = 255,
+            lastW = -1,
+            lastH = -1,
+            lastL = Integer.MIN_VALUE,
+            lastT = Integer.MIN_VALUE;
     private long lastCapture;
     private final Runnable refresh =
             new Runnable() {
@@ -98,16 +118,49 @@ public final class GlassworkSurface extends Drawable
             GlassworkSurface s = SURFACES.get(i).get();
             if (s == null || !s.attached) SURFACES.remove(i);
             else if (root == s.backdrop || root.getRootView() == s.backdrop.getRootView())
-                s.changed();
+                s.backdropChanged();
         }
+    }
+
+    /** Forces an immediate recapture for a specific glass view (e.g. after dialog entrance). */
+    public static void forceRecapture(View target) {
+        if (target != null && target.getBackground() instanceof GlassworkSurface) {
+            GlassworkSurface surface = (GlassworkSurface) target.getBackground();
+            surface.retryCount = 0;
+            surface.dirty = true;
+            surface.lastCapture = 0;
+            surface.changed();
+        }
+    }
+
+    /** Pure-JVM helper determining whether capture should retry instead of abandoning silently. */
+    public static boolean shouldRetryBlockedCapture(
+            boolean attached,
+            boolean pending,
+            boolean dirty,
+            boolean reduceTransparency,
+            boolean shown,
+            float alpha,
+            int width,
+            int height,
+            int retryCount) {
+        if (!attached || pending || !dirty || reduceTransparency) return false;
+        boolean ready = shown && alpha >= .01f && width > 0 && height > 0;
+        return !ready && retryCount < 24;
     }
 
     public void onViewAttachedToWindow(View view) {
         if (attached) return;
         attached = true;
+        retryCount = 0;
         observer = backdrop.getViewTreeObserver();
         observer.addOnScrollChangedListener(this);
         observer.addOnGlobalLayoutListener(this);
+        ViewTreeObserver tvto = target.getViewTreeObserver();
+        if (tvto != null && tvto != observer) {
+            targetObserver = tvto;
+            targetObserver.addOnGlobalLayoutListener(this);
+        }
         SURFACES.add(new WeakReference<GlassworkSurface>(this));
         changed();
     }
@@ -116,15 +169,22 @@ public final class GlassworkSurface extends Drawable
     public void onViewDetachedFromWindow(View view) {
         attached = false;
         generation++;
+        retryCount = 0;
         pending = false;
         material = null;
-        MAIN.removeCallbacks(refresh);
+        shaderBitmap = null;
+        materialShader = null;
+        mainHandler().removeCallbacks(refresh);
         scheduled = false;
         if (observer != null && observer.isAlive()) {
             observer.removeOnScrollChangedListener(this);
             observer.removeGlobalOnLayoutListener(this);
         }
         observer = null;
+        if (targetObserver != null && targetObserver.isAlive()) {
+            targetObserver.removeGlobalOnLayoutListener(this);
+        }
+        targetObserver = null;
         for (int i = SURFACES.size() - 1; i >= 0; i--) {
             GlassworkSurface s = SURFACES.get(i).get();
             if (s == null || s == this) SURFACES.remove(i);
@@ -132,10 +192,23 @@ public final class GlassworkSurface extends Drawable
     }
 
     public void onScrollChanged() {
-        changed();
+        dirty = true;
+        if (!attached || options.reduceTransparency()) return;
+        mainHandler().removeCallbacks(refresh);
+        scheduled = true;
+        mainHandler().postDelayed(refresh, 180);
     }
 
     public void onGlobalLayout() {
+        int w = target.getWidth(),
+                h = target.getHeight(),
+                l = target.getLeft(),
+                t = target.getTop();
+        if (w == lastW && h == lastH && l == lastL && t == lastT && material != null) return;
+        lastW = w;
+        lastH = h;
+        lastL = l;
+        lastT = t;
         changed();
     }
 
@@ -145,11 +218,28 @@ public final class GlassworkSurface extends Drawable
         schedule();
     }
 
+    private void backdropChanged() {
+        dirty = true;
+        if (material == null) {
+            changed();
+            return;
+        }
+        if (!attached || options.reduceTransparency()) {
+            invalidateSelf();
+            return;
+        }
+        mainHandler().removeCallbacks(refresh);
+        scheduled = true;
+        mainHandler().postDelayed(refresh, 160);
+    }
+
     private void schedule() {
         if (!attached || pending || scheduled || !dirty || options.reduceTransparency()) return;
         scheduled = true;
-        MAIN.postDelayed(
-                refresh, Math.max(0, 100 - (android.os.SystemClock.uptimeMillis() - lastCapture)));
+        mainHandler()
+                .postDelayed(
+                        refresh,
+                        Math.max(0, 100 - (android.os.SystemClock.uptimeMillis() - lastCapture)));
     }
 
     private static FrameSource findFrameSource(View view) {
@@ -170,14 +260,27 @@ public final class GlassworkSurface extends Drawable
     }
 
     private void capture(boolean framePrepared) {
-        if (!attached
-                || pending
-                || !dirty
-                || !target.isShown()
-                || target.getAlpha() < .01f
-                || options.reduceTransparency()) return;
+        if (!attached || pending || !dirty || options.reduceTransparency()) return;
         int w = target.getWidth(), h = target.getHeight();
-        if (w <= 0 || h <= 0) return;
+        if (!target.isShown() || target.getAlpha() < .01f || w <= 0 || h <= 0) {
+            if (shouldRetryBlockedCapture(
+                            attached,
+                            pending,
+                            dirty,
+                            false,
+                            target.isShown(),
+                            target.getAlpha(),
+                            w,
+                            h,
+                            retryCount)
+                    && !scheduled) {
+                retryCount++;
+                scheduled = true;
+                mainHandler().postDelayed(refresh, 32);
+            }
+            return;
+        }
+        retryCount = 0;
         final FrameSource frames = findFrameSource(backdrop);
         if (!framePrepared && frames != null) {
             final int token = generation;
@@ -207,7 +310,6 @@ public final class GlassworkSurface extends Drawable
             scene = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
             Canvas canvas = new Canvas(scene);
             canvas.drawColor(GlassworkMaterial.DARK_TINT);
-            int[] screen = new int[2], base = new int[2];
             target.getLocationOnScreen(screen);
             backdrop.getLocationOnScreen(base);
             canvas.scale(sx, (float) height / h);
@@ -236,18 +338,20 @@ public final class GlassworkSurface extends Drawable
                                 // An unreadable/unsupported backdrop keeps the material fallback.
                             }
                             final Bitmap ready = result;
-                            MAIN.post(
-                                    new Runnable() {
-                                        public void run() {
-                                            if (generation != token || !attached) return;
-                                            pending = false;
-                                            material = ready;
-                                            if (frames != null && frames.glassFrameAdvancing())
-                                                dirty = true;
-                                            invalidateSelf();
-                                            schedule();
-                                        }
-                                    });
+                            mainHandler()
+                                    .post(
+                                            new Runnable() {
+                                                public void run() {
+                                                    if (generation != token || !attached) return;
+                                                    pending = false;
+                                                    material = ready;
+                                                    if (frames != null
+                                                            && frames.glassFrameAdvancing())
+                                                        dirty = true;
+                                                    invalidateSelf();
+                                                    schedule();
+                                                }
+                                            });
                         }
                     });
         } catch (RejectedExecutionException busy) {
@@ -311,38 +415,51 @@ public final class GlassworkSurface extends Drawable
     public void draw(Canvas canvas) {
         if (Boolean.TRUE.equals(CAPTURING.get())) return;
         rect.set(getBounds());
+        if (rect.width() <= 0 || rect.height() <= 0) return;
         float corner = Math.min(radius, Math.min(rect.width(), rect.height()) / 2);
-        shape.reset();
-        shape.addRoundRect(rect, corner, corner, Path.Direction.CW);
-        int save = canvas.save();
-        canvas.clipPath(shape);
-        paint.setShader(null);
         paint.setStyle(Paint.Style.FILL);
-        paint.setAlpha(opacity);
-        if (!options.reduceTransparency() && material != null)
-            canvas.drawBitmap(material, null, rect, paint);
-        else {
+        if (!options.reduceTransparency() && material != null && !material.isRecycled()) {
+            if (shaderBitmap != material || materialShader == null) {
+                shaderBitmap = material;
+                materialShader =
+                        new BitmapShader(material, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+            }
+            srcRect.set(0, 0, material.getWidth(), material.getHeight());
+            shaderMatrix.setRectToRect(srcRect, rect, Matrix.ScaleToFit.FILL);
+            materialShader.setLocalMatrix(shaderMatrix);
+            paint.setShader(materialShader);
+            paint.setAlpha(opacity);
+            canvas.drawRoundRect(rect, corner, corner, paint);
+            paint.setShader(null);
+        } else {
+            paint.setShader(null);
             paint.setColor(GlassworkMaterial.DARK_TINT);
             paint.setAlpha(opacity);
-            canvas.drawRect(rect, paint);
+            canvas.drawRoundRect(rect, corner, corner, paint);
         }
         float px = target.getResources().getDisplayMetrics().density;
+        if (bevelShader == null || bevelTop != rect.top || bevelBottom != rect.bottom) {
+            bevelTop = rect.top;
+            bevelBottom = rect.bottom;
+            bevelShader =
+                    new LinearGradient(
+                            0,
+                            rect.top,
+                            0,
+                            rect.bottom,
+                            new int[] {0x75ffffff, 0x12ffffff, 0x2effffff},
+                            new float[] {0, .45f, 1},
+                            Shader.TileMode.CLAMP);
+        }
         // Glasswork's narrow white upper bevel and darker lower edge; preserve original radius.
-        paint.setShader(
-                new LinearGradient(
-                        0,
-                        rect.top,
-                        0,
-                        rect.bottom,
-                        new int[] {0x75ffffff, 0x12ffffff, 0x2effffff},
-                        new float[] {0, .45f, 1},
-                        Shader.TileMode.CLAMP));
+        paint.setShader(bevelShader);
+        paint.setAlpha(opacity);
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(Math.max(1, px));
         rect.inset(px / 2, px / 2);
-        canvas.drawRoundRect(rect, corner, corner, paint);
+        canvas.drawRoundRect(
+                rect, Math.max(0, corner - px / 2), Math.max(0, corner - px / 2), paint);
         paint.setShader(null);
-        canvas.restoreToCount(save);
         schedule();
     }
 

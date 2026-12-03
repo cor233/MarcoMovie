@@ -34,8 +34,42 @@ exports.start = async () => {
       res.end(Buffer.from(await response.arrayBuffer()));
     } else if (req.url === '/api/redirect') {
       res.writeHead(302,{Location:'/api/segment.ts'});res.end();
+    } else if (req.url === '/api/demo?play=fixture') {
+      res.setHeader('Content-Type','application/json');
+      res.end(JSON.stringify({parse:0,url:base+'/spider/demo/3/proxy/token/hls/index.m3u8?sig=fixture'}));
+    } else if (req.url === '/api/demo?play=quark_proxy') {
+      res.setHeader('Content-Type','application/json');
+      res.end(JSON.stringify({
+        parse:0,
+        url:[
+          '原画','https://drive.quark.cn/direct.mkv',
+          '原画代理',base+'/spider/demo/3/proxy/quark/ab%2Bcd%2Fef%3D%3D/%E7%AC%AC01%E9%9B%86%20%5B4K%5D.mkv?fid=1',
+          '自定义代理',base+'/mproxy/quark/My Movie [4K].mkv?sig=1'
+        ],
+        header:{'Cookie':'__pus=pus_tok; __puus=puus_tok','Referer':'https://pan.quark.cn/'}
+      }));
+    } else if (req.url.startsWith('/spider/demo/3/proxy/quark/')) {
+      res.setHeader('Content-Type','application/json');
+      res.end(JSON.stringify({path:req.url,cookie:req.headers.cookie||'',range:req.headers.range||''}));
+    } else if (req.url.startsWith('/proxy/quark/')) {
+      res.writeHead(206,{'Content-Type':'text/plain','Content-Range':'bytes 0-3/4','X-Seen-Cookie':req.headers.cookie||''});
+      res.end(Buffer.from([0x00,0xff,0xfe,0x2a]));
+    } else if (req.url.startsWith('/mproxy/quark/')) {
+      res.setHeader('Content-Type','application/json');
+      res.end(JSON.stringify({custom:true,path:req.url,cookie:req.headers.cookie||''}));
+    } else if (req.url === '/spider/demo/3/proxy/token/hls/index.m3u8?sig=fixture') {
+      res.setHeader('Content-Type','application/vnd.apple.mpegurl');
+      res.end('#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="../key?sig=fixture"\n../segment.ts?sig=fixture\n');
+    } else if (/^\/spider\/demo\/3\/proxy\/token\/(key|segment\.ts)\?sig=fixture$/.test(req.url)) {
+      res.setHeader('Content-Type','application/octet-stream');res.end(Buffer.from([0,1,255,42]));
     } else if (req.url === '/api/demo?headers') {
       res.setHeader('Content-Type','application/json');res.end(JSON.stringify(req.headers));
+    } else if (req.method === 'POST' && req.url === '/spider/demo/3/category') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      res.setHeader('Content-Type','application/json');
+      res.end(JSON.stringify({received: payload, list: []}));
     } else {res.statusCode=404;res.end();}
   });
   await new Promise(resolve => server.listen(9321,'0.0.0.0',resolve));
@@ -136,6 +170,26 @@ class HostChecks(unittest.TestCase):
         with self.get('/'+self.hash+'/api/network') as response:
             self.assertEqual(response.read(),bytes([0,1,255,42]))
 
+    def test_signed_spider_proxy_keeps_playlist_segments_and_blocks_admin(self):
+        with self.get('/'+self.hash+'/api/demo?play=fixture') as response:
+            play=json.load(response)['url']
+        with urllib.request.urlopen(play,timeout=8) as response:
+            text=response.read().decode()
+        stem=self.base+'/'+self.hash+'/spider/demo/3/proxy/token/'
+        self.assertIn(stem+'key?sig=fixture',text)
+        self.assertIn(stem+'segment.ts?sig=fixture',text)
+        with urllib.request.urlopen(stem+'segment.ts?sig=fixture',timeout=8) as response:
+            self.assertEqual(response.read(),bytes([0,1,255,42]))
+        for suffix in ['/spider/demo/3/website','/spider/demo/3/proxy/../../website',
+                       '/spider/demo/3/proxy/%2e%2e/%2e%2e/website',
+                       '/spider/demo/3/proxy/%2f..%2fwebsite']:
+            with self.assertRaises(urllib.error.HTTPError) as failure:
+                self.get('/'+self.hash+suffix)
+            self.assertEqual(failure.exception.code,403)
+        with self.assertRaises(urllib.error.HTTPError) as failure:
+            urllib.request.urlopen(urllib.request.Request(play,data=b'',method='POST'),timeout=8)
+        self.assertEqual(failure.exception.code,403)
+
     def test_09_settings_requires_ticket_and_rejects_foreign_origin(self):
         request=urllib.request.Request(self.base+'/'+self.hash+'/_manage',data=b'',method='POST')
         with urllib.request.urlopen(request,timeout=8) as response:url=json.load(response)['url']
@@ -149,6 +203,68 @@ class HostChecks(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as failure:browser.open(foreign)
         self.assertEqual(failure.exception.code,403)
         with browser.open(origin+'/website') as response:self.assertEqual(response.status,200)
+
+    def test_10_spider_category_forwards_json_and_base64_ext_filters(self):
+        import base64
+        import urllib.parse
+
+        plain_ext = urllib.parse.quote(json.dumps({'cateId': 'scifi', 'area': 'US', 'yr': '2026'}))
+        with self.get('/'+self.hash+'/api/spider/demo/3?ac=detail&t=1&pg=2&ext='+plain_ext) as response:
+            received = json.load(response)['received']
+        self.assertEqual(received['id'], '1')
+        self.assertEqual(received['page'], 2)
+        self.assertEqual(received['extend'], {'cateId': 'scifi', 'area': 'US', 'yr': '2026'})
+
+        b64_ext = base64.urlsafe_b64encode(
+            json.dumps({'class': '喜剧', 'area': '大陆', 'year': '2025', '__proto__': 'bad'}).encode('utf-8')
+        ).decode('ascii').rstrip('=')
+        with self.get('/'+self.hash+'/api/spider/demo/3?ac=detail&t=2&pg=1&ext='+b64_ext) as response:
+            received_b64 = json.load(response)['received']
+        self.assertEqual(received_b64['extend'], {'class': '喜剧', 'area': '大陆', 'year': '2025'})
+
+    def test_11_quark_proxy_encoded_segments_cookies_partial_and_minted_routes(self):
+        # Unminted custom route must stay blocked before play grants it.
+        with self.assertRaises(urllib.error.HTTPError) as failure:
+            self.get('/'+self.hash+'/mproxy/quark/My%20Movie%20%5B4K%5D.mkv?sig=1')
+        self.assertEqual(failure.exception.code, 403)
+
+        with self.get('/'+self.hash+'/api/demo?play=quark_proxy') as response:
+            payload = json.load(response)
+        proxy_url = payload['url'][3]
+        custom_url = payload['url'][5].replace(' ', '%20').replace('[', '%5B').replace(']', '%5D')
+
+        # Quark spider proxy with %2B/%2F/%3D and Chinese/[4K] segments preserves Cookie + Range.
+        req = urllib.request.Request(
+            proxy_url,
+            headers={'Cookie': '__pus=pus_tok; __puus=puus_tok', 'Range': 'bytes=0-1023'},
+        )
+        with urllib.request.urlopen(req, timeout=8) as response:
+            seen = json.load(response)
+        self.assertEqual(seen['cookie'], '__pus=pus_tok; __puus=puus_tok')
+        self.assertEqual(seen['range'], 'bytes=0-1023')
+        self.assertIn('ab%2Bcd%2Fef%3D%3D', seen['path'])
+
+        # Standard /proxy/quark/... preserves Cookie and streams 206 binary untouched even with text/plain.
+        with self.get('/'+self.hash+'/proxy/quark/file.mkv',
+                      Cookie='__puus=puus_tok', Range='bytes=0-3') as response:
+            self.assertEqual(response.status, 206)
+            self.assertEqual(response.headers.get('X-Seen-Cookie'), '__puus=puus_tok')
+            self.assertEqual(response.read(), bytes([0x00, 0xff, 0xfe, 0x2a]))
+
+        # Play-minted custom route with spaces/brackets is now allowed for GET with Cookie,
+        # while traversal and admin paths remain 403.
+        with urllib.request.urlopen(
+            urllib.request.Request(custom_url, headers={'Cookie': '__puus=puus_tok'}),
+            timeout=8,
+        ) as response:
+            custom_seen = json.load(response)
+        self.assertTrue(custom_seen['custom'])
+        self.assertEqual(custom_seen['cookie'], '__puus=puus_tok')
+
+        for bad in ['/proxy/quark/%2e%2e/website', '/proxy/quark/%2f..%2fwebsite', '/mproxy/quark/unminted.mkv']:
+            with self.assertRaises(urllib.error.HTTPError) as failure:
+                self.get('/'+self.hash+bad)
+            self.assertEqual(failure.exception.code, 403)
 
 
 if __name__=='__main__': unittest.main()

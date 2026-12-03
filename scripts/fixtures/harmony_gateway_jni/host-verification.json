@@ -1,0 +1,19 @@
+{
+  "scope": "QEMU Linux user-mode, genuine ARM OpenJDK. Unmodified NDK ELF bytes from harmony-probe.jar; two Bionic C++ destructor symbol versions forwarded to the ARM glibc counterparts. Fixture Java compiled to JVM bytecode, using the Android JSON port. Native return, search, two-episode detail, playback resolution then independent host FFmpeg first decoded frame. No Android ART, HarmonyOS AVPlayer or physical display exercised.",
+  "runtime": [
+    "arm64-v8a ELF SHA256 459e8edb352395b1e39d1b96fce81c39f3090121a33174c1d0fbe49012b1e80f",
+    "armeabi-v7a ELF SHA256 26cdcc28245198abb39c36cfc2e0e8d70c8529a4fd74351e521dde9bf37d77a8",
+    "VM=OpenJDK Zero VM 17.0.19 arch=arm JNI result=armeabi-v7a",
+    "Resolved: http://127.0.0.1:49175/bars.mp4?abi=armeabi-v7a",
+    "Resolved: http://127.0.0.1:49175/red.mp4?abi=armeabi-v7a",
+    "VM=OpenJDK 64-Bit Server VM 21.0.13 arch=aarch64 JNI result=arm64-v8a",
+    "Resolved: http://127.0.0.1:49175/bars.mp4?abi=arm64-v8a",
+    "Resolved: http://127.0.0.1:49175/red.mp4?abi=arm64-v8a"
+  ],
+  "decoded_first_frame_sha256": {
+    "http://127.0.0.1:49175/bars.mp4?abi=armeabi-v7a": "885289e0a96f1a07da74a72bfba1364718904ee4fed8cf026247c3ce9a410076",
+    "http://127.0.0.1:49175/red.mp4?abi=armeabi-v7a": "3914fe5d59045a53607e1c195612c505b10b950e7db0279dc543fb89a72944e2",
+    "http://127.0.0.1:49175/bars.mp4?abi=arm64-v8a": "885289e0a96f1a07da74a72bfba1364718904ee4fed8cf026247c3ce9a410076",
+    "http://127.0.0.1:49175/red.mp4?abi=arm64-v8a": "3914fe5d59045a53607e1c195612c505b10b950e7db0279dc543fb89a72944e2"
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "runtime": "Linux x86_64 Swift 6.1.3, FoundationNetworking and in-memory keychain",
+  "server": "Emby 4.9.3.0",
+  "image": "emby/embyserver@sha256:338a17ad65a822f18d18574459046003a84d2fee82c2e234adf8645009238d0a",
+  "client": "tvos/Sources/MarcoTVCore/Network/MediaLibraryClient.swift",
+  "client_sha256": "8c427a002efee57a452dc163d1769b581a00b53f15fc50c0508221b53e7db102",
+  "operations": [
+    "Authenticated with production Swift client",
+    "Libraries: [\"Generated series\"]",
+    "Search: [\"Marco Fixture\"]",
+    "Episodes: [\"S1E1 Local episode 1\", \"S1E2 Local episode 2\", \"S1E3 Local episode 3\", \"S1E4 Local episode 4\", \"S1E5 Local episode 5\"]",
+    "Selected S1E5 Local episode 5 playback path /Videos/8/stream",
+    "Media status 200 media bytes 120339 content type video/mp4"
+  ],
+  "decoded_video": {
+    "codec_name": "h264",
+    "width": 320,
+    "height": 180,
+    "nb_read_frames": "48"
+  },
+  "received_media_sha256": "2845b816019e558d2f273cbd9f64ae3f27e798e429b4d22e723dadb843fe3bed",
+  "expected_media_sha256": "2845b816019e558d2f273cbd9f64ae3f27e798e429b4d22e723dadb843fe3bed"
+}

@@ -55,7 +55,7 @@ void main() {
 
   test('catalogue matching preserves source ownership and rejects wrong year and private sources', () async {
     final config = CmsParser.parseConfig('{"sites":['
-        '{"key":"catalog","name":"Catalog","type":1,"api":"https://catalog.example/api"},'
+        '{"key":"catalog","name":"Catalog","type":3,"api":"csp_DouDou"},'
         '{"key":"wrong","name":"Wrong year","type":1,"api":"https://wrong.example/api"},'
         '{"key":"match","name":"Match","type":1,"api":"https://match.example/api","header":{"Referer":"https://match.example"}},'
         '{"key":"private","name":"Private","type":1,"api":"https://private.example/api","isPrivate":true}]}');
@@ -90,12 +90,12 @@ void main() {
         '{"sites":[{"key":"x","name":"X","type":3,"api":"./main.js"}]}'), 'sources.zip'), throwsFormatException);
   });
 
-  test('standalone DRPY rule stays retained without advertising an unavailable rule runner', () async {
+  test('standalone DRPY rule retains its descriptor for the pinned local engine', () async {
     for (final script in ['var rule = { title: "Demo", host: "https://demo.example" };']) {
       final result = await CmsClient().resolveConfigInput(rawTextInput: script);
       expect(result.rawConfig, script);
-      expect(result.config.sites.single.canBrowse, isFalse);
-      expect(result.config.sites.single.unsupportedReason, contains('运行环境'));
+      expect(result.config.sites.single.canBrowse, isTrue);
+      expect(result.config.sites.single.isDrpySource, isTrue);
     }
   });
 

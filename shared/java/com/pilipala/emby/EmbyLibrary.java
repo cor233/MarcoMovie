@@ -8,11 +8,53 @@ import org.json.*;
 /** Emby REST client shared by Android standard and API 14 Lite. */
 public final class EmbyLibrary {
     public static final String PREFIX = "emby://account/";
+    public static final String LIVE_CATALOG_PREFIX = "mmemby://live-catalog?account=";
+    public static final String LIVE_PLAY_PREFIX = "mmemby://live?";
     private static final int PAGE_SIZE = 40;
     private final String base, user, token, device, account;
 
+    public String accountId() {
+        return account;
+    }
+
+    public static String parseLiveAccount(String url) {
+        if (url == null) return "";
+        try {
+            URI u = new URI(url.trim());
+            if (!"mmemby".equalsIgnoreCase(u.getScheme())) return "";
+            String host = u.getHost();
+            if (!"live".equalsIgnoreCase(host) && !"live-catalog".equalsIgnoreCase(host)) {
+                return "";
+            }
+            Map<String, String> q = query(u.getRawQuery());
+            return q.containsKey("account") ? q.get("account").trim() : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    public static String parseLiveChannelId(String url) {
+        if (url == null) return "";
+        try {
+            URI u = new URI(url.trim());
+            if (!"mmemby".equalsIgnoreCase(u.getScheme())
+                    || !"live".equalsIgnoreCase(u.getHost())) {
+                return "";
+            }
+            Map<String, String> q = query(u.getRawQuery());
+            return q.containsKey("id") ? q.get("id").trim() : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
     public static String accountKey(JSONObject session) throws Exception {
-        String identity = normalize(session.getString("base")) + "\n" + session.getString("user");
+        String rawBase = session.getString("base");
+        String normBase =
+                rawBase.toLowerCase(Locale.US).endsWith("/emby")
+                        ? normalize(rawBase)
+                        : normalizeRoot(rawBase);
+        String identity = normBase + "\n" + session.getString("user");
         byte[] digest =
                 java.security.MessageDigest.getInstance("SHA-256")
                         .digest(identity.getBytes("UTF-8"));
@@ -36,21 +78,176 @@ public final class EmbyLibrary {
 
     public EmbyLibrary(JSONObject session) throws Exception {
         account = accountKey(session);
-        base = normalize(session.getString("base"));
+        String rawBase = session.getString("base");
+        base = session.optBoolean("bareRoot", false) ? normalizeRoot(rawBase) : normalize(rawBase);
         user = segment(session.getString("user"));
         token = session.getString("token");
         device = session.getString("device");
     }
 
+    private static String cleanInput(String raw) {
+        if (raw == null) return "";
+        return raw.replaceAll("[\\u200B-\\u200D\\uFEFF]", "")
+                .replace('\uFF1A', ':')
+                .replace('\uFF0F', '/')
+                .trim();
+    }
+
+    public static String composeServerAddress(
+            boolean useHttps, String hostOrUrl, String port, String path) throws Exception {
+        String raw = cleanInput(hostOrUrl);
+        if (raw.length() == 0) throw new IOException("请输入 Emby 服务器地址");
+        String lower = raw.toLowerCase(Locale.US);
+        int webIdx = lower.indexOf("/web/");
+        if (webIdx > 0) {
+            raw = raw.substring(0, webIdx);
+        } else if (lower.endsWith("/web")) {
+            raw = raw.substring(0, raw.length() - 4);
+        }
+        boolean hasScheme = raw.matches("^[a-zA-Z][a-zA-Z0-9+.-]*://.*");
+        String sub = cleanInput(path).replaceAll("^/+", "").replaceAll("/+$", "");
+        String portStr = cleanInput(port);
+        int explicitPort = -1;
+        if (portStr.length() > 0) {
+            try {
+                explicitPort = Integer.parseInt(portStr);
+            } catch (NumberFormatException ignored) {
+                explicitPort = -1;
+            }
+            if (explicitPort < 1 || explicitPort > 65535) {
+                throw new IOException("端口号需为 1–65535 的数字");
+            }
+        }
+        String candidate =
+                hasScheme ? raw : ((useHttps ? "https://" : "http://") + raw.replaceAll("^/+", ""));
+        URL url = new URL(candidate);
+        String proto = url.getProtocol().toLowerCase(Locale.US);
+        if (!("http".equals(proto) || "https".equals(proto))
+                || url.getHost().length() == 0
+                || url.getUserInfo() != null) {
+            throw new IOException("请输入有效的 Emby 服务器域名或 IP");
+        }
+        int targetPort = url.getPort();
+        if (targetPort < 0) {
+            if (explicitPort > 0) {
+                targetPort = explicitPort;
+            } else if (!hasScheme && "http".equals(proto)) {
+                targetPort = 8096;
+            }
+        }
+        String urlPath = url.getPath() == null ? "" : url.getPath().replaceAll("/+$", "");
+        if (urlPath.length() == 0 && sub.length() > 0) {
+            urlPath = "/" + sub;
+        }
+        return (targetPort > 0
+                        ? new URL(proto, url.getHost(), targetPort, urlPath)
+                        : new URL(proto, url.getHost(), urlPath))
+                .toExternalForm();
+    }
+
     static String normalize(String raw) throws Exception {
-        URL url = new URL(raw.trim());
+        String root = normalizeRoot(raw);
+        return root.toLowerCase(Locale.US).endsWith("/emby") ? root : root + "/emby";
+    }
+
+    static String normalizeRoot(String raw) throws Exception {
+        String cleaned = cleanInput(raw);
+        if (cleaned.length() == 0) throw new IOException("请输入 Emby 服务器根地址");
+        int hash = cleaned.indexOf('#');
+        if (hash >= 0 && cleaned.toLowerCase(Locale.US).contains("/web/")) {
+            cleaned = cleaned.substring(0, hash);
+        }
+        String lower = cleaned.toLowerCase(Locale.US);
+        int webIdx = lower.indexOf("/web/");
+        if (webIdx > 0) {
+            cleaned = cleaned.substring(0, webIdx).replaceAll("/+$", "");
+        } else if (lower.endsWith("/web")) {
+            cleaned = cleaned.substring(0, cleaned.length() - 4).replaceAll("/+$", "");
+        }
+        if (!cleaned.matches("^[a-zA-Z][a-zA-Z0-9+.-]*://.*")) {
+            cleaned = "http://" + cleaned;
+        }
+        URL url = new URL(cleaned);
         if (!(url.getProtocol().equals("http") || url.getProtocol().equals("https"))
                 || url.getHost().length() == 0
                 || url.getUserInfo() != null
                 || url.getQuery() != null
                 || url.getRef() != null) throw new IOException("请输入 Emby 服务器根地址");
-        String root = url.toExternalForm().replaceAll("/+$", "");
-        return root.toLowerCase(Locale.US).endsWith("/emby") ? root : root + "/emby";
+        return url.toExternalForm().replaceAll("/+$", "");
+    }
+
+    private static int effectivePort(URI uri) {
+        int port = uri.getPort();
+        if (port > 0) return port;
+        return "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
+    }
+
+    private static boolean isAllowedRedirect(URI origin, URI next) {
+        if (origin == null || next == null) return false;
+        String s1 = origin.getScheme(), s2 = next.getScheme();
+        String h1 = origin.getHost(), h2 = next.getHost();
+        if (s1 == null || s2 == null || h1 == null || h2 == null) return false;
+        if (!("http".equalsIgnoreCase(s2) || "https".equalsIgnoreCase(s2))) return false;
+        if (!h1.equalsIgnoreCase(h2)) return false;
+        if (s1.equalsIgnoreCase(s2)) {
+            return effectivePort(origin) == effectivePort(next);
+        }
+        return "http".equalsIgnoreCase(s1) && "https".equalsIgnoreCase(s2);
+    }
+
+    private static String probeHttpEmbyHint(String httpsBase) {
+        try {
+            URL u = new URL(httpsBase);
+            int[] ports =
+                    u.getPort() > 0 && u.getPort() != 443 && u.getPort() != 8096
+                            ? new int[] {u.getPort(), 8096}
+                            : new int[] {8096};
+            String p = u.getPath() == null ? "" : u.getPath().replaceAll("/+$", "");
+            for (int port : ports) {
+                String probe =
+                        new URL("http", u.getHost(), port, p + "/System/Info/Public")
+                                .toExternalForm();
+                HttpURLConnection c = (HttpURLConnection) new URL(probe).openConnection();
+                try {
+                    c.setInstanceFollowRedirects(false);
+                    c.setConnectTimeout(3000);
+                    c.setReadTimeout(3000);
+                    c.setRequestProperty("Accept", "application/json");
+                    if (c.getResponseCode() >= 200 && c.getResponseCode() < 300) {
+                        InputStream in = c.getInputStream();
+                        try {
+                            ByteArrayOutputStream out = new ByteArrayOutputStream();
+                            byte[] buf = new byte[4096];
+                            int n;
+                            while ((n = in.read(buf)) != -1 && out.size() < 65536) {
+                                out.write(buf, 0, n);
+                            }
+                            JSONObject info = new JSONObject(out.toString("UTF-8"));
+                            if (info.has("Id") || info.has("ServerName")) {
+                                String sName = info.optString("ServerName", "").trim();
+                                String label = sName.length() > 0 ? "「" + sName + "」" : "Emby 服务";
+                                return "该服务器未开启 HTTPS，已在 http://"
+                                        + u.getHost()
+                                        + ":"
+                                        + port
+                                        + " 检测到 "
+                                        + label
+                                        + "，请切换为 HTTP（端口 "
+                                        + port
+                                        + "）后重试";
+                            }
+                        } finally {
+                            in.close();
+                        }
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    c.disconnect();
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return "";
     }
 
     private static String segment(String value) throws IOException {
@@ -64,67 +261,137 @@ public final class EmbyLibrary {
 
     private static JSONObject request(String url, String device, String token, JSONObject body)
             throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        try {
-            c.setInstanceFollowRedirects(false);
-            c.setConnectTimeout(10000);
-            c.setReadTimeout(15000);
-            c.setRequestProperty(
-                    "Authorization",
-                    "Emby Client=\"Marco Movie\", Device=\"Android\", DeviceId=\""
-                            + device
-                            + "\", Version=\"1\"");
-            if (token.length() > 0) c.setRequestProperty("X-Emby-Token", token);
-            c.setRequestProperty("Accept", "application/json");
-            if (body != null) {
-                c.setRequestMethod("POST");
-                c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-                c.setDoOutput(true);
-                OutputStream stream = c.getOutputStream();
-                try {
-                    stream.write(body.toString().getBytes("UTF-8"));
-                } finally {
-                    stream.close();
-                }
-            }
-            int status = c.getResponseCode();
-            if (status == 401 || status == 403) throw new IOException("Emby 拒绝访问，请检查账号或重新登录");
-            if (status < 200 || status >= 300)
-                throw new IOException("Emby 请求失败（HTTP " + status + "）");
-            InputStream in = c.getInputStream();
+        String currentUrl = url;
+        URI originUri = new URI(url);
+        String authHeader =
+                "MediaBrowser Client=\"Marco Movie\", Device=\"Android\", DeviceId=\""
+                        + device
+                        + "\", Version=\"1.0.0\""
+                        + (token.length() > 0 ? ", Token=\"" + token + "\"" : "");
+        for (int hop = 0; hop < 6; hop++) {
+            HttpURLConnection c = (HttpURLConnection) new URL(currentUrl).openConnection();
             try {
-                ByteArrayOutputStream out = new ByteArrayOutputStream();
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = in.read(buf)) != -1) {
-                    if (out.size() + n > 4 * 1024 * 1024) throw new IOException("Emby 响应过大");
-                    out.write(buf, 0, n);
+                c.setInstanceFollowRedirects(false);
+                c.setConnectTimeout(10000);
+                c.setReadTimeout(15000);
+                c.setRequestProperty("Authorization", authHeader);
+                c.setRequestProperty("X-Emby-Authorization", authHeader);
+                c.setRequestProperty("User-Agent", "MarcoMovie/1.0");
+                if (token.length() > 0) c.setRequestProperty("X-Emby-Token", token);
+                c.setRequestProperty("Accept", "application/json");
+                if (body != null) {
+                    c.setRequestMethod("POST");
+                    c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                    c.setDoOutput(true);
+                    OutputStream stream = c.getOutputStream();
+                    try {
+                        stream.write(body.toString().getBytes("UTF-8"));
+                    } finally {
+                        stream.close();
+                    }
                 }
-                return out.size() == 0 ? new JSONObject() : new JSONObject(out.toString("UTF-8"));
+                int status = c.getResponseCode();
+                if (status == 301
+                        || status == 302
+                        || status == 303
+                        || status == 307
+                        || status == 308) {
+                    String loc = c.getHeaderField("Location");
+                    if (loc == null || loc.trim().length() == 0) {
+                        throw new IOException("Emby 重定向地址缺失（HTTP " + status + "）");
+                    }
+                    URL nextUrl = new URL(new URL(currentUrl), loc.trim());
+                    if (!isAllowedRedirect(originUri, nextUrl.toURI())) {
+                        throw new IOException("Emby 拒绝跨源或降级重定向，请检查服务器地址");
+                    }
+                    currentUrl = nextUrl.toExternalForm();
+                    continue;
+                }
+                if (status == 401 || status == 403) throw new IOException("Emby 拒绝访问，请检查账号或重新登录");
+                if (status < 200 || status >= 300)
+                    throw new IOException("Emby 请求失败（HTTP " + status + "）");
+                InputStream in = c.getInputStream();
+                try {
+                    ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        if (out.size() + n > 4 * 1024 * 1024) throw new IOException("Emby 响应过大");
+                        out.write(buf, 0, n);
+                    }
+                    return out.size() == 0
+                            ? new JSONObject()
+                            : new JSONObject(out.toString("UTF-8"));
+                } finally {
+                    in.close();
+                }
             } finally {
-                in.close();
+                c.disconnect();
             }
-        } finally {
-            c.disconnect();
         }
+        throw new IOException("Emby 重定向次数过多");
     }
 
     public static JSONObject login(String address, String name, String password, String device)
             throws Exception {
-        String base = normalize(address);
-        JSONObject response =
-                request(
-                        base + "/Users/AuthenticateByName",
-                        device,
-                        "",
-                        new JSONObject().put("Username", name).put("Pw", password));
+        String trimmedInput = cleanInput(address);
+        boolean rawHasScheme = trimmedInput.matches("^[a-zA-Z][a-zA-Z0-9+.-]*://.*");
+        String bareRoot = normalizeRoot(trimmedInput);
+        boolean userSpecifiedEmby = bareRoot.toLowerCase(Locale.US).endsWith("/emby");
+        List<String> candidates = new ArrayList<String>();
+        if (userSpecifiedEmby) {
+            candidates.add(bareRoot);
+        } else {
+            candidates.add(bareRoot + "/emby");
+            candidates.add(bareRoot);
+        }
+        URL bareUrl = new URL(bareRoot);
+        if (!rawHasScheme
+                && bareUrl.getPort() < 0
+                && "http".equalsIgnoreCase(bareUrl.getProtocol())) {
+            String host8096 =
+                    new URL("http", bareUrl.getHost(), 8096, bareUrl.getPath())
+                            .toExternalForm()
+                            .replaceAll("/+$", "");
+            if (!userSpecifiedEmby) candidates.add(host8096 + "/emby");
+            candidates.add(host8096);
+        }
+        JSONObject authBody = new JSONObject().put("Username", name).put("Pw", password);
+        String activeBase = candidates.get(0);
+        JSONObject response = null;
+        Exception lastErr = null;
+        for (int i = 0; i < candidates.size(); i++) {
+            String cand = candidates.get(i);
+            try {
+                response = request(cand + "/Users/AuthenticateByName", device, "", authBody);
+                activeBase = cand;
+                break;
+            } catch (javax.net.ssl.SSLException sslEx) {
+                lastErr = sslEx;
+                if (cand.startsWith("https://")) {
+                    String hint = probeHttpEmbyHint(cand);
+                    if (hint.length() > 0) throw new IOException(hint);
+                }
+                throw sslEx;
+            } catch (Exception err) {
+                lastErr = err;
+                String msg = err.getMessage();
+                if (msg != null && msg.contains("拒绝访问")) throw err;
+            }
+        }
+        if (response == null) {
+            if (lastErr != null) throw lastErr;
+            throw new IOException("无法连接到 Emby 服务器");
+        }
         String token = response.getString("AccessToken");
         if (token.length() == 0) throw new IOException("Emby 未返回登录凭据");
+        String userId = segment(response.getJSONObject("User").getString("Id"));
         return new JSONObject()
-                .put("base", base)
+                .put("base", activeBase)
+                .put("bareRoot", !activeBase.toLowerCase(Locale.US).endsWith("/emby"))
                 .put("token", token)
                 .put("device", device)
-                .put("user", segment(response.getJSONObject("User").getString("Id")));
+                .put("user", userId);
     }
 
     public Map<String, String> headersFor(String address) throws Exception {
@@ -179,9 +446,17 @@ public final class EmbyLibrary {
                                                                 "Container",
                                                                 legacyPlayer
                                                                         ? "mp4,m4v"
-                                                                        : "mp4,m4v,mkv,mov,ts")
-                                                        .put("VideoCodec", "h264")
-                                                        .put("AudioCodec", "aac,mp3")))
+                                                                        : "mp4,m4v,mkv,mov,ts,m2ts,webm,avi,flv")
+                                                        .put(
+                                                                "VideoCodec",
+                                                                legacyPlayer
+                                                                        ? "h264"
+                                                                        : "h264,hevc,h265,vp9,av1,mpeg4,mpeg2video,vc1")
+                                                        .put(
+                                                                "AudioCodec",
+                                                                legacyPlayer
+                                                                        ? "aac,mp3"
+                                                                        : "aac,mp3,ac3,eac3,dts,truehd,flac,opus,vorbis,pcm,alac")))
                         .put(
                                 "TranscodingProfiles",
                                 new JSONArray()
@@ -200,7 +475,7 @@ public final class EmbyLibrary {
                         .put("UserId", user)
                         .put("IsPlayback", true)
                         .put("AutoOpenLiveStream", false)
-                        .put("EnableDirectPlay", false)
+                        .put("EnableDirectPlay", !legacyPlayer)
                         .put("EnableDirectStream", true)
                         .put("EnableTranscoding", true)
                         .put("MaxStreamingBitrate", 80000000)
@@ -279,7 +554,308 @@ public final class EmbyLibrary {
                         .put("IsPaused", paused)
                         .put("EventName", event);
         String suffix = stopped ? "/Stopped" : event.equals("Start") ? "" : "/Progress";
-        request(base + "/Sessions/Playing" + suffix, device, token, body);
+        try {
+            request(base + "/Sessions/Playing" + suffix, device, token, body);
+        } finally {
+            if (stopped) {
+                String liveStreamId = metadata.optString("LiveStreamId", "").trim();
+                if (liveStreamId.length() > 0) {
+                    try {
+                        request(
+                                base + "/LiveTv/LiveStreams/Close",
+                                device,
+                                token,
+                                new JSONObject().put("LiveStreamId", liveStreamId));
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+    }
+
+    /** Fetches Live TV channels (with CurrentProgram EPG) from Emby or Jellyfin. */
+    public JSONArray liveChannels() throws Exception {
+        JSONArray out = new JSONArray();
+        int start = 0;
+        final int limit = 200;
+        while (start < 2000) {
+            String path =
+                    "/LiveTv/Channels?UserId="
+                            + user
+                            + "&AddCurrentProgram=true&EnableUserData=false&Limit="
+                            + limit
+                            + "&StartIndex="
+                            + start;
+            JSONObject resp = get(path);
+            JSONArray items = resp.optJSONArray("Items");
+            if (items == null || items.length() == 0) break;
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject row = items.optJSONObject(i);
+                if (row == null) continue;
+                String rawId = row.optString("Id", "").trim();
+                if (rawId.length() == 0) continue;
+                String id = segment(rawId);
+                String name = row.optString("Name", "").trim();
+                if (name.length() == 0) name = "频道 " + (out.length() + 1);
+                String number = row.optString("Number", row.optString("ChannelNumber", "")).trim();
+                String tag =
+                        row.optJSONObject("ImageTags") == null
+                                ? ""
+                                : row.optJSONObject("ImageTags").optString("Primary", "");
+                String logo =
+                        tag.length() > 0
+                                ? base
+                                        + "/Items/"
+                                        + id
+                                        + "/Images/Primary?maxWidth=300&tag="
+                                        + encode(tag)
+                                        + "#mm-emby="
+                                        + account
+                                : "";
+                String epg = "";
+                JSONObject prog = row.optJSONObject("CurrentProgram");
+                if (prog != null) {
+                    String pName = prog.optString("Name", "").trim();
+                    String pEp = prog.optString("EpisodeTitle", "").trim();
+                    if (pName.length() > 0) {
+                        epg =
+                                pEp.length() > 0 && !pEp.equalsIgnoreCase(pName)
+                                        ? pName + " · " + pEp
+                                        : pName;
+                    }
+                }
+                String group = "";
+                JSONArray tags = row.optJSONArray("Tags");
+                if (tags != null && tags.length() > 0) {
+                    group = tags.optString(0, "").trim();
+                }
+                out.put(
+                        new JSONObject()
+                                .put("id", id)
+                                .put("name", name)
+                                .put("number", number)
+                                .put("logo", logo)
+                                .put("epg", epg)
+                                .put("group", group)
+                                .put(
+                                        "url",
+                                        LIVE_PLAY_PREFIX
+                                                + "account="
+                                                + encode(account)
+                                                + "&id="
+                                                + encode(id)));
+            }
+            start += items.length();
+            int total = resp.optInt("TotalRecordCount", start);
+            if (items.length() < limit || start >= total) break;
+        }
+        return out;
+    }
+
+    /** Resolves an Emby / Jellyfin Live TV channel into a playable stream URL with live session metadata. */
+    public JSONObject resolveLiveChannel(String rawIdOrUri, boolean legacyPlayer) throws Exception {
+        String id = rawIdOrUri == null ? "" : rawIdOrUri.trim();
+        if (id.startsWith(LIVE_PLAY_PREFIX)) {
+            String acct = parseLiveAccount(id);
+            if (acct.length() > 0 && !acct.equals(account)) {
+                throw new IOException("Emby 直播频道与当前账户不匹配");
+            }
+            id = parseLiveChannelId(id);
+        }
+        id = segment(id);
+        JSONObject profile =
+                new JSONObject()
+                        .put("Name", "Marco Movie Live")
+                        .put("MaxStreamingBitrate", 80000000)
+                        .put(
+                                "DirectPlayProfiles",
+                                new JSONArray()
+                                        .put(
+                                                new JSONObject()
+                                                        .put("Type", "Video")
+                                                        .put(
+                                                                "Container",
+                                                                legacyPlayer
+                                                                        ? "ts,mp4,m3u8"
+                                                                        : "ts,mpegts,mp4,m4v,mkv,hls,m3u8")
+                                                        .put(
+                                                                "VideoCodec",
+                                                                legacyPlayer
+                                                                        ? "h264"
+                                                                        : "h264,hevc,h265,mpeg2video")
+                                                        .put(
+                                                                "AudioCodec",
+                                                                legacyPlayer
+                                                                        ? "aac,mp3"
+                                                                        : "aac,mp3,mp2,ac3,eac3")))
+                        .put(
+                                "TranscodingProfiles",
+                                new JSONArray()
+                                        .put(
+                                                new JSONObject()
+                                                        .put("Type", "Video")
+                                                        .put("Container", "ts")
+                                                        .put("Protocol", "hls")
+                                                        .put("VideoCodec", "h264")
+                                                        .put("AudioCodec", "aac")
+                                                        .put("Context", "Streaming")
+                                                        .put("MaxAudioChannels", "2")
+                                                        .put("MinSegments", 1)));
+        JSONObject body =
+                new JSONObject()
+                        .put("UserId", user)
+                        .put("IsPlayback", true)
+                        .put("AutoOpenLiveStream", true)
+                        .put("EnableDirectPlay", true)
+                        .put("EnableDirectStream", true)
+                        .put("EnableTranscoding", true)
+                        .put("MaxStreamingBitrate", 80000000)
+                        .put("DeviceProfile", profile);
+        JSONObject info = request(base + "/Items/" + id + "/PlaybackInfo", device, token, body);
+        if (!info.optString("ErrorCode").isEmpty()) {
+            throw new IOException("Emby 无法打开此直播频道（" + info.optString("ErrorCode") + "）");
+        }
+        JSONArray sources = info.optJSONArray("MediaSources");
+        if (sources == null || sources.length() == 0) {
+            throw new IOException("Emby 未返回可用的直播流来源");
+        }
+        JSONObject source = sources.optJSONObject(0);
+        String session = info.optString("PlaySessionId", "");
+        if (source == null) throw new IOException("Emby 直播流信息无效");
+        String liveStreamId = source.optString("LiveStreamId", "").trim();
+        if (liveStreamId.length() == 0
+                && source.optBoolean("RequiresOpening", false)
+                && source.optString("OpenToken", "").trim().length() > 0) {
+            JSONObject openReq =
+                    new JSONObject()
+                            .put("OpenToken", source.optString("OpenToken").trim())
+                            .put("UserId", user)
+                            .put("PlaySessionId", session)
+                            .put("ItemId", id)
+                            .put("EnableDirectPlay", true)
+                            .put("EnableDirectStream", true)
+                            .put("DeviceProfile", profile);
+            JSONObject opened = request(base + "/LiveTv/LiveStreams/Open", device, token, openReq);
+            JSONObject openedSource = opened.optJSONObject("MediaSource");
+            if (openedSource != null) {
+                source = openedSource;
+                liveStreamId = source.optString("LiveStreamId", "").trim();
+            }
+        }
+        String sourceId = source.optString("Id", id);
+        boolean direct =
+                source.optBoolean("SupportsDirectStream", false)
+                        || source.optBoolean("SupportsDirectPlay", false);
+        String directRel = source.optString("DirectStreamUrl", "").trim();
+        String transRel = source.optString("TranscodingUrl", "").trim();
+        String rawPath = source.optString("Path", "").trim();
+
+        String streamUrl;
+        Map<String, String> outHeaders = new LinkedHashMap<String, String>();
+        String playMethod;
+        if (direct && directRel.length() > 0) {
+            streamUrl = resolveSameOriginLiveUrl(directRel, sourceId, session, liveStreamId);
+            outHeaders.put("X-Emby-Token", token);
+            playMethod = "DirectStream";
+        } else if (!direct && transRel.length() > 0) {
+            streamUrl = resolveSameOriginLiveUrl(transRel, sourceId, session, liveStreamId);
+            outHeaders.put("X-Emby-Token", token);
+            playMethod = "Transcode";
+        } else if (direct && liveStreamId.length() > 0) {
+            Map<String, String> params = new LinkedHashMap<String, String>();
+            params.put("Static", "true");
+            params.put("MediaSourceId", sourceId);
+            params.put("LiveStreamId", liveStreamId);
+            if (session.length() > 0) params.put("PlaySessionId", session);
+            params.put("DeviceId", device);
+            streamUrl = base + "/Videos/" + id + "/stream?" + queryString(params);
+            outHeaders.put("X-Emby-Token", token);
+            playMethod = "DirectStream";
+        } else if (transRel.length() > 0) {
+            streamUrl = resolveSameOriginLiveUrl(transRel, sourceId, session, liveStreamId);
+            outHeaders.put("X-Emby-Token", token);
+            playMethod = "Transcode";
+        } else if (direct
+                && (rawPath.regionMatches(true, 0, "http://", 0, 7)
+                        || rawPath.regionMatches(true, 0, "https://", 0, 8))) {
+            streamUrl = rawPath;
+            playMethod = "DirectPlay";
+            JSONObject reqHeaders = source.optJSONObject("RequiredHttpHeaders");
+            if (reqHeaders != null) {
+                Iterator<String> keys = reqHeaders.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    String val = reqHeaders.optString(k, "");
+                    if (val.length() > 0) outHeaders.put(k, val);
+                }
+            }
+            if (isSameOriginUrl(rawPath)) {
+                outHeaders.put("X-Emby-Token", token);
+            }
+        } else {
+            throw new IOException("Emby 直播频道没有可用的直连或转码地址");
+        }
+        JSONObject metadata =
+                new JSONObject()
+                        .put("ItemId", id)
+                        .put("MediaSourceId", sourceId)
+                        .put("PlaySessionId", session)
+                        .put("PlayMethod", playMethod)
+                        .put("CanSeek", false);
+        if (liveStreamId.length() > 0) {
+            metadata.put("LiveStreamId", liveStreamId);
+        }
+        return new JSONObject()
+                .put("parse", 0)
+                .put("url", streamUrl)
+                .put("header", new JSONObject(outHeaders))
+                .put("embySession", metadata);
+    }
+
+    private boolean isSameOriginUrl(String candidate) {
+        try {
+            URI server = new URI(base);
+            URI target = new URI(candidate);
+            return server.getScheme().equalsIgnoreCase(target.getScheme())
+                    && server.getAuthority().equalsIgnoreCase(target.getAuthority());
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private String resolveSameOriginLiveUrl(
+            String relOrAbs, String sourceId, String session, String liveStreamId)
+            throws Exception {
+        URI target = new URL(new URL(base + "/"), relOrAbs).toURI().normalize();
+        URI server = new URI(base);
+        if (!server.getScheme().equalsIgnoreCase(target.getScheme())
+                || !server.getAuthority().equalsIgnoreCase(target.getAuthority())
+                || target.getUserInfo() != null) {
+            throw new IOException("Emby 直播流地址与服务器不匹配");
+        }
+        Map<String, String> params = new LinkedHashMap<String, String>();
+        params.putAll(query(target.getRawQuery()));
+        for (String key : new ArrayList<String>(params.keySet())) {
+            if (key.equalsIgnoreCase("api_key") || key.equalsIgnoreCase("x-emby-token")) {
+                params.remove(key);
+            }
+        }
+        if (sourceId.length() > 0 && !params.containsKey("MediaSourceId")) {
+            params.put("MediaSourceId", sourceId);
+        }
+        if (session.length() > 0 && !params.containsKey("PlaySessionId")) {
+            params.put("PlaySessionId", session);
+        }
+        if (liveStreamId.length() > 0 && !params.containsKey("LiveStreamId")) {
+            params.put("LiveStreamId", liveStreamId);
+        }
+        if (!params.containsKey("DeviceId")) {
+            params.put("DeviceId", device);
+        }
+        String cleanPath =
+                new URI(target.getScheme(), target.getAuthority(), target.getPath(), null, null)
+                        .toString();
+        return params.isEmpty() ? cleanPath : cleanPath + "?" + queryString(params);
     }
 
     public Reporter track(JSONObject metadata) {
@@ -389,20 +965,26 @@ public final class EmbyLibrary {
                 i.optJSONObject("ImageTags") == null
                         ? ""
                         : i.getJSONObject("ImageTags").optString("Primary");
-        return new JSONObject()
-                .put("vod_id", id)
-                .put("vod_name", i.optString("Name"))
-                .put("vod_year", i.optString("ProductionYear"))
-                .put("vod_content", i.optString("Overview"))
-                .put(
-                        "vod_pic",
-                        base
-                                + "/Items/"
-                                + id
-                                + "/Images/Primary?maxWidth=500&tag="
-                                + encode(tag)
-                                + "#mm-emby="
-                                + account);
+        JSONObject out =
+                new JSONObject()
+                        .put("vod_id", id)
+                        .put("vod_name", i.optString("Name"))
+                        .put("vod_year", i.optString("ProductionYear"))
+                        .put("vod_content", i.optString("Overview"))
+                        .put(
+                                "vod_pic",
+                                base
+                                        + "/Items/"
+                                        + id
+                                        + "/Images/Primary?maxWidth=500&tag="
+                                        + encode(tag)
+                                        + "#mm-emby="
+                                        + account);
+        double rating = i.optDouble("CommunityRating", 0.0);
+        if (rating >= 2.0 && rating <= 9.9) {
+            out.put("vod_douban_score", String.format(java.util.Locale.US, "%.1f", rating));
+        }
+        return out;
     }
 
     public JSONObject home() throws Exception {
@@ -423,7 +1005,7 @@ public final class EmbyLibrary {
         String path =
                 "/Users/"
                         + user
-                        + "/Items?Recursive=true&IncludeItemTypes=Movie,Series,Video&Fields=Overview,ProductionYear&Limit="
+                        + "/Items?Recursive=true&IncludeItemTypes=Movie,Series,Video&Fields=Overview,ProductionYear,CommunityRating&Limit="
                         + PAGE_SIZE
                         + "&StartIndex="
                         + start;

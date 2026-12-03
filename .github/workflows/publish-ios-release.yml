@@ -1,0 +1,297 @@
+name: Publish Independent iOS / iPadOS Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Verified CI run ID containing MarcoMovie-iOS-iPadOS-IPA and MarcoMovie-iOS14-Compat-IPA
+        required: true
+        type: string
+      version:
+        description: Release versionName matching ios/edition-versions.json (e.g. 0.8.0)
+        required: true
+        type: string
+      expected_build:
+        description: Release buildNumber matching ios/edition-versions.json (e.g. 107)
+        required: true
+        type: string
+      target_commit:
+        description: Full 40-char SHA on main for release tag & source archive
+        required: true
+        type: string
+      build_commit:
+        description: Full 40-char CI build SHA verified to have zero ios/ diff vs target_commit
+        required: true
+        type: string
+      prerelease:
+        description: Mark GitHub Release as prerelease
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: Create GitHub Release as draft (do not publish yet)
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: publish-ios-release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  publish-ios-release:
+    name: Verify CI Artifacts & Publish Independent iOS Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_commit }}
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate inputs, commit ancestry, ios/ byte parity & offline guardrails
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+          VERSION: ${{ inputs.version }}
+          EXPECTED_BUILD: ${{ inputs.expected_build }}
+          TARGET_COMMIT: ${{ inputs.target_commit }}
+          BUILD_COMMIT: ${{ inputs.build_commit }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+
+          run_id = os.environ["RUN_ID"]
+          version = os.environ["VERSION"]
+          expected_build = os.environ["EXPECTED_BUILD"]
+          target_commit = os.environ["TARGET_COMMIT"]
+          build_commit = os.environ["BUILD_COMMIT"]
+
+          assert re.fullmatch(r"\d+", run_id), f"Invalid run_id: {run_id}"
+          assert re.fullmatch(r"\d+\.\d+\.\d+", version), f"Invalid version: {version}"
+          assert re.fullmatch(r"\d+", expected_build), f"Invalid expected_build: {expected_build}"
+          assert re.fullmatch(r"[0-9a-f]{40}", target_commit), f"Invalid target_commit: {target_commit}"
+          assert re.fullmatch(r"[0-9a-f]{40}", build_commit), f"Invalid build_commit: {build_commit}"
+
+          # Ensure target_commit is reachable from origin/main
+          subprocess.run(["git", "fetch", "origin", "main", "--quiet"], check=True)
+          subprocess.run(["git", "merge-base", "--is-ancestor", target_commit, "origin/main"], check=True)
+
+          # Ensure ios/ tree at target_commit is 100% byte-identical to CI build_commit
+          diff_out = subprocess.check_output(
+              ["git", "diff", "--name-only", build_commit, target_commit, "--", "ios/"],
+              text=True,
+          ).strip()
+          assert diff_out == "", f"ios/ differs between {build_commit} and {target_commit}:\n{diff_out}"
+
+          # Verify edition-versions.json matches inputs
+          ver_meta = json.loads(Path("ios/edition-versions.json").read_text(encoding="utf-8"))["ios"]
+          assert str(ver_meta["versionName"]) == version, f"edition-versions version mismatch: {ver_meta}"
+          assert str(ver_meta["buildNumber"]) == expected_build, f"edition-versions build mismatch: {ver_meta}"
+
+          notes_path = Path(f"docs/releases/ios-v{version}.md")
+          assert notes_path.is_file(), f"Missing release notes file: {notes_path}"
+          print(f"OK inputs & parity: ios-v{version} (build {expected_build}) | target={target_commit[:8]} | build={build_commit[:8]}")
+          PY
+          python3 scripts/check_public_content.py
+          python3 scripts/sync_readme_versions.py --check
+          python3 scripts/test_readme_sync.py
+
+      - name: Download CI-verified IPA artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          rm -rf staging
+          mkdir -p staging/raw staging/assets
+          gh run download "$RUN_ID" \
+            -R "${{ github.repository }}" \
+            -n MarcoMovie-iOS-iPadOS-IPA \
+            -n MarcoMovie-iOS14-Compat-IPA \
+            -D staging/raw
+          ls -la staging/raw staging/raw/*
+
+      - name: Verify IPAs, generate clear alias, source.zip, SHA-256 & release-notes.md
+        env:
+          VERSION: ${{ inputs.version }}
+          EXPECTED_BUILD: ${{ inputs.expected_build }}
+          TARGET_COMMIT: ${{ inputs.target_commit }}
+        run: |
+          set -euo pipefail
+          SRC_ZIP="staging/assets/MarcoMovie-ios-v${VERSION}-source.zip"
+          git archive --format=zip --prefix="MarcoMovie-ios-v${VERSION}/" "$TARGET_COMMIT" -o "$SRC_ZIP"
+          python3 - <<'PY'
+          import hashlib, os, plistlib, shutil, subprocess, zipfile
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          expected_build = os.environ["EXPECTED_BUILD"]
+          target_commit = os.environ["TARGET_COMMIT"]
+
+          raw = Path("staging/raw")
+          assets = Path("staging/assets")
+
+          for sub in ("MarcoMovie-iOS-iPadOS-IPA", "MarcoMovie-iOS14-Compat-IPA"):
+              sub_dir = raw / sub
+              assert sub_dir.is_dir(), f"Missing downloaded artifact folder: {sub_dir}"
+              for p in sorted(sub_dir.iterdir()):
+                  shutil.copy2(p, assets / p.name)
+
+          # Verify original CI .sha256 files before aliasing
+          for ipa_name in (f"MarcoMovie-{version}-ios-unsigned.ipa", f"MarcoMovie-{version}-ios14-unsigned.ipa"):
+              ipa_path = assets / ipa_name
+              sha_path = assets / f"{ipa_name}.sha256"
+              assert ipa_path.is_file() and sha_path.is_file(), f"Missing {ipa_name} or .sha256"
+              expected_hash, listed_name = sha_path.read_text(encoding="utf-8").strip().split(None, 1)
+              assert listed_name.lstrip("*") == ipa_name
+              actual_hash = hashlib.sha256(ipa_path.read_bytes()).hexdigest()
+              assert actual_hash == expected_hash, f"SHA mismatch for {ipa_name}: {actual_hash} != {expected_hash}"
+
+          # Generate byte-identical descriptive alias + .sha256
+          subprocess.run(
+              [
+                  "python3",
+                  "scripts/platform_package_names.py",
+                  "--folder",
+                  str(assets),
+                  "--platform",
+                  "ios",
+                  "--version",
+                  version,
+              ],
+              check=True,
+          )
+
+          alias_ipa = assets / f"MarcoMovie-{version}-ios-iphone-ipad-unsigned.ipa"
+          main_ipa = assets / f"MarcoMovie-{version}-ios-unsigned.ipa"
+          ios14_ipa = assets / f"MarcoMovie-{version}-ios14-unsigned.ipa"
+          src_zip = assets / f"MarcoMovie-ios-v{version}-source.zip"
+
+          assert alias_ipa.read_bytes() == main_ipa.read_bytes(), "Clear alias is not byte-identical to main IPA"
+
+          # Verify Info.plist & Mac compatibility inside all 3 IPA packages
+          expected_min_os = {
+              alias_ipa.name: "15.0",
+              main_ipa.name: "15.0",
+              ios14_ipa.name: "14.0",
+          }
+          digests = {}
+          sizes = {}
+          for ipa in (alias_ipa, main_ipa, ios14_ipa):
+              sizes[ipa.name] = ipa.stat().st_size
+              digests[ipa.name] = hashlib.sha256(ipa.read_bytes()).hexdigest()
+              with zipfile.ZipFile(ipa, "r") as zf:
+                  plist_data = plistlib.loads(zf.read("Payload/MarcoMovieIOS.app/Info.plist"))
+                  assert plist_data["CFBundleIdentifier"] == "com.pilipala.marcoMovie"
+                  assert plist_data["CFBundleShortVersionString"] == version
+                  assert plist_data["CFBundleVersion"] == expected_build
+                  assert plist_data.get("MinimumOSVersion") == expected_min_os[ipa.name]
+                  assert plist_data.get("UIApplicationSupportsIndirectInputEvents") is True
+                  assert plist_data.get("LSApplicationCategoryType") == "public.app-category.entertainment"
+                  assert "UISupportedDevices" not in plist_data
+
+          # Write source.zip .sha256
+          src_size = src_zip.stat().st_size
+          src_sha = hashlib.sha256(src_zip.read_bytes()).hexdigest()
+          (assets / f"{src_zip.name}.sha256").write_text(f"{src_sha}  {src_zip.name}\n", encoding="utf-8")
+
+          # Build release-notes.md from docs/releases/ios-v{version}.md and inject exact source.zip size & SHA-256
+          notes_src = Path(f"docs/releases/ios-v{version}.md").read_text(encoding="utf-8")
+          assert digests[main_ipa.name] in notes_src, "Main IPA SHA-256 missing from docs/releases notes"
+          assert digests[ios14_ipa.name] in notes_src, "iOS 14 IPA SHA-256 missing from docs/releases notes"
+
+          placeholder_row = f"| `{src_zip.name}` | 见 Release 页 | 对应主线提交完整源码包（精确字节与 SHA-256 见对应 GitHub Release 发布页） |"
+          concrete_row = f"| `{src_zip.name}` | {src_size} | `{src_sha}` |"
+          if placeholder_row in notes_src:
+              notes_final = notes_src.replace(placeholder_row, concrete_row, 1)
+          else:
+              notes_final = notes_src
+          notes_final = notes_final.rstrip() + f"\n\n> 发布目标主线提交：[`{target_commit[:8]}`](https://github.com/Pilipala9919/MarcoMovie/commit/{target_commit})\n"
+          (assets / "release-notes.md").write_text(notes_final, encoding="utf-8")
+
+          # Final verification of all 9 expected files & checksums
+          expected_files = sorted([
+              alias_ipa.name,
+              f"{alias_ipa.name}.sha256",
+              main_ipa.name,
+              f"{main_ipa.name}.sha256",
+              ios14_ipa.name,
+              f"{ios14_ipa.name}.sha256",
+              src_zip.name,
+              f"{src_zip.name}.sha256",
+              "release-notes.md",
+          ])
+          actual_files = sorted(p.name for p in assets.iterdir())
+          assert actual_files == expected_files, f"Asset set mismatch: {actual_files} != {expected_files}"
+
+          for fname in expected_files:
+              if fname.endswith(".sha256"):
+                  h, target = (assets / fname).read_text(encoding="utf-8").strip().split(None, 1)
+                  target = target.lstrip("*")
+                  assert hashlib.sha256((assets / target).read_bytes()).hexdigest() == h
+                  print(f"VERIFIED: {target} ({(assets / target).stat().st_size} B) sha256={h}")
+          print("ALL 9 RELEASE ASSETS VERIFIED")
+          PY
+
+      - name: Publish independent GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+          TARGET_COMMIT: ${{ inputs.target_commit }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          TAG="ios-v${VERSION}"
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "ERROR: Release $TAG already exists; refusing to overwrite." >&2
+            exit 1
+          fi
+          EXTRA_FLAGS=()
+          if [ "$PRERELEASE" = "true" ]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
+          if [ "$DRAFT" = "true" ]; then
+            EXTRA_FLAGS+=(--draft)
+          fi
+          gh release create "$TAG" \
+            -R "${{ github.repository }}" \
+            --target "$TARGET_COMMIT" \
+            --title "Marco Movie iOS / iPadOS ${VERSION}" \
+            --notes-file staging/assets/release-notes.md \
+            --latest=false \
+            "${EXTRA_FLAGS[@]}" \
+            "staging/assets/MarcoMovie-${VERSION}-ios-iphone-ipad-unsigned.ipa" \
+            "staging/assets/MarcoMovie-${VERSION}-ios-iphone-ipad-unsigned.ipa.sha256" \
+            "staging/assets/MarcoMovie-${VERSION}-ios-unsigned.ipa" \
+            "staging/assets/MarcoMovie-${VERSION}-ios-unsigned.ipa.sha256" \
+            "staging/assets/MarcoMovie-${VERSION}-ios14-unsigned.ipa" \
+            "staging/assets/MarcoMovie-${VERSION}-ios14-unsigned.ipa.sha256" \
+            "staging/assets/MarcoMovie-ios-v${VERSION}-source.zip" \
+            "staging/assets/MarcoMovie-ios-v${VERSION}-source.zip.sha256" \
+            "staging/assets/release-notes.md"
+
+      - name: Verify published GitHub Release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="ios-v${VERSION}"
+          gh release view "$TAG" -R "${{ github.repository }}" \
+            --json tagName,name,isDraft,isPrerelease,url,assets \
+            --jq '{tagName, name, isDraft, isPrerelease, url, asset_count: (.assets | length), assets: [.assets[] | {name, size}]}'
+          COUNT=$(gh release view "$TAG" -R "${{ github.repository }}" --json assets --jq '.assets | length')
+          test "$COUNT" -eq 9
+          echo "PUBLISHED OK: $TAG with $COUNT verified assets"

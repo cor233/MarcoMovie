@@ -158,7 +158,7 @@ final DynamicLibrary _qjsLib = Platform.environment['FLUTTER_TEST'] == 'true'
         : (Platform.isLinux
             ? DynamicLibrary.open(Platform.environment['LIBQUICKJSC_PATH'] ??
                 'libquickjs_c_bridge_plugin.so')
-            : (Platform.isAndroid
+            : ((Platform.isAndroid || Platform.operatingSystem == 'ohos')
                 ? DynamicLibrary.open('libquickjs_c_bridge_plugin.so')
                 : DynamicLibrary.process())));
 
@@ -243,6 +243,12 @@ Pointer<JSRuntime> jsNewRuntime(
   runtimeOpaques[rt] = _RuntimeOpaque(callback, port);
   return rt;
 }
+
+final void Function(Pointer<JSRuntime>, int) jsSetOperationTimeout = _qjsLib
+    .lookup<NativeFunction<Void Function(Pointer<JSRuntime>, Int64)>>(
+      'jsSetOperationTimeout',
+    )
+    .asFunction();
 
 /// DLLEXPORT void jsSetMaxStackSize(JSRuntime *rt, size_t stack_size)
 final void Function(

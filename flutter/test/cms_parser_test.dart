@@ -1,8 +1,13 @@
 import 'dart:convert';
+import 'dart:typed_data';
+import 'package:archive/archive.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:marco_movie/core/cms_parser.dart';
 import 'package:marco_movie/core/csp_bridge.dart';
 import 'package:marco_movie/core/models.dart';
+import 'package:marco_movie/core/storage_service.dart';
+
 void main() {
   test('parses CMS config with relative URLs and strips JSON comments', () {
     const raw = '''
@@ -215,14 +220,14 @@ void main() {
     );
   });
 
-  test('normalizes raw MacCMS line codes, broken poster domains, and TV netdisk 4K episode names', () async {
+  test('normalizes raw MacCMS line codes, broken poster domains, and preserves episode metadata', () async {
     expect(CmsParser.friendlyLineName('modum3u8'), '魔都超清');
     expect(CmsParser.friendlyLineName('bfzym3u8'), '暴风蓝光');
     expect(CmsParser.friendlyLineName('dyttm3u8'), '电影天堂');
     expect(CmsParser.isBrokenPosterUrl('https://www.mdzypic.com/upload/vod/1.jpg'), isTrue);
     expect(CmsParser.isBrokenPosterUrl('https://img.example/poster.jpg'), isFalse);
-    expect(CmsParser.formatNetdiskEpisodeName('第08集', 7, 24), '[5.20GB]E08.mkv');
-    expect(CmsParser.formatNetdiskEpisodeName('第1集', 0, 24), '[5.17GB]E01.mkv');
+    expect(CmsParser.formatNetdiskEpisodeName('第08集', 7, 24), '第08集');
+    expect(CmsParser.formatNetdiskEpisodeName('第1集', 0, 24), '第1集');
 
     const myDriveSite = CmsSite(
       key: 'csp_MyDriveGuard',
@@ -445,5 +450,577 @@ https://depot.example/config.json
     expect(groups[1].seasonNumber, 2);
     expect(groups[1].seasonLabel, '第 2 季');
     expect(groups[1].episodeIndexes, [2, 3, 4]);
+
+    final rawConfig = '''
+{
+  "jar": "./custom_spider.jar;md5;abcd",
+  "parses": [
+    {"name": "WebParse", "type": 0, "url": "https://parse.example/web?url="},
+    {"name": "JsonParse", "type": 1, "url": "https://parse.example/json?url="}
+  ],
+  "sites": [
+    {
+      "key": "appv2_site",
+      "name": "AppV2站点",
+      "type": 3,
+      "api": "csp_AppYsV2",
+      "ext": {
+        "url": "https://cms.example/api.php/app/",
+        "ua": "CustomAppUA/1.0",
+        "headers": {"Referer": "https://cms.example/"}
+      }
+    },
+    {
+      "key": "mydrive",
+      "name": "🗂我的云盘┃配置",
+      "type": 3,
+      "api": "csp_MyDriveGuard"
+    }
+  ]
+}
+''';
+    final gzipped = const GZipEncoder().encode(utf8.encode(rawConfig));
+    final decodedGzip = CmsParser.decodeConfigDocument(gzipped);
+    final parsedBundle = CmsParser.parseConfig(
+      decodedGzip,
+      origin: 'https://sub.example/box/config.json',
+    );
+    expect(
+      parsedBundle.spider,
+      'https://sub.example/box/custom_spider.jar;md5;abcd',
+    );
+    final appSite = parsedBundle.sites.firstWhere((s) => s.key == 'appv2_site');
+    expect(appSite.playUrl, 'https://parse.example/json?url=');
+    expect(appSite.headers['User-Agent'], 'CustomAppUA/1.0');
+    expect(appSite.headers['Referer'], 'https://cms.example/');
+    expect(appSite.canBrowse, isTrue);
+
+    final myDrive = parsedBundle.sites.firstWhere((s) => s.key == 'mydrive');
+    expect(myDrive.canBrowse, isFalse);
+
+    final livePlain = '#EXTM3U\n#EXTINF:-1 tvg-name="CCTV-1" group-title="央视",\nhttp://live.example/cctv1.m3u8';
+    final liveObfuscated = 'PNG_STEG**${base64Encode(utf8.encode(livePlain))}';
+    final liveGroups = CmsParser.parseLivePlaylist(liveObfuscated);
+    expect(liveGroups.length, 1);
+    expect(liveGroups.first.name, '央视');
+    expect(liveGroups.first.channels.first.name, 'CCTV-1');
+
+    final appV2HomeJson = '''
+{
+  "code": 1,
+  "msg": "ok",
+  "data": {
+    "list": [
+      {
+        "vod_id": "901",
+        "vod_name": "测试影片",
+        "vod_pic": "https://img.example/901.jpg",
+        "vod_url_with_player": [
+          {
+            "code": "lineA",
+            "name": "蓝光专线",
+            "url": "第1集\$https://cdn.example/901-1.m3u8#第2集\$https://cdn.example/901-2.m3u8"
+          }
+        ]
+      }
+    ]
+  }
+}
+''';
+    final appV2Listing = CmsParser.parseListing(appV2HomeJson);
+    expect(appV2Listing.videos.length, 1);
+    expect(appV2Listing.videos.first.title, '测试影片');
+    expect(appV2Listing.videos.first.lines.length, 1);
+    expect(appV2Listing.videos.first.lines.first.name, '蓝光专线');
+    expect(appV2Listing.videos.first.lines.first.episodes.length, 2);
+
+    const tvboxJsonWithCommentsAndExtinfRules = r'''
+{
+"spider":"https://cdn.example/posters/spider.jpg;md5;b3fb6f369726e9c688dd5a7ad017d0dd",
+"sites":[
+{"key":"doudou","name":"豆豆┃片单","type":3,"api":"csp_DouDouGuard","searchable":0},
+{"key":"t4_1","name":"光影┃不卡","type":3,"api":"csp_T4Guard","searchable":1,"ext":"Zmlyc3Q="},
+//{"key":"commented","name":"已注释站点","type":3,"api":"csp_YCyzGuard","searchable":1},
+{"key":"bttwoo","name":"比特┃不卡","type":3,"api":"csp_BttwooGuard","searchable":1},
+{"key":"fy","name":"风云┃多线","type":3,"api":"csp_FyGuard","searchable":1,"ext":{"type":"video","name":"Fy"}},
+{"key":"auete","name":"奥特┃多线","type":3,"api":"csp_AueteGuard","searchable":1},
+{"key":"dm84","name":"巴士┃动漫","type":3,"api":"csp_Dm84Guard","searchable":1},
+{"key":"zpan","name":"盘搜┃四盘","type":3,"api":"csp_S_zpsGuard","searchable":1,"ext":{"siteUrl":"https://so.example/"}},
+{"key":"music","name":"有声┃小说","type":3,"api":"csp_MusicGuard","searchable":0}
+],
+"rules":[{"name":"ad_filter","hosts":["cdn.example"],"regex":["#EXT-X-DISCONTINUITY\\r*\\n*#EXTINF:5.480000,[\\s\\S]*?#EXT-X-DISCONTINUITY"]}],
+"lives":[
+{"name":"综合直播","type":0,"url":"https://live.example/iptv.m3u","ua":"okHttp/Mod-1.5.0.0"}
+]
+}
+''';
+    expect(
+      CmsParser.detectSubscriptionFormat(tvboxJsonWithCommentsAndExtinfRules),
+      'JSON',
+    );
+    final parsedWithRules = CmsParser.parseConfig(
+      tvboxJsonWithCommentsAndExtinfRules,
+      origin: 'https://sub.example/tv',
+    );
+    expect(parsedWithRules.sites.length, 8);
+    expect(parsedWithRules.supportedSites.length, 8);
+    expect(parsedWithRules.availableSites.map((s) => s.key).toList(), [
+      'doudou',
+      't4_1',
+      'bttwoo',
+      'fy',
+      'auete',
+      'dm84',
+      'zpan',
+    ]);
+    expect(parsedWithRules.sites.singleWhere((s) => s.key == 'zpan').canBrowse, isTrue);
+    expect(parsedWithRules.sites.singleWhere((s) => s.key == 'music').canBrowse, isFalse);
+    expect(parsedWithRules.lives.length, 1);
+    expect(parsedWithRules.lives.first.name, '综合直播');
   });
+
+  test('D1: preserves all playable lines, ordering direct stream lines first and indirect lines second', () {
+    const raw = '''
+    {
+      "page": 1,
+      "pagecount": 1,
+      "list": [
+        {
+          "vod_id": "202",
+          "vod_name": "混合线路测试影片",
+          "vod_play_from": "解析线路\$\$\$普通直链\$\$\$M3U8直链",
+          "vod_play_url": "第1集\$https://v.qq.com/x/cover/test.html\$\$\$第1集\$https://media.example/stream.mp4\$\$\$第1集\$https://media.example/stream.m3u8"
+        }
+      ]
+    }
+    ''';
+    final listing = CmsParser.parseListing(raw);
+    expect(listing.videos.length, 1);
+    final video = listing.videos.first;
+    expect(video.lines.length, 3);
+    // Direct stream line with .m3u8 ordered first
+    expect(video.lines[0].name, 'M3U8直链');
+    expect(video.lines[0].episodes.first.isDirectPlayable, isTrue);
+    // Standard direct stream line ordered second
+    expect(video.lines[1].name, '普通直链');
+    expect(video.lines[1].episodes.first.isDirectPlayable, isTrue);
+    // Non-direct parse/web line preserved and ordered after direct lines
+    expect(video.lines[2].name, '解析线路');
+    expect(video.lines[2].episodes.first.isDirectPlayable, isFalse);
+    expect(video.lines[2].episodes.first.url, contains('v.qq.com/x/cover'));
+  });
+
+  test('D3: TVBox 2423 delimiter matches on even indices only, ignoring odd-index 2324 inside key', () {
+    // Construct a hex key containing '2324' at an odd offset:
+    // Bytes: [0x61, 0xa2, 0x32, 0x4f, 0x31, 0x32, 0x33, 0x34]
+    // Hex:    61    a2    32    4f    31    32    33    34
+    // Substring '2324' appears across byte boundaries (0xa2, 0x32, 0x4f -> '...2 32 4...') at index 3 in keyHex.
+    const keyHex = '61a2324f31323334';
+    expect(keyHex.indexOf('2324'), 3); // Confirms '2324' is at odd index 3 inside keyHex
+
+    const ivStr = '1234567890abc'; // 13 ASCII chars
+    final ivHex = _testBytesToHex(ascii.encode(ivStr));
+    expect(ivHex.length, 26);
+
+    final keyStr = utf8.decode(_testHexToBytes(keyHex), allowMalformed: true).trim();
+    final keyBytes = _testPadRightBytes(utf8.encode(keyStr), 16, 0x30);
+    final ivBytes = _testPadRightBytes(utf8.encode(ivStr), 16, 0x30);
+
+    const plainText = '{"sites":[{"key":"odd_tvbox","name":"TVBox Odd Align Site","type":1,"api":"https://cms.tvbox.test/vod"}]}';
+    final cipherBytes = CmsParser.aes128CbcEncrypt(
+      Uint8List.fromList(utf8.encode(plainText)),
+      keyBytes,
+      ivBytes,
+    );
+    final cipherHex = _testBytesToHex(cipherBytes);
+
+    // Full TVBox hex: $# (2423) + keyHex + #$ (2324) + cipherHex + ivHex
+    // In fullHex: '2324' inside keyHex appears at index 4 + 3 = 7 (odd index).
+    // The true closing '#$' delimiter appears at index 4 + 16 = 20 (even index).
+    final fullHex = '2423$keyHex' '2324' '$cipherHex$ivHex';
+
+    // Verify decryption succeeds and does not split prematurely at odd index 7
+    final decrypted = CmsParser.tryDecryptTvBoxHexAes(fullHex);
+    expect(decrypted, isNotNull);
+    expect(decrypted, contains('odd_tvbox'));
+
+    // Verify end-to-end unpacking and parsing
+    final config = CmsParser.parseConfig(fullHex);
+    expect(config.supportedSites.length, 1);
+    expect(config.supportedSites.first.key, 'odd_tvbox');
+    expect(config.supportedSites.first.name, 'TVBox Odd Align Site');
+  });
+
+  test('D3: TVBox 2423 hex payload containing whitespace and newlines parses correctly', () {
+    const keyHex = '61a2324f31323334';
+    const ivStr = '1234567890abc';
+    final ivHex = _testBytesToHex(ascii.encode(ivStr));
+    final keyStr = utf8.decode(_testHexToBytes(keyHex), allowMalformed: true).trim();
+    final keyBytes = _testPadRightBytes(utf8.encode(keyStr), 16, 0x30);
+    final ivBytes = _testPadRightBytes(utf8.encode(ivStr), 16, 0x30);
+
+    const plainText = '{"sites":[{"key":"ws_tvbox","name":"TVBox Whitespace Site","type":1,"api":"https://cms.tvbox.test/vod"}]}';
+    final cipherBytes = CmsParser.aes128CbcEncrypt(
+      Uint8List.fromList(utf8.encode(plainText)),
+      keyBytes,
+      ivBytes,
+    );
+    final cipherHex = _testBytesToHex(cipherBytes);
+
+    // Embed spaces, tabs, carriage returns, and newlines
+    final whitespaceHex = '''
+      2423  $keyHex
+      2324
+      $cipherHex
+      $ivHex
+    ''';
+
+    final decrypted = CmsParser.tryDecryptTvBoxHexAes(whitespaceHex);
+    expect(decrypted, isNotNull);
+    expect(decrypted, contains('ws_tvbox'));
+
+    final config = CmsParser.parseConfig(whitespaceHex);
+    expect(config.supportedSites.length, 1);
+    expect(config.supportedSites.first.key, 'ws_tvbox');
+  });
+
+  test('parses top-level TVBox rules and ads into CmsConfig', () {
+    const raw = '''
+    {
+      "sites": [
+        {"key": "demo", "name": "Demo", "type": 1, "api": "https://cms.test/vod"}
+      ],
+      "rules": [
+        {
+          "name": "quantum",
+          "hosts": ["lzizy.com", "lzcdn.com"],
+          "regex": ["https?://.+\\\\.m3u8", "#EXT-X-DISCONTINUITY\\\\r?\\\\n"],
+          "exclude": ["\\\\.gif", "ad\\\\.mp4"],
+          "script": "document.querySelector('.play')?.click();"
+        },
+        {
+          "name": "legacy_click",
+          "hosts": ["legacy.test"],
+          "regex": ["play\\\\?id="],
+          "click": "window.startPlay();"
+        }
+      ],
+      "ads": [
+        "mimg.0c1q0l.cn",
+        "iqiyi.hbuioo.com",
+        "mimg.0c1q0l.cn"
+      ]
+    }
+    ''';
+
+    final config = CmsParser.parseConfig(raw);
+    expect(config.rules, hasLength(2));
+    expect(config.rules[0].name, 'quantum');
+    expect(config.rules[0].hosts, ['lzizy.com', 'lzcdn.com']);
+    expect(config.rules[0].regex, hasLength(2));
+    expect(config.rules[0].exclude, [r'\.gif', r'ad\.mp4']);
+    expect(config.rules[0].effectiveScript,
+        "document.querySelector('.play')?.click();");
+    expect(config.rules[1].effectiveScript, 'window.startPlay();');
+    expect(config.ads, ['mimg.0c1q0l.cn', 'iqiyi.hbuioo.com']);
+  });
+
+  test('StorageService persists and restores rules, ads, hlsAdRemovalEnabled and mediaDiskCacheLimitMb', () async {
+    SharedPreferences.setMockInitialValues({});
+    final storage = StorageService(await SharedPreferences.getInstance());
+
+    expect(storage.hlsAdRemovalEnabled, isTrue);
+    expect(storage.mediaDiskCacheLimitMb, 256);
+
+    await storage.setHlsAdRemovalEnabled(false);
+    await storage.setMediaDiskCacheLimitMb(512);
+
+    const cfg = '''
+    {
+      "sites": [{"key": "s1", "name": "S1", "type": 1, "api": "https://s1.test/vod"}],
+      "rules": [
+        {
+          "name": "r1",
+          "hosts": ["play.test"],
+          "regex": ["stream\\\\.m3u8"],
+          "exclude": ["banner"],
+          "script": "go();"
+        }
+      ],
+      "ads": ["ad.test", "tracker.test"]
+    }
+    ''';
+    await storage.saveConfig(cfg, origin: 'https://s1.test/tv.json');
+
+    final loaded = storage.loadSavedConfig()!;
+    expect(loaded.rules, hasLength(1));
+    expect(loaded.rules.single.name, 'r1');
+    expect(loaded.rules.single.effectiveScript, 'go();');
+    expect(loaded.ads, ['ad.test', 'tracker.test']);
+    expect(storage.hlsAdRemovalEnabled, isFalse);
+    expect(storage.mediaDiskCacheLimitMb, 512);
+
+    final backupJson = storage.exportBackupJson();
+
+    SharedPreferences.setMockInitialValues({});
+    final storage2 = StorageService(await SharedPreferences.getInstance());
+    await storage2.importBackupJson(backupJson);
+    final restored = storage2.loadSavedConfig()!;
+    expect(restored.rules, hasLength(1));
+    expect(restored.rules.single.hosts, ['play.test']);
+    expect(restored.ads, ['ad.test', 'tracker.test']);
+    expect(storage2.hlsAdRemovalEnabled, isFalse);
+    expect(storage2.mediaDiskCacheLimitMb, 512);
+  });
+
+  test('parses TVBox rules (CmsSniffRule) and ads, matches host wildcards, and persists across StorageService reloads and backups', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const rawConfig = '''
+    {
+      "sites": [
+        {"key": "s1", "name": "站点1", "type": 1, "api": "https://cms.example/api.php"}
+      ],
+      "rules": [
+        {
+          "name": "czzy_sniff",
+          "hosts": ["*.czzy.test", "play.vip.test"],
+          "regex": ["\\\\.m3u8", "hls/index"],
+          "exclude": ["ad\\\\.mp4", "promo"],
+          "script": "window.__sniffReady = true;",
+          "click": ".play-btn"
+        },
+        {
+          "name": "global_click",
+          "hosts": ["*"],
+          "click": "document.querySelector('#start')?.click();"
+        }
+      ],
+      "ads": [
+        "mimg.0c1q0l.cn",
+        "*.doubleclick.net",
+        "mimg.0c1q0l.cn",
+        "ad.tracker.test/banner"
+      ]
+    }
+    ''';
+
+    final parsed = CmsParser.parseConfig(rawConfig, origin: 'https://cfg.test/tv.json');
+    expect(parsed.rules, hasLength(2));
+    expect(parsed.rules.first.name, 'czzy_sniff');
+    expect(parsed.rules.first.hosts, ['*.czzy.test', 'play.vip.test']);
+    expect(parsed.rules.first.regex, [r'\.m3u8', 'hls/index']);
+    expect(parsed.rules.first.exclude, [r'ad\.mp4', 'promo']);
+    expect(parsed.rules.first.script, 'window.__sniffReady = true;');
+    expect(parsed.rules.first.click, '.play-btn');
+    expect(
+      parsed.rules.first.combinedClickScript,
+      allOf(
+        contains('window.__sniffReady = true;'),
+        contains('document.querySelector(".play-btn")'),
+      ),
+    );
+    expect(parsed.rules[1].combinedClickScript, "document.querySelector('#start')?.click();");
+
+    // Host matching
+    expect(parsed.sniffRulesForHost('v.czzy.test').map((r) => r.name), ['czzy_sniff', 'global_click']);
+    expect(parsed.sniffRulesForHost('czzy.test').map((r) => r.name), ['czzy_sniff', 'global_click']);
+    expect(parsed.sniffRulesForHost('other.example').map((r) => r.name), ['global_click']);
+
+    // Deduplicated ads
+    expect(parsed.ads, ['mimg.0c1q0l.cn', '*.doubleclick.net', 'ad.tracker.test/banner']);
+
+    // StorageService persistence across reload & backup round-trip
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final storage1 = StorageService(prefs);
+    await storage1.saveConfig(rawConfig, origin: 'https://cfg.test/tv.json');
+    await storage1.setHlsAdStripEnabled(false);
+    await storage1.setDiskCacheMaxMb(1024);
+
+    final storage2 = StorageService(prefs);
+    final reloaded = storage2.loadSavedConfig()!;
+    expect(reloaded.rules, hasLength(2));
+    expect(reloaded.rules.first.name, 'czzy_sniff');
+    expect(reloaded.rules.first.exclude, [r'ad\.mp4', 'promo']);
+    expect(reloaded.ads, ['mimg.0c1q0l.cn', '*.doubleclick.net', 'ad.tracker.test/banner']);
+    expect(storage2.cachedSniffRules, hasLength(2));
+    expect(storage2.cachedAdDomains, hasLength(3));
+    expect(storage2.hlsAdStripEnabled, isFalse);
+    expect(storage2.diskCacheMaxMb, 1024);
+
+    final backupJson = storage2.exportBackupJson();
+    SharedPreferences.setMockInitialValues({});
+    final restoredStorage = StorageService(await SharedPreferences.getInstance());
+    final restoredCfg = (await restoredStorage.importBackupJson(backupJson))!;
+    expect(restoredCfg.rules, hasLength(2));
+    expect(restoredCfg.ads, ['mimg.0c1q0l.cn', '*.doubleclick.net', 'ad.tracker.test/banner']);
+    expect(restoredStorage.hlsAdStripEnabled, isFalse);
+    expect(restoredStorage.diskCacheMaxMb, 1024);
+  });
+
+  test('preserves stable source line IDs even when friendly display names collide', () {
+    const vodRaw = '''
+{
+  "code": 1,
+  "list": [
+    {
+      "vod_id": "501",
+      "vod_name": "同名标识影片",
+      "vod_play_from": "alpha_m3u8\$\$\$beta_m3u8",
+      "vod_play_url": "第01集\$https://cdn.example/a.m3u8\$\$\$第01集\$https://cdn.example/b.m3u8"
+    }
+  ]
+}
+''';
+    final listing = CmsParser.parseListing(vodRaw);
+    expect(listing.videos, hasLength(1));
+    final lines = listing.videos.single.lines;
+    expect(lines, hasLength(2));
+    expect(lines[0].name, '超清直连');
+    expect(lines[1].name, '超清直连');
+    expect(lines[0].id, 'alpha_m3u8');
+    expect(lines[1].id, 'beta_m3u8');
+
+    const appV2Raw = '''
+{
+  "code": 1,
+  "data": {
+    "list": [
+      {
+        "vod_id": "502",
+        "vod_name": "结构化线路影片",
+        "vod_url_with_player": [
+          {"code": "src_a", "name": "极速线路", "url": "第01集\$https://cdn.example/1.mp4"},
+          {"code": "src_b", "name": "极速线路", "url": "第01集\$https://cdn.example/2.mp4"}
+        ]
+      }
+    ]
+  }
+}
+''';
+    final appV2Lines = CmsParser.parseListing(appV2Raw).videos.single.lines;
+    expect(appV2Lines, hasLength(2));
+    expect(appV2Lines[0].name, '极速线路');
+    expect(appV2Lines[1].name, '极速线路');
+    expect(appV2Lines[0].id, 'src_a');
+    expect(appV2Lines[1].id, 'src_b');
+
+    const macCmsPlayListRaw = '''
+{
+  "code": 1,
+  "list": [
+    {
+      "vod_id": "503",
+      "vod_name": "MacCMS位置sid测试",
+      "vod_play_list": {
+        "1": {
+          "sid": 1,
+          "from": "stable_from_a",
+          "player_info": {"from": "stable_from_a", "show": "高清线路"},
+          "urls": {"1": {"name": "第01集", "url": "https://cdn.example/a.mp4"}}
+        },
+        "2": {
+          "sid": 2,
+          "from": "stable_from_b",
+          "player_info": {"from": "stable_from_b", "show": "高清线路"},
+          "urls": {"1": {"name": "第01集", "url": "https://cdn.example/b.mp4"}}
+        }
+      }
+    }
+  ]
+}
+''';
+    final macLines =
+        CmsParser.parseListing(macCmsPlayListRaw).videos.single.lines;
+    expect(macLines, hasLength(2));
+    expect(macLines[0].id, 'stable_from_a');
+    expect(macLines[1].id, 'stable_from_b');
+  });
+
+  test('XML listing skips commented videos while preserving CDATA payloads', () {
+    const onlyCommentedXml = '''
+<rss version="5.1">
+  <list page="1" pagecount="1">
+    <!--<video><id>10</id><name>旧影片</name><dl><dd flag="main">E1\$https://media.example/old.mp4</dd></dl></video>-->
+  </list>
+</rss>
+''';
+    final emptyParsed = CmsParser.parseXmlListing(onlyCommentedXml, strict: true);
+    expect(emptyParsed.videoElementCount, 0);
+    expect(emptyParsed.listing.videos, isEmpty);
+    expect(CmsParser.parseListing(onlyCommentedXml).videos, isEmpty);
+
+    const commentedAndNewXml = '''
+<rss version="5.1">
+  <list page="1" pagecount="1">
+    <!--<video><id>10</id><name>旧影片</name><dl><dd flag="main">E1\$https://media.example/old.mp4</dd></dl></video>-->
+    <video>
+      <id>10</id>
+      <name><![CDATA[新影片]]></name>
+      <dl>
+        <!--<dd flag="legacy">E1\$https://media.example/legacy.mp4</dd>-->
+        <dd flag="main"><![CDATA[E1\$https://media.example/new.mp4?token=1&keep=<!--literal-->]]></dd>
+      </dl>
+    </video>
+  </list>
+</rss>
+''';
+    final activeParsed =
+        CmsParser.parseXmlListing(commentedAndNewXml, strict: true);
+    expect(activeParsed.videoElementCount, 1);
+    expect(activeParsed.listing.videos, hasLength(1));
+    expect(activeParsed.listing.videos.single.title, '新影片');
+    expect(activeParsed.listing.videos.single.lines, hasLength(1));
+    expect(
+      activeParsed.listing.videos.single.lines.single.episodes.single.url,
+      'https://media.example/new.mp4?token=1&keep=<!--literal-->',
+    );
+
+    // Round5 Item 3: strict mode rejects non-whitespace text outside root,
+    // while allowing whitespace and valid XML comments outside root.
+    expect(
+      () => CmsParser.parseXmlListing(
+        '<rss><list/></rss>\nWarning: upstream connection refused',
+        strict: true,
+      ),
+      throwsFormatException,
+    );
+    expect(
+      () => CmsParser.parseXmlListing(
+        '<!-- ok -->garbage<rss><list/></rss>',
+        strict: true,
+      ),
+      throwsFormatException,
+    );
+    final commentsAroundRoot = CmsParser.parseXmlListing(
+      '\n<!-- begin -->\n<rss><list/></rss>\n<!-- end --> \n',
+      strict: true,
+    );
+    expect(commentsAroundRoot.videoElementCount, 0);
+    expect(commentsAroundRoot.listing.videos, isEmpty);
+  });
+}
+
+Uint8List _testHexToBytes(String hex) {
+  final out = Uint8List(hex.length ~/ 2);
+  for (int i = 0; i < out.length; i++) {
+    out[i] = int.parse(hex.substring(i * 2, i * 2 + 2), radix: 16);
+  }
+  return out;
+}
+
+String _testBytesToHex(List<int> bytes) {
+  final sb = StringBuffer();
+  for (final b in bytes) {
+    sb.write(b.toRadixString(16).padLeft(2, '0'));
+  }
+  return sb.toString();
+}
+
+Uint8List _testPadRightBytes(List<int> src, int length, int padByte) {
+  final out = Uint8List(length);
+  for (int i = 0; i < length; i++) {
+    out[i] = i < src.length ? (src[i] & 0xFF) : padByte;
+  }
+  return out;
 }

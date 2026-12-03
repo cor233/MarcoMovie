@@ -1,0 +1,20 @@
+[
+  {
+    "id": "film-a",
+    "title": "Tears of Steel",
+    "year": "2012",
+    "summary": "在未来的阿姆斯特丹，一队科学家和士兵试图重演一段往事，阻止机器人摧毁人类。"
+  },
+  {
+    "id": "film-b",
+    "title": "The Daily Dweebs",
+    "year": "2017",
+    "summary": "傍晚的后院，小狗 Dixey 等着吃晚饭。一只来访的母鸡，让平常的一餐变成了一场意外。",
+    "sample": {
+      "url": "https://raw.githubusercontent.com/rightonhana/blender-studios-hls/f04f5f4df52914b3fef2ec91b1228d971c7d9bea/the-daily-dweebs/segment004.ts",
+      "sha256": "3906af52a07a4549989c6bbea6a65a39ec9e7528f71b2693c65141932be93e30",
+      "start": 3.0,
+      "duration": 3.0
+    }
+  }
+]

@@ -1,0 +1,30 @@
+name: Decode recorded JNI media on Apple TV Simulator
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: jni-gateway-evidence
+          path: ${{ runner.temp }}/android-jni
+      - run: python3 tvos/prepare_tvos.py
+      - name: Verify Swift gateway search, fifth episode and AVPlayer frames
+        run: |
+          python3 tvos/Tests/JNIGatewayFixture/run_tvos_replay.py \
+            --recording "$RUNNER_TEMP/android-jni" --output "$RUNNER_TEMP/tvos-jni"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jni-tvos-simulator-evidence
+          path: |
+            ${{ runner.temp }}/tvos-jni/tvos-decoded.json
+            ${{ runner.temp }}/tvos-jni/episode-5-*.png
+            ${{ runner.temp }}/tvos-jni/xcodebuild-replay.log

@@ -1,8 +1,8 @@
-"""Build the Android 4.0+ (API 14+) Lite APK alongside the standard release."""
+"""Build the Android 4.0+ (API 14+) Lite APK independently from lite/."""
 from pathlib import Path
 import os,sys,re,hashlib,json,shutil,zipfile,urllib.request,xml.etree.ElementTree as ET
-from build_android import ROOT,JDK,SDK,ENV,run,exe
-SRC=ROOT/'lite/src/main';BUILD=ROOT/'android/build/lite';DIST=ROOT/'dist/lite'
+from android_build_common import ROOT,JDK,SDK,ENV,RELEASE_SIGNER_SHA256,run,exe,resolve_signing_key
+SRC=ROOT/'lite/src/main';BUILD=ROOT/'lite/build';DIST=ROOT/'dist/lite'
 API14_URL='https://dl.google.com/android/repository/android-14_r04.zip'
 API14_ARCHIVE_SHA1='d4f1d8fbca25225b5f0e7a0adf0d39c3d6e60b3c'
 API14_JAR_SHA256='1fbb4b4e493389f99e27dff98dbfed1b134855f204948229f4f31cb66908205f'
@@ -23,10 +23,34 @@ def prepare_api14():
 
 API14=prepare_api14()
 
+LITE_RUNTIME_JARS=[
+ {'name':'okhttp-3.12.13.jar','url':'https://repo.maven.apache.org/maven2/com/squareup/okhttp3/okhttp/3.12.13/okhttp-3.12.13.jar','sha256':'508234e024ef7e270ab1a6d5b356f5b98e786511239ca986d684fd1e2cf7bc82'},
+ {'name':'okio-1.17.2.jar','url':'https://repo.maven.apache.org/maven2/com/squareup/okio/okio/1.17.2/okio-1.17.2.jar','sha256':'f80ce42d2ffac47ad4c47e1d6f980d604d247ceb1a886705cf4581ab0c9fe2b8'},
+ {'name':'gson-2.8.9.jar','url':'https://repo.maven.apache.org/maven2/com/google/code/gson/gson/2.8.9/gson-2.8.9.jar','sha256':'d3999291855de495c94c743761b8ab5176cfeabe281a5ab0d8e8d45326fd703e'},
+ {'name':'jsoup-1.13.1.jar','url':'https://repo.maven.apache.org/maven2/org/jsoup/jsoup/1.13.1/jsoup-1.13.1.jar','sha256':'e2b99c0d2fa39f69f27efb1c0016390713feb2f2e02d8ea7f1c36b780271598a'},
+]
+
+def prepare_lite_runtime_jars():
+ out=[]
+ cache_dir=ROOT/'tools/lite-dependencies';cache_dir.mkdir(parents=True,exist_ok=True)
+ alt_dir=ROOT/'tools/java-dependencies'
+ for item in LITE_RUNTIME_JARS:
+  p=cache_dir/item['name']
+  if not p.exists():
+   alt=alt_dir/item['name']
+   if alt.exists() and hashlib.sha256(alt.read_bytes()).hexdigest()==item['sha256']:
+    shutil.copy2(alt,p)
+   else:
+    p.write_bytes(urllib.request.urlopen(item['url'],timeout=40).read())
+  if hashlib.sha256(p.read_bytes()).hexdigest()!=item['sha256']:
+   raise RuntimeError(f"Lite runtime dependency digest mismatch: {item['name']}")
+  out.append(p)
+ return out
+
 def build():
  candidate='--candidate' in sys.argv
  global BUILD,DIST
- if candidate:BUILD=ROOT/'android/build/lite-candidate';DIST=ROOT/'verification/private/lite-candidate'
+ if candidate:BUILD=ROOT/'lite/build-candidate';DIST=ROOT/'verification/private/lite-candidate'
  for d in (BUILD/'classes',BUILD/'dex',BUILD/'generated',DIST,ROOT/'dist'):d.mkdir(parents=True,exist_ok=True)
  for folder in ('classes','dex','generated'):
   for p in (BUILD/folder).rglob('*'):
@@ -38,9 +62,19 @@ def build():
  digest=hashlib.sha256(dep.read_bytes()).hexdigest()
  if not pin.exists():raise RuntimeError('Record independently reviewed dependency digest in lite/zxing.sha256')
  if digest!=pin.read_text().strip():raise RuntimeError('ZXing digest mismatch')
- dependencies=[dep];native={}
+ dependencies=[dep]+prepare_lite_runtime_jars();native={}
+ conscrypt_item={'name':'conscrypt-android','url':'https://repo.maven.apache.org/maven2/org/conscrypt/conscrypt-android/2.5.2/conscrypt-android-2.5.2.aar','sha256':'42d18979caf53f5ef68548c76d4c98b41adb910a32ad9448133f9c5b20bd65a3'}
+ archive=ROOT/'tools/lite-dependencies'/conscrypt_item['url'].rsplit('/',1)[1];archive.parent.mkdir(parents=True,exist_ok=True)
+ if not archive.exists():archive.write_bytes(urllib.request.urlopen(conscrypt_item['url'],timeout=40).read())
+ if hashlib.sha256(archive.read_bytes()).hexdigest()!=conscrypt_item['sha256']:raise RuntimeError('Conscrypt dependency mismatch')
+ with zipfile.ZipFile(archive) as z:
+  if 'classes.jar' in z.namelist():
+   jar=BUILD/(conscrypt_item['name']+'.jar');jar.write_bytes(z.read('classes.jar'));dependencies.append(jar)
+  for n in z.namelist():
+   if n.startswith('jni/armeabi-v7a/') and n.endswith('.so'):native['lib/'+n[4:]]=z.read(n)
  if candidate:
   for item in json.loads((ROOT/'lite/candidate-dependencies.json').read_text()):
+   if item['name'] == 'conscrypt-android': continue
    archive=ROOT/'tools/lite-dependencies'/item['url'].rsplit('/',1)[1];archive.parent.mkdir(parents=True,exist_ok=True)
    if not archive.exists():archive.write_bytes(urllib.request.urlopen(item['url'],timeout=40).read())
    if hashlib.sha256(archive.read_bytes()).hexdigest()!=item['sha256']:raise RuntimeError('Candidate dependency mismatch')
@@ -67,22 +101,32 @@ def build():
   for name,data in native.items():out.writestr(name,data)
   for file in [ROOT/'lite/LICENSE',ROOT/'lite/NOTICE',*list((ROOT/'lite/licenses').glob('*.txt'))]:out.write(file,'assets/licenses/'+file.name)
  run(exe(SDK,'zipalign'),'-f','4',BUILD/'unsigned.apk',BUILD/'aligned.apk')
- apk=DIST/'MarcoMovie-Lite-0.1.1-alpha.apk'
- key=Path(os.environ.get('MARCOMOVIE_SIGNING_KEY',str(ROOT/'android/private/development.p12')))
+ edition_versions_file=ROOT/'lite/edition-versions.json'
+ edition_versions=json.loads(edition_versions_file.read_text(encoding='utf-8')) if edition_versions_file.exists() else {}
+ lite_meta=edition_versions.get('android-lite',{})
+ manifest_root=ET.parse(SRC/'AndroidManifest.xml').getroot()
+ manifest_version=manifest_root.get('{http://schemas.android.com/apk/res/android}versionName','0.5.4')
+ version=lite_meta.get('versionName',manifest_version)
+ from android_package_names import package_name, compatibility_alias
+ apk=DIST/package_name(version,'lite')
+ key=resolve_signing_key(ROOT/'lite', fallback_dirs=(ROOT/'android-tv', ROOT/'android-mobile'))
  run(exe(JDK/'bin','java'),'-jar',SDK/'lib/apksigner.jar','sign','--min-sdk-version','14','--ks',key,'--ks-key-alias','marcomovie','--ks-pass','env:MARCOMOVIE_KEY_PASSWORD','--out',apk,BUILD/'aligned.apk')
  signature=run(exe(JDK/'bin','java'),'-jar',SDK/'lib/apksigner.jar','verify','--min-sdk-version','14','--verbose','--print-certs',apk,capture=True)
  cert=re.search(r'Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]+)',signature)
  signer=cert.group(1).lower() if cert else ''
- expected=os.environ.get('MARCOMOVIE_EXPECTED_SIGNER_SHA256','2549f01e89c41201ea171847048228c6df79a7c57fff2ec9a439195c757a80de' if os.environ.get('MARCOMOVIE_RELEASE')=='1' else '').strip().lower()
+ expected=os.environ.get('MARCOMOVIE_EXPECTED_SIGNER_SHA256',RELEASE_SIGNER_SHA256 if os.environ.get('MARCOMOVIE_RELEASE')=='1' else '').strip().lower()
  if expected and signer!=expected:raise RuntimeError('Lite APK signer certificate mismatch')
  run(exe(SDK,'zipalign'),'-c','4',apk)
  sha=hashlib.sha256(apk.read_bytes()).hexdigest()
  apk.with_suffix('.apk.sha256').write_text(sha+'  '+apk.name+'\n')
+ legacy_alpha=DIST/'MarcoMovie-Lite-0.1.1-alpha.apk'
+ shutil.copy2(apk,legacy_alpha)
  if not candidate:
-  version=ET.parse(SRC/'AndroidManifest.xml').getroot().get('{http://schemas.android.com/apk/res/android}versionName','0.4.35')
-  release_apk=ROOT/'dist'/f'MarcoMovie-{version}-lite.apk'
-  shutil.copy2(apk,release_apk)
-  release_apk.with_suffix('.apk.sha256').write_text(sha+'  '+release_apk.name+'\n',encoding='utf8')
+  release_apk=ROOT/'dist'/package_name(version, 'lite')
+  if release_apk!=apk:
+   shutil.copy2(apk,release_apk)
+   release_apk.with_suffix('.apk.sha256').write_text(sha+'  '+release_apk.name+'\n',encoding='utf8')
+  compatibility_alias(release_apk, version, 'lite')
  result=dict(package='com.pilipala.marcomovie.lite',experimental_candidate=candidate,compile_api=14,min_api=14,bytes=apk.stat().st_size,sha256=sha,signature=signature,signer_sha256=signer,release_signer_verified=bool(expected),physical_tv_tested=False)
  (BUILD/'build-report.json').write_text(json.dumps(result,indent=2),encoding='utf8');print(json.dumps(result,indent=2))
 if __name__=='__main__':build()

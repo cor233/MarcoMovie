@@ -1,4 +1,4 @@
-name: Build Multiplatform (Android / Windows / macOS / iOS)
+name: Build Multiplatform (Android / Windows / macOS / iOS / Apple TV / HarmonyOS)
 
 on:
   workflow_dispatch:
@@ -9,17 +9,27 @@ on:
         default: all
         options:
           - all
+          - desktop
           - android
+          - android-tv
+          - android-mobile
           - windows
           - macos
           - ios
+          - appletv
+          - harmonyos
+          - harmonyos-native-preview
   push:
     branches:
       - main
     paths:
-      - "android/**"
+      - "android-tv/**"
+      - "android-mobile/**"
       - "lite/**"
       - "flutter/**"
+      - "macos/**"
+      - "ios/**"
+      - "tvos/**"
       - "shared/**"
       - "scripts/**"
       - ".github/workflows/build-multiplatform.yml"
@@ -27,11 +37,12 @@ on:
       - "v*"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}${{ inputs.target == 'harmonyos-native-preview' && '-native-preview' || '' }}
   cancel-in-progress: true
 
 jobs:
   verify-and-checks:
+    if: inputs.target != 'harmonyos-native-preview'
     name: Public Guardrails & Offline Java Checks
     runs-on: ubuntu-latest
     steps:
@@ -46,38 +57,156 @@ jobs:
         with:
           distribution: "zulu"
           java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          flutter-version: "3.38.9"
       - name: Check public content guardrails
         run: python scripts/check_public_content.py
-      - name: Check Java formatting
-        run: python scripts/format_java.py --check
-      - name: Run pure-JVM regression checks
+      - name: Check README versions alignment
+        run: python scripts/sync_readme_versions.py --check
+      - name: Verify runtime assets before platform builds
         run: |
-          python android/tests/run_checks.py
-          python android/tests/run_global_search_checks.py
-          python android/tests/run_scheduling_checks.py
-          python android/tests/run_live_checks.py
-          python android/tests/run_seek_checks.py
-          python android/tests/run_review_fix_checks.py
-          python android/tests/run_update_checks.py
-          python android/tests/run_tv_input_checks.py
-          python android/tests/run_local_package_checks.py
-          python android/tests/run_emby_checks.py
-          python android/tests/run_compat_checks.py
-          python android/tests/run_favorites_checks.py
-          python android/tests/run_warehouse_checks.py
-          python android/tests/run_video_filter_checks.py
-          python android/tests/run_glasswork_checks.py
+          python scripts/test_drpy_assets.py
+          python scripts/update_drpy_assets.py --check
+      - name: Check Java formatting
+        if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'android' || inputs.target == 'android-tv' || inputs.target == 'android-mobile'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import subprocess
+          from scripts.format_java import VERSION, JAR, formatter
+          JAR.parent.mkdir(parents=True, exist_ok=True)
+          if not JAR.exists():
+              subprocess.run(['gh', 'release', 'download', 'v' + VERSION,
+                              '--repo', 'google/google-java-format',
+                              '--pattern', JAR.name, '--dir', str(JAR.parent)],
+                             check=True, timeout=180)
+          formatter()
+          PY
+          python scripts/format_java.py --check
+      - name: Run Android pure-JVM regression checks
+        if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'android' || inputs.target == 'android-tv' || inputs.target == 'android-mobile'
+        run: |
+          python android-tv/tests/run_checks.py
+          python android-tv/tests/run_direct_cms_import_checks.py
+          python android-tv/tests/run_global_search_checks.py
+          python android-tv/tests/run_scheduling_checks.py
+          python android-tv/tests/run_config_library_checks.py
+          python android-tv/tests/run_live_checks.py
+          python android-tv/tests/run_seek_checks.py
+          python android-tv/tests/run_review_fix_checks.py
+          python android-tv/tests/run_tv_v17_review_fix_checks.py
+          python android-tv/tests/run_tv_stability_checks.py
+          python android-tv/tests/run_update_checks.py
+          python android-tv/tests/run_tv_input_checks.py
+          python android-tv/tests/run_local_package_checks.py
+          python android-tv/tests/run_python_package_checks.py
+          python android-tv/tests/run_script_proxy_checks.py
+          python android-tv/tests/run_catvod_transport_checks.py
+          python android-tv/tests/run_drpy_checks.py
+          python android-tv/tests/run_node_capability_checks.py
+          python android-tv/tests/run_emby_checks.py
+          python android-tv/tests/run_compat_checks.py
+          python android-tv/tests/run_favorites_checks.py
+          python android-tv/tests/run_download_security_checks.py
+          python android-tv/tests/run_warehouse_checks.py
+          python android-tv/tests/run_video_filter_checks.py
+          python android-tv/tests/run_glasswork_checks.py
+          python android-tv/tests/run_js_player_checks.py
+          python android-tv/tests/run_lane_e_checks.py
+          python android-tv/tests/run_cast_search_picker_checks.py
+          python android-tv/tests/run_tv_playback_and_ratings_checks.py
+          python android-tv/tests/run_player_lock_checks.py
+          python android-tv/tests/run_conformance_checks.py
+          python android-mobile/tests/run_checks.py
+          python android-mobile/tests/run_review_fix_checks.py
+          python android-mobile/tests/run_update_checks.py
+          python android-mobile/tests/run_conformance_checks.py
+          python scripts/test_lite_conformance.py
+      - name: Run tvOS runner regression checks
+        if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'appletv'
+        run: python -m unittest discover -s tvos -p "test_*.py"
+      - name: Run native iOS runner regression checks
+        if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'ios'
+        run: python -m unittest discover -s ios -p "test_*.py"
+      - name: Run standalone macOS runner regression checks
+        if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'desktop' || inputs.target == 'macos'
+        run: python -m unittest discover -s macos -p "test_*.py"
+      - name: Run cross-platform script & runner regression checks
+        run: |
           python -m unittest discover -s flutter -p "test_*.py"
           python scripts/test_movie_mirror.py
+          python scripts/test_platform_packages.py
+          python scripts/test_ios_python_packaging.py
+          python scripts/test_ios_crypto.py
           python scripts/test_catpaw_host.py
+          python scripts/test_guard_bootstrap.py
+          python scripts/test_appgz_host.py
+          node --jitless scripts/test_t4_adapter.cjs
+          python scripts/test_t4_adapter.py
+          node --jitless scripts/test_fy_adapter.cjs
+          python scripts/test_fy_adapter.py
+      - name: Run HarmonyOS & Flutter Python checks
+        if: github.event_name == 'workflow_dispatch' && inputs.target == 'harmonyos'
+        run: |
+          python -m unittest discover -s flutter -p "test_*.py"
+          python scripts/test_platform_packages.py
+          python scripts/test_catpaw_host.py
+          python scripts/test_guard_bootstrap.py
+          python scripts/test_appgz_host.py
+      - name: Run Flutter tri-platform conformance tests
+        working-directory: flutter
+        run: |
+          python prepare_platform.py
+          flutter pub get
+          flutter test test/conformance_test.dart test/harmonyos_and_tv_ui_test.dart test/harmonyos_candidate_review_test.dart test/ohos_metadata_stall_review_test.dart test/shared_backup_roundtrip_review_test.dart test/playback_startup_test.dart test/app_update_test.dart
+      - name: Test HarmonyOS sources, device layouts and playback
+        if: github.event_name == 'workflow_dispatch' && inputs.target == 'harmonyos'
+        working-directory: flutter
+        run: |
+          cmake -S packages/quickjs_engine/native -B "$RUNNER_TEMP/marco-quickjs"
+          cmake --build "$RUNNER_TEMP/marco-quickjs" --parallel 2
+          export LIBQUICKJSC_TEST_PATH="$RUNNER_TEMP/marco-quickjs/libquickjs_c_bridge_plugin.so"
+          export MARCO_UI_CAPTURE_DIR="$RUNNER_TEMP/harmony-ui"
+          export MARCO_UI_CAPTURE_FONT="$(fc-match -f '%{file}' ':lang=zh-cn')"
+          flutter test --no-pub test/harmony_gateway_source_test.dart test/harmony_playback_identity_test.dart \
+            test/ohos_brand_gateway_ui_test.dart test/ohos_hero_artwork_test.dart test/harmonyos_screenshots_test.dart \
+            test/spider_extensions_test.dart test/detail_loading_test.dart test/emby_test.dart
+          node --test test_ohos_fold_observer.mjs test_ohos_native_dock_controller.mjs
+          flutter test --no-pub test/ohos_native_dock_test.dart test/ohos_native_dock_shell_test.dart \
+            test/ohos_dock_layout_test.dart test/ohos_fold_geometry_test.dart \
+            test/ohos_material_capability_test.dart test/ohos_mobile_controls_test.dart \
+            test/ohos_player_first_frame_test.dart test/ohos_poster_navigation_test.dart \
+            test/ohos_playback_sheet_test.dart test/ohos_detail_playback_sheet_test.dart \
+            test/ohos_library_panes_test.dart test/ohos_featured_resize_test.dart test/ohos_tv_focus_backdrop_test.dart \
+            test/ohos_immersive_hero_test.dart
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && inputs.target == 'harmonyos'
+        with:
+          name: MarcoMovie-HarmonyOS-Flutter-Screenshots
+          path: ${{ runner.temp }}/harmony-ui/*.png
+          if-no-files-found: error
+      - name: Shared script runtime and native patch checks
+        run: |
+          node scripts/test_js_module_interop.cjs
+          node --jitless scripts/test_catvod_profile.cjs
+          node scripts/test_python_host.js
+          node scripts/test_python_json.js
+          node scripts/test_python_io.js
+          node scripts/test_python_package.js
+          node scripts/test_python_proxy.js
+          python scripts/test_catpaw_node_patches.py
+          python scripts/test_catpaw_runtime_bundle.py
       - name: Check CatPaw without JIT or WebAssembly
         env:
           MARCOMOVIE_NODE_FLAGS: --jitless --experimental-permission --allow-worker --allow-fs-read=* --allow-fs-write=*
         run: python scripts/test_catpaw_host.py
 
-  build-android:
-    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'android'
-    name: Build & Verify Android TV/Phone/Tablet APK
+  build-android-tv:
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'android' || inputs.target == 'android-tv'
+    name: Build & Verify Android TV & Lite APK
     needs: [verify-and-checks]
     runs-on: ubuntu-latest
     steps:
@@ -89,22 +218,82 @@ jobs:
         with:
           distribution: "zulu"
           java-version: "17"
-      - name: Locate Android SDK Build-Tools & build APK
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools ndk;28.2.13676358'
+      - name: Locate Android SDK Build-Tools & build TV / Lite APKs
         run: |
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
           export MARCOMOVIE_BUILD_TOOLS="$BUILD_TOOLS"
-          python scripts/build_android.py
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          python scripts/build_android_tv.py
+          python android-tv/tests/run_api23_callback_checks.py
+          python android-tv/tests/run_hq_upgrade_checks.py
+          python android-tv/tests/run_tv_ux_optimization_checks.py
+          python android-tv/tests/run_tv_061_feedback_checks.py
+          python android-tv/tests/run_tv_063_optimization_checks.py
+          python android-tv/tests/run_tv_063_batch2_checks.py
+          python android-tv/tests/run_tv_063_batch3_checks.py
+          python android-tv/tests/run_checks.py
+          python android-tv/tests/run_guard_checks.py
+          python android-tv/tests/run_conformance_checks.py
+          python scripts/test_lite_conformance.py
           python scripts/build_lite.py
+          python scripts/test_lite_jvm.py
       - uses: actions/upload-artifact@v4
         with:
-          name: MarcoMovie-Android-APK
+          name: MarcoMovie-Android-TV-APK
           path: |
-            dist/*.apk
-            dist/*.sha256
-            android/build/build-validation.json
+            dist/*-android-tv.apk
+            dist/*-android-tv.apk.sha256
+            dist/*-preview.apk
+            dist/*-preview.apk.sha256
+            dist/*-android-lite.apk
+            dist/*-android-lite.apk.sha256
+            dist/*-lite.apk
+            dist/*-lite.apk.sha256
+            android-tv/build/build-validation.json
+
+  build-android-mobile:
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'android' || inputs.target == 'android-mobile'
+    name: Build & Verify Android Mobile APK
+    needs: [verify-and-checks]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "zulu"
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools ndk;28.2.13676358'
+      - name: Locate Android SDK Build-Tools & build Mobile APK
+        run: |
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          export MARCOMOVIE_BUILD_TOOLS="$BUILD_TOOLS"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          python scripts/build_android_mobile.py
+          python android-mobile/tests/run_api23_callback_checks.py
+          python android-mobile/tests/run_checks.py
+          python android-mobile/tests/run_review_fix_checks.py
+          python android-mobile/tests/run_guard_checks.py
+          python android-mobile/tests/run_conformance_checks.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MarcoMovie-Android-Mobile-APK
+          path: |
+            dist/*-android-mobile.apk
+            dist/*-android-mobile.apk.sha256
+            dist/*-mobile.apk
+            dist/*-mobile.apk.sha256
+            android-mobile/build/build-validation.json
 
   build-windows:
-    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'windows'
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'desktop' || inputs.target == 'windows'
     name: Build Windows Desktop (x64)
     needs: [verify-and-checks]
     runs-on: windows-latest
@@ -117,6 +306,14 @@ jobs:
         with:
           channel: "stable"
           flutter-version: "3.38.9"
+      - name: Validate Windows installer script before building the application
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          python scripts/test_windows_installer.py --compiler "$iscc"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Generate platform runner & build Windows release
         working-directory: flutter
         run: |
@@ -132,11 +329,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           flutter test
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          flutter build windows --release
+          $editions = Get-Content edition-versions.json -Raw | ConvertFrom-Json
+          $version = $editions.windows.versionName
+          $buildNum = $editions.windows.buildNumber
+          flutter build windows --release --build-name="$version" --build-number="$buildNum"
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          $version = ((Select-String pubspec.yaml -Pattern '^version:').Line -replace '^version:\s*','' -replace '\+.*','').Trim()
           $releaseDir = "build/windows/x64/runner/Release"
+          $env:MARCOMOVIE_TEST_MPV = "$PWD/$releaseDir/libmpv-2.dll"
+          flutter test test/native_cloud_playback_test.dart test/challenger_empirical_m2_test.dart test/player_stream_cleanup_test.dart
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Remove-Item Env:MARCOMOVIE_TEST_MPV
           python ../scripts/prepare_catpaw_runtime.py --platform windows --destination "$releaseDir/data/node"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python ../scripts/prepare_windows_python_runtime.py --destination "$releaseDir/data/python" --verify
           if ($LASTEXITCODE -ne 0) { exit 1 }
           foreach ($dll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "concrt140.dll")) {
             $sysDll = Join-Path $env:SystemRoot "System32\$dll"
@@ -146,54 +351,12 @@ jobs:
           }
           New-Item -ItemType Directory -Force dist | Out-Null
           $zipName = "MarcoMovie-$version-windows-x64.zip"
+          Copy-Item "windows/runner/resources/app_icon.ico" "$releaseDir/MarcoMovie-$version.ico" -Force
           Compress-Archive -Path "$releaseDir/*" -DestinationPath "dist/$zipName" -Force
           $hash = (Get-FileHash "dist/$zipName" -Algorithm SHA256).Hash.ToLower()
           [System.IO.File]::WriteAllText("$PWD/dist/$zipName.sha256", "$hash  $zipName`n", [System.Text.Encoding]::ASCII)
-          $setupBase = "MarcoMovie-$version-windows-setup"
-          $setupName = "$setupBase.exe"
-          $iss = @"
-          [Setup]
-          AppId={{8E9A5D2B-4F31-4C19-9A62-7B8D1E3F4A50}
-          AppName=Marco Movie
-          AppVersion=$version
-          AppPublisher=Pilipala
-          DefaultDirName={autopf}\Marco Movie
-          DefaultGroupName=Marco Movie
-          PrivilegesRequired=lowest
-          PrivilegesRequiredOverridesAllowed=dialog
-          OutputDir=dist
-          OutputBaseFilename=$setupBase
-          SetupIconFile=windows\runner\resources\app_icon.ico
-          UninstallDisplayIcon={app}\marco_movie.exe
-          Compression=lzma2
-          SolidCompression=yes
-          WizardStyle=modern
-          CloseApplications=force
-          ArchitecturesAllowed=x64compatible
-          ArchitecturesInstallIn64BitMode=x64compatible
-
-          [Tasks]
-          Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"
-
-          [Files]
-          Source: "build\windows\x64\runner\Release\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-
-          [Icons]
-          Name: "{group}\Marco Movie"; Filename: "{app}\marco_movie.exe"; WorkingDir: "{app}"
-          Name: "{autodesktop}\Marco Movie"; Filename: "{app}\marco_movie.exe"; WorkingDir: "{app}"; Tasks: desktopicon
-
-          [Run]
-          Filename: "{app}\marco_movie.exe"; Description: "Launch Marco Movie"; WorkingDir: "{app}"; Flags: nowait postinstall
-          "@
-          [System.IO.File]::WriteAllText("$PWD/installer.iss", $iss, [System.Text.Encoding]::UTF8)
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
-            choco install innosetup -y --no-progress
-          }
-          & $iscc "$PWD/installer.iss"
+          python ../scripts/platform_package_names.py --folder dist --platform windows --version "$version"
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          $setupHash = (Get-FileHash "dist/$setupName" -Algorithm SHA256).Hash.ToLower()
-          [System.IO.File]::WriteAllText("$PWD/dist/$setupName.sha256", "$setupHash  $setupName`n", [System.Text.Encoding]::ASCII)
       - uses: actions/upload-artifact@v4
         with:
           name: MarcoMovie-Windows-x64
@@ -203,7 +366,7 @@ jobs:
             flutter/dist/*.sha256
 
   build-macos:
-    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'macos'
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'desktop' || inputs.target == 'macos'
     name: Build macOS Desktop (Apple Silicon & Intel)
     needs: [verify-and-checks]
     runs-on: macos-15-intel
@@ -218,90 +381,780 @@ jobs:
           channel: "stable"
           flutter-version: "3.38.9"
       - name: Generate platform runner & build macOS release
-        working-directory: flutter
+        working-directory: macos
         run: |
+          set -eo pipefail
           python3 prepare_platform.py
           flutter config --enable-macos-desktop
           flutter create --platforms=macos --project-name=marco_movie .
-          python3 prepare_platform.py
           flutter pub get
+          python3 prepare_platform.py
+          flutter analyze --no-fatal-infos --no-fatal-warnings
           cmake -S packages/quickjs_engine/native -B packages/quickjs_engine/native/build -DCMAKE_BUILD_TYPE=Release
           cmake --build packages/quickjs_engine/native/build --parallel 4
-          flutter test
-          flutter build macos --release
-          APP=$(find build/macos/Build/Products/Release -maxdepth 1 -name '*.app' -print -quit)
+          flutter test -j 2
+          VERSION=$(python3 -c "import json; print(json.load(open('edition-versions.json'))['macos']['versionName'])")
+          BUILD_NUM=$(python3 -c "import json; print(json.load(open('edition-versions.json'))['macos']['buildNumber'])")
+          flutter build macos --release --build-name="$VERSION" --build-number="$BUILD_NUM"
+          APP=$(find "$PWD/build/macos/Build/Products/Release" -maxdepth 1 -name '*.app' -print -quit)
           python3 ../scripts/prepare_catpaw_runtime.py --platform macos --destination "$APP/Contents/Frameworks/node"
-          codesign --force --deep --sign - --preserve-metadata=entitlements "$APP"
-          VERSION=$(sed -n 's/^version:[[:space:]]*\([^+]*\).*/\1/p' pubspec.yaml)
+          # Sign ancillary files under Contents/Frameworks/node as subcomponents, keep node/bin/node signed
+          # with its app-sandbox + inherit entitlements, and re-sign only the outer .app bundle with
+          # Release.entitlements (no --deep, no --preserve-metadata=entitlements) so Xcode's ad-hoc injected
+          # com.apple.security.get-task-allow is stripped.
+          find "$APP/Contents/Frameworks/node" -type f ! -path "*/bin/node" -exec codesign --force --sign - {} \;
+          codesign --force --sign - --entitlements "$APP/Contents/Frameworks/node/node.entitlements" "$APP/Contents/Frameworks/node/bin/node"
+          codesign --force --sign - --entitlements "$PWD/macos/Runner/Release.entitlements" "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
           mkdir -p dist
           ZIP_NAME="MarcoMovie-$VERSION-macos.zip"
-          (cd build/macos/Build/Products/Release && ditto -c -k --sequesterRsrc --keepParent *.app "$GITHUB_WORKSPACE/flutter/dist/$ZIP_NAME")
+          (cd build/macos/Build/Products/Release && ditto -c -k --sequesterRsrc --keepParent *.app "$GITHUB_WORKSPACE/macos/dist/$ZIP_NAME")
           (cd dist && shasum -a 256 "$ZIP_NAME" > "$ZIP_NAME.sha256")
+          python3 ../scripts/platform_package_names.py --folder dist --platform macos --version "$VERSION"
+          # Verify the FINAL unzipped .app from the canonical -macos-desktop.zip artifact
+          CANONICAL_ZIP="$PWD/dist/MarcoMovie-$VERSION-macos-desktop.zip"
+          VERIFY_DIR=$(mktemp -d /tmp/marco-macos-verify.XXXXXX)
+          REPORT="$PWD/dist/macos-verification-report.txt"
+          ditto -x -k "$CANONICAL_ZIP" "$VERIFY_DIR"
+          UNZIPPED_APP=$(find "$VERIFY_DIR" -maxdepth 1 -name '*.app' -print -quit)
+          MAIN_BIN=$(find "$UNZIPPED_APP/Contents/MacOS" -maxdepth 1 -type f -perm +111 -print -quit)
+          LAUNCH_STATUS_FILE="$VERIFY_DIR/launch_smoke.status"
+          {
+            echo "=== Host Info ==="
+            uname -a
+            sw_vers
+            echo "=== Canonical ZIP ==="
+            ls -lh "$CANONICAL_ZIP"
+            shasum -a 256 "$CANONICAL_ZIP"
+            echo "=== Codesign Verify (deep + strict) ==="
+            codesign --verify --deep --strict --verbose=2 "$UNZIPPED_APP" 2>&1
+            echo "=== App Entitlements ==="
+            codesign -d --entitlements - --xml "$UNZIPPED_APP" 2>&1
+            echo "=== Bundled Node Entitlements ==="
+            codesign -d --entitlements - --xml "$UNZIPPED_APP/Contents/Frameworks/node/bin/node" 2>&1 || true
+            echo "=== Frameworks Inventory ==="
+            ls -la "$UNZIPPED_APP/Contents/Frameworks"
+            echo "=== Universal Slices (lipo -info) ==="
+            MPV_LIB=$(find "$UNZIPPED_APP/Contents/Frameworks" \( -path "*/Mpv.framework/Mpv" -o -path "*/Mpv.framework/Versions/A/Mpv" -o -name "libmpv*.dylib" \) -print -quit)
+            echo "Discovered Mpv lib: ${MPV_LIB:-MISSING}"
+            for target in \
+              "$MAIN_BIN" \
+              "$UNZIPPED_APP/Contents/Frameworks/FlutterMacOS.framework/FlutterMacOS" \
+              "$UNZIPPED_APP/Contents/Frameworks/App.framework/App" \
+              "$MPV_LIB" \
+              "$UNZIPPED_APP/Contents/Frameworks/node/bin/node"; do
+              if [ -n "$target" ] && [ -e "$target" ]; then
+                lipo -info "$target" 2>&1 || file "$target"
+              else
+                echo "MISSING: $target"
+              fi
+            done
+            find "$UNZIPPED_APP/Contents/Frameworks" -maxdepth 3 \( -name "*quickjs*" -o -name "*.dylib" \) | sort | while read -r lib; do
+              if [ -f "$lib" ] && [ ! -L "$lib" ]; then
+                lipo -info "$lib" 2>&1 || true
+              fi
+            done
+            echo "=== Info.plist Metadata ==="
+            plutil -p "$UNZIPPED_APP/Contents/Info.plist" | grep -E "CFBundleShortVersionString|CFBundleVersion|CFBundleName|LSMinimumSystemVersion|NSAllowsArbitraryLoads|NSLocalNetworkUsageDescription" || true
+            echo "=== Bundled Node Runtime (unmodified .app sandbox-inherit verified above; standalone CLI smoke uses temp copy without inherit because macOS blocks direct shell exec of inherit binaries) ==="
+            mkdir -p "$VERIFY_DIR/node-exec-smoke"
+            cp "$UNZIPPED_APP/Contents/Frameworks/node/bin/node" "$VERIFY_DIR/node-exec-smoke/node"
+            codesign --force --sign - "$VERIFY_DIR/node-exec-smoke/node" 2>&1
+            "$VERIFY_DIR/node-exec-smoke/node" --jitless --version
+            "$VERIFY_DIR/node-exec-smoke/node" --jitless -p "process.arch + ' ' + process.platform"
+            echo "=== Intel App Binary Dyld / Launch Smoke (Unmodified .app) ==="
+            otool -L "$MAIN_BIN"
+            LAUNCH_LOG="$VERIFY_DIR/launch.log"
+            "$MAIN_BIN" >"$LAUNCH_LOG" 2>&1 &
+            APP_PID=$!
+            sleep 3
+            if kill -0 "$APP_PID" 2>/dev/null; then
+              echo "INTEL_LAUNCH_SMOKE=ALIVE_3S (pid=$APP_PID)"
+              echo "ALIVE_3S" > "$LAUNCH_STATUS_FILE"
+              kill -TERM "$APP_PID" 2>/dev/null || true
+              wait "$APP_PID" 2>/dev/null || true
+            else
+              LAUNCH_RC=0
+              wait "$APP_PID" || LAUNCH_RC=$?
+              echo "INTEL_LAUNCH_SMOKE=EXITED_EARLY (rc=${LAUNCH_RC})"
+              echo "EXITED_EARLY:${LAUNCH_RC}" > "$LAUNCH_STATUS_FILE"
+            fi
+            cat "$LAUNCH_LOG" || true
+          } | tee "$REPORT"
+          # Fail CI immediately if the unmodified .app process exited early
+          if [ ! -f "$LAUNCH_STATUS_FILE" ] || [ "$(cat "$LAUNCH_STATUS_FILE")" != "ALIVE_3S" ]; then
+            echo "ERROR: Intel unmodified .app launch smoke failed ($(cat "$LAUNCH_STATUS_FILE" 2>/dev/null || echo MISSING))" >&2
+            exit 1
+          fi
+          # Ensure required sandbox entitlements, absence of debug get-task-allow, and dual-arch slices
+          codesign --verify --deep --strict "$UNZIPPED_APP"
+          APP_ENT=$(codesign -d --entitlements - --xml "$UNZIPPED_APP" 2>&1)
+          for req in "com.apple.security.app-sandbox" "com.apple.security.network.client" "com.apple.security.network.server" "com.apple.security.files.downloads.read-write" "com.apple.security.files.user-selected.read-write"; do
+            echo "$APP_ENT" | grep -q "$req"
+          done
+          if echo "$APP_ENT" | grep -q "com.apple.security.get-task-allow"; then
+            echo "ERROR: Release .app must NOT contain com.apple.security.get-task-allow" >&2
+            exit 1
+          fi
+          NODE_ENT=$(codesign -d --entitlements - --xml "$UNZIPPED_APP/Contents/Frameworks/node/bin/node" 2>&1)
+          echo "$NODE_ENT" | grep -q "com.apple.security.app-sandbox"
+          echo "$NODE_ENT" | grep -q "com.apple.security.inherit"
+          if echo "$NODE_ENT" | grep -q "com.apple.security.get-task-allow"; then
+            echo "ERROR: Bundled node must NOT contain com.apple.security.get-task-allow" >&2
+            exit 1
+          fi
+          echo "RELEASE_ENTITLEMENTS_CHECK=PASS (no get-task-allow)" | tee -a "$REPORT"
+          lipo -info "$MAIN_BIN" | grep -q "arm64"
+          lipo -info "$MAIN_BIN" | grep -q "x86_64"
+          lipo -info "$UNZIPPED_APP/Contents/Frameworks/node/bin/node" | grep -q "arm64"
+          lipo -info "$UNZIPPED_APP/Contents/Frameworks/node/bin/node" | grep -q "x86_64"
+          python3 -c 'import pathlib, sys; assert b"pgssub" in pathlib.Path(sys.argv[1]).read_bytes(), "pgssub decoder missing"' "$UNZIPPED_APP/Contents/Frameworks/Avcodec.framework/Versions/A/Avcodec"
+          echo "AVCODEC_PGSSUB_DECODER=PASS" | tee -a "$REPORT"
+          # Ensure ffprobe/ffmpeg are available on macOS runner for separate-audio HLS & unmodified Mpv verification
+          if ! command -v ffprobe >/dev/null 2>&1 || ! command -v ffmpeg >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ffmpeg
+          fi
+          echo "=== ffprobe Availability ===" | tee -a "$REPORT"
+          ffprobe -version | head -n 1 | tee -a "$REPORT"
+          echo "=== Unmodified .app Direct Mpv.framework + Legacy 4429808 Runner Swiftc Verification ===" | tee -a "$REPORT"
+          VERIFY_ARTIFACTS_DIR="$PWD/dist/macos-verification-artifacts"
+          mkdir -p "$VERIFY_ARTIFACTS_DIR"
+          python3 ../scripts/verify_macos_candidate.py --app "$UNZIPPED_APP" --flutter-dir "$PWD" --artifacts-dir "$VERIFY_ARTIFACTS_DIR" 2>&1 | tee -a "$REPORT"
+          echo "=== Bundled Node CatPaw Smoke (--jitless, standalone temp copy without inherit) ===" | tee -a "$REPORT"
+          MARCOMOVIE_NODE="$VERIFY_DIR/node-exec-smoke/node" MARCOMOVIE_NODE_FLAGS="--jitless" python3 ../scripts/test_catpaw_host.py 2>&1 | tee -a "$REPORT"
+          echo "=== macOS Flutter Verification Suite ===" | tee -a "$REPORT"
+          MPV_LIB=$(find "$UNZIPPED_APP/Contents/Frameworks" \( -path "*/Mpv.framework/Mpv" -o -path "*/Mpv.framework/Versions/A/Mpv" -o -name "libmpv*.dylib" \) -print -quit)
+          echo "Discovered Mpv binary: $MPV_LIB" | tee -a "$REPORT"
+          test -n "$MPV_LIB"
+          otool -L "$MPV_LIB" | tee -a "$REPORT"
+          FLUTTER_ROOT=$(python3 -c "import os, shutil; print(os.path.dirname(os.path.dirname(os.path.realpath(shutil.which('flutter')))))")
+          DART_BIN="$FLUTTER_ROOT/bin/cache/dart-sdk/bin/dart"
+          TOOLS_PKG="$FLUTTER_ROOT/packages/flutter_tools/.dart_tool/package_config.json"
+          TOOLS_SNAP="$FLUTTER_ROOT/bin/cache/flutter_tools.snapshot"
+          TEST_FILES=(
+            test/native_cloud_playback_test.dart
+            test/macos_hls_separate_audio_download_test.dart
+            test/subscription_format_contract_test.dart
+            test/macos_window_bounds_test.dart
+            test/macos_update_and_profile_test.dart
+            test/live_snapshot_and_first_frame_test.dart
+            test/macos_desktop_ux_and_player_test.dart
+            test/macos_round3_subtitle_episode_danmu_sync_test.dart
+          )
+          # Prefer running flutter test directly against the unmodified .app Mpv.framework via non-SIP dart.
+          # Only fall back to a temp rpath copy if Flutter SDK's hardened flutter_tester strips DYLD_FRAMEWORK_PATH.
+          if DYLD_FRAMEWORK_PATH="$UNZIPPED_APP/Contents/Frameworks" \
+              MARCOMOVIE_TEST_MPV="$MPV_LIB" \
+              "$DART_BIN" --packages="$TOOLS_PKG" "$TOOLS_SNAP" test \
+                --plain-name "bundled native decoder advances" \
+                test/native_cloud_playback_test.dart >/dev/null 2>&1; then
+            echo "FLUTTER_TEST_MPV_MODE=UNMODIFIED_APP_FRAMEWORK" | tee -a "$REPORT"
+            DYLD_FRAMEWORK_PATH="$UNZIPPED_APP/Contents/Frameworks" \
+              MARCOMOVIE_TEST_MPV="$MPV_LIB" \
+              MARCOMOVIE_VERIFY_ARTIFACTS_DIR="$VERIFY_ARTIFACTS_DIR" \
+              MARCOMOVIE_MPV_FRAMES_DIR="$VERIFY_ARTIFACTS_DIR/mpv_frames" \
+              "$DART_BIN" --packages="$TOOLS_PKG" "$TOOLS_SNAP" test "${TEST_FILES[@]}" 2>&1 | tee -a "$REPORT"
+          else
+            echo "FLUTTER_TEST_MPV_MODE=TEMP_RPATH_COPY (flutter_tester hardened runtime strips DYLD_FRAMEWORK_PATH; unmodified .app Mpv.framework verified above via rpath C harness)" | tee -a "$REPORT"
+            mkdir -p "$VERIFY_DIR/mpv-test-copy"
+            cp "$MPV_LIB" "$VERIFY_DIR/mpv-test-copy/Mpv"
+            install_name_tool -add_rpath "$UNZIPPED_APP/Contents/Frameworks" "$VERIFY_DIR/mpv-test-copy/Mpv" 2>&1 || true
+            codesign --force --sign - "$VERIFY_DIR/mpv-test-copy/Mpv" 2>&1
+            MARCOMOVIE_TEST_MPV="$VERIFY_DIR/mpv-test-copy/Mpv" \
+              MARCOMOVIE_VERIFY_ARTIFACTS_DIR="$VERIFY_ARTIFACTS_DIR" \
+              MARCOMOVIE_MPV_FRAMES_DIR="$VERIFY_ARTIFACTS_DIR/mpv_frames" \
+              flutter test "${TEST_FILES[@]}" 2>&1 | tee -a "$REPORT"
+          fi
+          echo "=== Exported Real-Mac Verification Artifacts ===" | tee -a "$REPORT"
+          ls -la "$VERIFY_ARTIFACTS_DIR" "$VERIFY_ARTIFACTS_DIR/mpv_frames" 2>&1 | tee -a "$REPORT"
+          # Re-verify unmodified .app signature at the very end
+          codesign --verify --deep --strict "$UNZIPPED_APP"
+          echo "FINAL_UNMODIFIED_APP_CODESIGN=PASS" | tee -a "$REPORT"
+          rm -rf "$VERIFY_DIR"
       - uses: actions/upload-artifact@v4
         with:
           name: MarcoMovie-macOS-App
           path: |
-            flutter/dist/*.zip
-            flutter/dist/*.sha256
+            macos/dist/*.zip
+            macos/dist/*.sha256
+            macos/dist/macos-verification-report.txt
+            macos/dist/macos-verification-artifacts/**
 
   build-ios:
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'ios'
-    name: Build iOS & iPadOS (.ipa unsigned)
+    name: Build iOS & iPadOS Native (.ipa unsigned, Xcode 26 / iOS 15.0+ & Liquid Glass SDK)
     needs: [verify-and-checks]
-    runs-on: macos-15-intel
+    runs-on: macos-26
     timeout-minutes: 60
+    env:
+      MARCOMOVIE_IOS_MIN_TARGET: "15.0"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-python@v5
         with:
-          node-version: "22.22.3"
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: "stable"
-          flutter-version: "3.38.9"
-      - name: Generate platform runner & build iOS/iPadOS IPA
-        working-directory: flutter
+          python-version: "3.12"
+      - name: Select newest installed Xcode 26 (iOS 26 Liquid Glass SDK)
         run: |
-          python3 prepare_platform.py
-          flutter create --platforms=ios --org com.pilipala --project-name=marco_movie .
-          python3 prepare_platform.py
-          python3 ../scripts/prepare_catpaw_runtime.py --platform ios --destination packages/catpaw_runtime/ios/Frameworks
-          flutter pub get
-          cmake -S packages/quickjs_engine/native -B packages/quickjs_engine/native/build -DCMAKE_BUILD_TYPE=Release
-          cmake --build packages/quickjs_engine/native/build --parallel 4
-          flutter test
-          if ! flutter build ios --release --no-codesign --verbose > build/ios-build.log 2>&1; then
-            tail -n 160 build/ios-build.log
+          BEST_XCODE=""
+          for candidate in $(ls -d /Applications/Xcode_26*.app /Applications/Xcode.app 2>/dev/null | sort -V); do
+            if [ -x "$candidate/Contents/Developer/usr/bin/xcodebuild" ]; then
+              VER=$("$candidate/Contents/Developer/usr/bin/xcodebuild" -version 2>/dev/null | head -n 1 || true)
+              case "$VER" in
+                "Xcode 26"*) BEST_XCODE="$candidate" ;;
+              esac
+            fi
+          done
+          if [ -n "$BEST_XCODE" ]; then
+            echo "Selecting Xcode toolchain: $BEST_XCODE"
+            sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Fetch verified iOS native runtime inputs (CPython + CatPaw + libmpv v0.6.0)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, subprocess
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from scripts.ios_cpython.run_cpython_probe import URL, SHA256
+          from scripts.prepare_catpaw_runtime import ASSETS
+          for url, expected, folder in [(URL, SHA256, Path('tools/python-ios')), (*ASSETS['ios'], Path('tools/catpaw'))]:
+              parts = urlsplit(url).path.strip('/').split('/')
+              if urlsplit(url).hostname != 'github.com' or len(parts) != 6 or parts[2:4] != ['releases', 'download']:
+                  raise ValueError('Expected a pinned GitHub release asset')
+              folder.mkdir(parents=True, exist_ok=True)
+              target = folder / parts[-1]
+              if not target.exists():
+                  subprocess.run(['gh', 'release', 'download', parts[4], '--repo', '/'.join(parts[:2]),
+                                  '--pattern', parts[-1], '--dir', str(folder)], check=True, timeout=180)
+              if hashlib.sha256(target.read_bytes()).hexdigest() != expected:
+                  raise ValueError('Runtime asset SHA-256 mismatch')
+          PY
+          python3 ios/prepare_ios.py --fetch-mpv-dir ios/Stage/mpv-xcframeworks
+      - name: Identify iOS Python stage inputs and toolchain
+        id: ios-python-cache-key
+        run: |
+          python3 -m unittest scripts.test_ios_runtime_cache
+          python3 scripts/ios_runtime_cache.py key --target device --arch arm64 --github-output "$GITHUB_OUTPUT"
+      - name: Restore exact iOS Python stage
+        id: ios-python-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ios/Stage/python-runtime
+          key: ${{ steps.ios-python-cache-key.outputs.key }}
+      - name: Prepare verified iOS Python stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/ios_runtime_cache.py validate --stage-dir ios/Stage/python-runtime --target device --arch arm64
+          python3 scripts/prepare_ios_python_runtime.py prepare --stage-dir ios/Stage/python-runtime --frameworks ios/Stage/python-frameworks
+      - name: Save verified iOS Python stage
+        if: steps.ios-python-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ios/Stage/python-runtime
+          key: ${{ steps.ios-python-cache-key.outputs.key }}
+      - name: Stage CatPaw NodeMobile XCFramework & prepare native iOS Xcode project
+        run: |
+          python3 scripts/prepare_catpaw_runtime.py --platform ios --destination ios/Stage/catpaw-frameworks
+          python3 ios/prepare_ios.py \
+            --min-ios 15.0 \
+            --sdk iphoneos \
+            --python-stage-dir ios/Stage/python-runtime \
+            --catpaw-frameworks-dir ios/Stage/catpaw-frameworks \
+            --mpv-xcframeworks-dir ios/Stage/mpv-xcframeworks
+      - name: Run MarcoIOSCore Swift unit & conformance tests
+        working-directory: ios
+        run: swift test --verbose
+      - name: Build native iOS Release .app, embed runtimes & pack verified IPA
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 -c "import json; print(json.load(open('ios/edition-versions.json'))['ios']['versionName'])")
+          BUILD_NUM=$(python3 -c "import json; print(json.load(open('ios/edition-versions.json'))['ios']['buildNumber'])")
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          if ! xcodebuild \
+            -project ios/RunnerProject/MarcoMovieIOS.xcodeproj \
+            -scheme MarcoMovieIOS \
+            -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath ios/DerivedData \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build > ios/build-ios.log 2>&1; then
+            echo "=== xcodebuild Release failed; last 200 lines of ios/build-ios.log ===" >&2
+            tail -n 200 ios/build-ios.log >&2
             exit 1
           fi
-          python3 patch_ios_ipa.py build/ios/iphoneos/Runner.app
-          VERSION=$(sed -n 's/^version:[[:space:]]*\([^+]*\).*/\1/p' pubspec.yaml)
+          APP_PATH="ios/DerivedData/Build/Products/Release-iphoneos/MarcoMovieIOS.app"
+          python3 ios/prepare_ios.py \
+            --embed-runtimes \
+            --app "$APP_PATH" \
+            --sdk iphoneos \
+            --python-stage-dir ios/Stage/python-runtime \
+            --catpaw-frameworks-dir ios/Stage/catpaw-frameworks \
+            --mpv-xcframeworks-dir ios/Stage/mpv-xcframeworks
+          mkdir -p ios/dist
           IPA_NAME="MarcoMovie-$VERSION-ios-unsigned.ipa"
-          mkdir -p build/ios/ipa/Payload dist
-          cp -r build/ios/iphoneos/Runner.app build/ios/ipa/Payload/
-          (cd build/ios/ipa && zip -qry "$GITHUB_WORKSPACE/flutter/dist/$IPA_NAME" Payload)
-          (cd dist && shasum -a 256 "$IPA_NAME" > "$IPA_NAME.sha256")
+          python3 ios/patch_ios_ipa.py "$APP_PATH" \
+            --min-ios 15.0 \
+            --expected-version "$VERSION" \
+            --expected-build "$BUILD_NUM" \
+            --ipa "ios/dist/$IPA_NAME"
+          (cd ios/dist && shasum -a 256 "$IPA_NAME" > "$IPA_NAME.sha256")
+          cat "ios/dist/$IPA_NAME.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: MarcoMovie-iOS-iPadOS-IPA
           path: |
-            flutter/dist/*.ipa
-            flutter/dist/*.sha256
-
+            ios/dist/MarcoMovie-*-ios-unsigned.ipa
+            ios/dist/MarcoMovie-*-ios-unsigned.ipa.sha256
       - name: Retain iOS build diagnostics on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: iOS-build-diagnostics
           retention-days: 7
+          if-no-files-found: ignore
           path: |
-            flutter/build/ios-build.log
-            flutter/ios/Pods/Target Support Files/catpaw_runtime/*.xcconfig
+            ios/build-ios.log
+            ios/Stage/python-runtime/crypto-logs/*.log
+            ios/Stage/python-runtime/lxml-logs/*.log
+            ios/Stage/python-runtime/lxml-logs/*.json
+
+  build-ios14:
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'ios'
+    name: Build iOS 14.0+ Native Compat (.ipa unsigned, Xcode 16 / iOS 14.0+ Universal)
+    needs: [verify-and-checks]
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      MARCOMOVIE_IOS_MIN_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Select newest installed Xcode 16 (supports real iOS 14.0 deployment target)
+        run: |
+          BEST_XCODE=""
+          for candidate in $(ls -d /Applications/Xcode_16*.app /Applications/Xcode.app 2>/dev/null | sort -V); do
+            if [ -x "$candidate/Contents/Developer/usr/bin/xcodebuild" ]; then
+              VER=$("$candidate/Contents/Developer/usr/bin/xcodebuild" -version 2>/dev/null | head -n 1 || true)
+              case "$VER" in
+                "Xcode 16"*) BEST_XCODE="$candidate" ;;
+              esac
+            fi
+          done
+          if [ -n "$BEST_XCODE" ]; then
+            echo "Selecting Xcode toolchain: $BEST_XCODE"
+            sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Fetch verified iOS native runtime inputs (CPython + CatPaw + libmpv v0.6.0)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, subprocess
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from scripts.ios_cpython.run_cpython_probe import URL, SHA256
+          from scripts.prepare_catpaw_runtime import ASSETS
+          for url, expected, folder in [(URL, SHA256, Path('tools/python-ios')), (*ASSETS['ios'], Path('tools/catpaw'))]:
+              parts = urlsplit(url).path.strip('/').split('/')
+              if urlsplit(url).hostname != 'github.com' or len(parts) != 6 or parts[2:4] != ['releases', 'download']:
+                  raise ValueError('Expected a pinned GitHub release asset')
+              folder.mkdir(parents=True, exist_ok=True)
+              target = folder / parts[-1]
+              if not target.exists():
+                  subprocess.run(['gh', 'release', 'download', parts[4], '--repo', '/'.join(parts[:2]),
+                                  '--pattern', parts[-1], '--dir', str(folder)], check=True, timeout=180)
+              if hashlib.sha256(target.read_bytes()).hexdigest() != expected:
+                  raise ValueError('Runtime asset SHA-256 mismatch')
+          PY
+          python3 ios/prepare_ios.py --fetch-mpv-dir ios/Stage/mpv-xcframeworks
+      - name: Identify iOS Python stage inputs and toolchain
+        id: ios-python-cache-key
+        run: |
+          python3 -m unittest scripts.test_ios_runtime_cache
+          python3 scripts/ios_runtime_cache.py key --target device --arch arm64 --github-output "$GITHUB_OUTPUT"
+      - name: Restore exact iOS Python stage
+        id: ios-python-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ios/Stage/python-runtime
+          key: ${{ steps.ios-python-cache-key.outputs.key }}
+      - name: Prepare verified iOS Python stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/ios_runtime_cache.py validate --stage-dir ios/Stage/python-runtime --target device --arch arm64
+          python3 scripts/prepare_ios_python_runtime.py prepare --stage-dir ios/Stage/python-runtime --frameworks ios/Stage/python-frameworks
+      - name: Save verified iOS Python stage
+        if: steps.ios-python-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ios/Stage/python-runtime
+          key: ${{ steps.ios-python-cache-key.outputs.key }}
+      - name: Stage CatPaw NodeMobile XCFramework & prepare native iOS 14.0 Xcode project
+        run: |
+          python3 scripts/prepare_catpaw_runtime.py --platform ios --destination ios/Stage/catpaw-frameworks
+          python3 ios/prepare_ios.py \
+            --min-ios 14.0 \
+            --sdk iphoneos \
+            --python-stage-dir ios/Stage/python-runtime \
+            --catpaw-frameworks-dir ios/Stage/catpaw-frameworks \
+            --mpv-xcframeworks-dir ios/Stage/mpv-xcframeworks
+      - name: Build native iOS 14.0+ Release .app, embed runtimes & pack verified IPA
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 -c "import json; print(json.load(open('ios/edition-versions.json'))['ios']['versionName'])")
+          BUILD_NUM=$(python3 -c "import json; print(json.load(open('ios/edition-versions.json'))['ios']['buildNumber'])")
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          if ! xcodebuild \
+            -project ios/RunnerProject/MarcoMovieIOS.xcodeproj \
+            -scheme MarcoMovieIOS \
+            -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath ios/DerivedData \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build > ios/build-ios.log 2>&1; then
+            echo "=== xcodebuild Release (iOS 14) failed; last 200 lines of ios/build-ios.log ===" >&2
+            tail -n 200 ios/build-ios.log >&2
+            exit 1
+          fi
+          APP_PATH="ios/DerivedData/Build/Products/Release-iphoneos/MarcoMovieIOS.app"
+          python3 ios/prepare_ios.py \
+            --embed-runtimes \
+            --app "$APP_PATH" \
+            --sdk iphoneos \
+            --python-stage-dir ios/Stage/python-runtime \
+            --catpaw-frameworks-dir ios/Stage/catpaw-frameworks \
+            --mpv-xcframeworks-dir ios/Stage/mpv-xcframeworks
+          mkdir -p ios/dist
+          IPA_NAME="MarcoMovie-$VERSION-ios14-unsigned.ipa"
+          python3 ios/patch_ios_ipa.py "$APP_PATH" \
+            --min-ios 14.0 \
+            --expected-version "$VERSION" \
+            --expected-build "$BUILD_NUM" \
+            --ipa "ios/dist/$IPA_NAME"
+          (cd ios/dist && shasum -a 256 "$IPA_NAME" > "$IPA_NAME.sha256")
+          cat "ios/dist/$IPA_NAME.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MarcoMovie-iOS14-Compat-IPA
+          path: |
+            ios/dist/*ios14*.ipa
+            ios/dist/*ios14*.sha256
+      - name: Retain iOS 14 build diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iOS14-build-diagnostics
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            ios/build-ios.log
+            ios/Stage/python-runtime/crypto-logs/*.log
+            ios/Stage/python-runtime/lxml-logs/*.log
+            ios/Stage/python-runtime/lxml-logs/*.json
+
+  verify-ios-simulator:
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'ios'
+    name: Verify iOS & iPadOS Simulator (iPhone + iPad Portrait/Landscape HD Screenshots)
+    needs: [verify-and-checks]
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Prepare light-simulator native iOS project
+        run: python3 ios/prepare_ios.py --light-simulator --sdk iphonesimulator --min-ios 15.0
+      - name: Run MarcoIOSCore Swift regression test suite
+        working-directory: ios
+        run: swift test --verbose
+      - name: Run iPhone + iPad Portrait + iPad Landscape Simulator verification & HD screenshots
+        run: python3 ios/run_ios_simulator_verify.py --output-dir ios/sim-evidence
+      - name: Upload iOS/iPadOS Simulator verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MarcoMovie-iOS-Simulator-Evidence
+          if-no-files-found: warn
+          path: |
+            ios/sim-evidence/simulator-report.json
+            ios/sim-evidence/*.log
+            ios/sim-evidence/screenshots/*.png
+
+  build-appletv:
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'appletv'
+    name: Build Apple TV (tvOS 16.0+ .ipa unsigned)
+    needs: [verify-and-checks]
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Prepare tvOS QuickJS/JS-Host sources, icons & Xcode project
+        run: python3 tvos/prepare_tvos.py
+      - name: Run MarcoTVCore Swift unit & 20-case conformance tests
+        working-directory: tvos
+        run: swift test
+      - name: Build Apple TV Release .app and package unsigned .ipa
+        run: |
+          VERSION=$(python3 -c "import json; print(json.load(open('flutter/edition-versions.json'))['appletv']['versionName'])")
+          BUILD_NUM=$(python3 -c "import json; print(json.load(open('flutter/edition-versions.json'))['appletv']['buildNumber'])")
+          xcodebuild \
+            -project tvos/RunnerProject/MarcoMovieTV.xcodeproj \
+            -scheme MarcoMovieTV \
+            -sdk appletvos \
+            -configuration Release \
+            -derivedDataPath tvos/DerivedData \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+          APP_PATH="tvos/DerivedData/Build/Products/Release-appletvos/MarcoMovieTV.app"
+          mkdir -p flutter/dist
+          IPA_NAME="MarcoMovie-$VERSION-appletv-unsigned.ipa"
+          python3 tvos/patch_tvos_ipa.py "$APP_PATH" --ipa "flutter/dist/$IPA_NAME"
+          (cd flutter/dist && shasum -a 256 "$IPA_NAME" > "$IPA_NAME.sha256")
+          python3 scripts/platform_package_names.py --folder flutter/dist --platform appletv --version "$VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MarcoMovie-AppleTV-IPA
+          path: |
+            flutter/dist/*.ipa
+            flutter/dist/*.sha256
+
+  harmony-ui-evidence:
+    name: Record HarmonyOS Flutter interaction and artwork evidence
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'harmonyos'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: 6dd83b707cd20b105cca9189bdec30e2a5b51718
+          path: baseline-ui
+      - uses: actions/checkout@v4
+        with:
+          ref: 649dc13b778fba4fa19d74206deae45f16dd0b53
+          path: baseline-dock
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: "3.38.9"
+      - uses: ErBWs/setup-ohos@v2
+        with:
+          version: "26.0.0.821"
+          cache: true
+      - name: Prepare playback and Dock baselines and render identical device profiles
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg fonts-noto-cjk
+          for project in flutter baseline-ui/flutter baseline-dock/flutter; do
+            (cd "$project" && python3 prepare_platform.py && flutter pub get)
+          done
+          python3 scripts/record_harmony_ui.py --only all --baseline-worktree baseline-ui \
+            --dock-baseline-worktree baseline-dock \
+            --sdk-fonts "$HOS_SDK_HOME/default/hms/previewer/resources/fonts" \
+            --cjk-font /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MarcoMovie-HarmonyOS-UI-Evidence
+          path: dist/harmony7-ui/
+          if-no-files-found: error
+
+  harmony-arkui-dock-preview:
+    name: Capture native ArkUI Dock on the HarmonyOS SDK Previewer
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'harmonyos-native-preview'
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: ErBWs/setup-ohos@v2
+        with:
+          version: "26.0.0.821"
+          cache: true
+      - name: Build and drive the production Dock in the official ArkUI renderer
+        run: |
+          python -m pip install 'websockets>=15,<17' 'Pillow>=11,<13'
+          command -v ffmpeg || brew install ffmpeg
+          tools="$(dirname "$HOS_SDK_HOME")"
+          host="$RUNNER_TEMP/marco-arkui-dock"
+          python scripts/build_ohos_dock_preview.py --tools "$tools" --workspace "$host" --component-snapshots
+          python scripts/build_ohos_dock_preview.py --tools "$tools" --workspace "$host-plain" --plain --component-snapshots
+          python scripts/capture_ohos_dock_preview.py --tools "$tools" --workspace "$host" \
+            --plain-workspace "$host-plain" --out dist/harmony-arkui-dock
+      - name: Summarize native compositor and component results
+        if: always()
+        run: |
+          find dist/harmony-arkui-dock -name report.json -exec cat {} \;
+          find dist/harmony-arkui-dock -name native-crash-stack.txt -exec head -35 {} \;
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: MarcoMovie-HarmonyOS-Native-ArkUI-Dock
+          path: dist/harmony-arkui-dock/
+          if-no-files-found: warn
+
+  build-harmonyos:
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'harmonyos'
+    name: Build HarmonyOS NEXT Universal HAP (Phone / Tablet / 2in1 / Smart Screen)
+    needs: [verify-and-checks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "zulu"
+          java-version: "17"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.22.3"
+      - name: Install Linux texture compression dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev
+      - name: Setup HarmonyOS Command Line Tools & SDK
+        uses: ErBWs/setup-ohos@v2
+        with:
+          version: "26.0.0.821"
+          cache: true
+      - name: Restore or clone OpenHarmony Flutter SDK
+        id: ohos-flutter-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/flutter-ohos-sdk
+          key: flutter-ohos-sdk-v3-${{ vars.OHOS_FLUTTER_COMMIT || 'eb3be16003d73e42d2e45657278473c00fb91355' }}
+      - name: Ensure OpenHarmony Flutter SDK & DevEco env vars are ready
+        env:
+          OHOS_FLUTTER_REPO: ${{ vars.OHOS_FLUTTER_REPO || 'https://gitcode.com/openharmony-sig/flutter_flutter.git' }}
+          OHOS_FLUTTER_REF: ${{ vars.OHOS_FLUTTER_REF || 'oh-3.35.7-release' }}
+          OHOS_FLUTTER_COMMIT: ${{ vars.OHOS_FLUTTER_COMMIT || 'eb3be16003d73e42d2e45657278473c00fb91355' }}
+        run: |
+          set -euo pipefail
+          if [ ! -x "/tmp/flutter-ohos-sdk/bin/flutter" ] || [ "$(git -C /tmp/flutter-ohos-sdk rev-parse HEAD 2>/dev/null || true)" != "$OHOS_FLUTTER_COMMIT" ]; then
+            rm -rf /tmp/flutter-ohos-sdk
+            git init /tmp/flutter-ohos-sdk
+            git -C /tmp/flutter-ohos-sdk remote add origin "$OHOS_FLUTTER_REPO"
+            if ! git -C /tmp/flutter-ohos-sdk fetch --depth 1 origin "$OHOS_FLUTTER_COMMIT"; then
+              git -C /tmp/flutter-ohos-sdk fetch --depth 50 origin "$OHOS_FLUTTER_REF"
+            fi
+            git -C /tmp/flutter-ohos-sdk checkout --detach "$OHOS_FLUTTER_COMMIT"
+          fi
+          ACTUAL_COMMIT=$(git -C /tmp/flutter-ohos-sdk rev-parse HEAD)
+          if [ "$ACTUAL_COMMIT" != "$OHOS_FLUTTER_COMMIT" ]; then
+            echo "ERROR: Expected pinned OpenHarmony Flutter commit $OHOS_FLUTTER_COMMIT, got $ACTUAL_COMMIT" >&2
+            exit 1
+          fi
+          git -C /tmp/flutter-ohos-sdk config user.email "ci@localhost"
+          git -C /tmp/flutter-ohos-sdk config user.name "CI"
+          git -C /tmp/flutter-ohos-sdk tag -f -a "3.35.7" -m "Flutter 3.35.7 OHOS ($OHOS_FLUTTER_COMMIT)"
+          printf '3.35.7\n' > /tmp/flutter-ohos-sdk/version
+          rm -f /tmp/flutter-ohos-sdk/bin/cache/flutter.version.json
+          echo "FLUTTER_ROOT=/tmp/flutter-ohos-sdk" >> "$GITHUB_ENV"
+          echo "DEVECO_SDK_HOME=$HOS_SDK_HOME" >> "$GITHUB_ENV"
+          echo "TOOL_HOME=$(dirname "$HOS_SDK_HOME")" >> "$GITHUB_ENV"
+          echo "/tmp/flutter-ohos-sdk/bin" >> "$GITHUB_PATH"
+          echo "=== HarmonyOS Toolchain Summary ==="
+          echo "OHOS_FLUTTER_REPO=$OHOS_FLUTTER_REPO"
+          echo "OHOS_FLUTTER_REF=$OHOS_FLUTTER_REF"
+          echo "OHOS_FLUTTER_COMMIT=$ACTUAL_COMMIT"
+          echo "OHOS_CLT_VERSION=26.0.0.821"
+          echo "HOS_SDK_HOME=$HOS_SDK_HOME"
+          /tmp/flutter-ohos-sdk/bin/flutter --version
+          node -v
+          java -version 2>&1 || true
+          command -v ohpm >/dev/null 2>&1 && ohpm -v || true
+          command -v hvigorw >/dev/null 2>&1 && hvigorw -v || true
+      - name: Prepare HarmonyOS Stage-model runner & build Universal HAP
+        working-directory: flutter
+        run: |
+          set -euo pipefail
+          python3 prepare_platform.py
+          python3 prepare_ohos.py --patch-pubspec
+          trap 'python3 prepare_ohos.py --restore-pubspec' EXIT
+          rm -rf /tmp/marco-ohos-overlay
+          mv ohos /tmp/marco-ohos-overlay
+          flutter create --platforms=ohos --org com.pilipala --project-name=marco_movie .
+          rm -f test/widget_test.dart
+          cp /tmp/marco-ohos-overlay/entry/src/main/ets/entryability/EntryAbility.ets ohos/entry/src/main/ets/entryability/EntryAbility.ets
+          cp /tmp/marco-ohos-overlay/entry/src/main/ets/pages/Index.ets ohos/entry/src/main/ets/pages/Index.ets
+          mkdir -p ohos/entry/src/main/ets/plugins
+          cp /tmp/marco-ohos-overlay/entry/src/main/ets/plugins/Ohos*.ets ohos/entry/src/main/ets/plugins/
+          cp /tmp/marco-ohos-overlay/entry/src/main/ets/plugins/Ohos*.ts ohos/entry/src/main/ets/plugins/
+          mkdir -p ohos/entry/src/main/cpp
+          cp -r /tmp/marco-ohos-overlay/entry/src/main/cpp/* ohos/entry/src/main/cpp/
+          cp /tmp/marco-ohos-overlay/AppScope/resources/base/element/string.json ohos/AppScope/resources/base/element/string.json
+          cp /tmp/marco-ohos-overlay/entry/src/main/resources/base/element/* ohos/entry/src/main/resources/base/element/
+          python3 prepare_ohos.py
+          echo "=== Effective ohos/build-profile.json5 ==="
+          cat ohos/build-profile.json5
+          echo "=== Effective ohos/entry/build-profile.json5 ==="
+          cat ohos/entry/build-profile.json5
+          flutter pub get
+          VERSION=$(python3 -c "import json; print(json.load(open('edition-versions.json'))['harmonyos']['versionName'])")
+          BUILD_NUM=$(python3 -c "import json; print(json.load(open('edition-versions.json'))['harmonyos']['buildNumber'])")
+          rm -rf ohos/entry/build dist
+          if ! flutter build hap --release --no-codesign --target-platform ohos-arm64 --build-name="$VERSION" --build-number="$BUILD_NUM"; then
+            echo "ERROR: flutter build hap (--release --no-codesign) failed." >&2
+            echo "=== Hvigor diagnostic build logs ===" >&2
+            find ohos/.hvigor -name '*.log' -exec tail -n 120 {} + >&2 || true
+            exit 1
+          fi
+          HAP_SRC="ohos/entry/build/default/outputs/default/entry-default-unsigned.hap"
+          if [ ! -f "$HAP_SRC" ] || [ ! -s "$HAP_SRC" ]; then
+            echo "ERROR: Expected release unsigned entry HAP missing or empty: $HAP_SRC" >&2
+            find ohos/entry/build -maxdepth 5 -ls >&2 || true
+            exit 1
+          fi
+          echo "=== Verifying built release entry HAP (API 12, ABI, QuickJS, CatPaw) ==="
+          python3 prepare_ohos.py --verify-hap "$HAP_SRC" --expected-version "$VERSION" --expected-build-number "$BUILD_NUM" --expected-min-api 50000012 --expected-abis arm64-v8a
+          mkdir -p dist
+          HAP_NAME="MarcoMovie-$VERSION-harmonyos.hap"
+          cp "$HAP_SRC" "dist/$HAP_NAME"
+          (cd dist && sha256sum "$HAP_NAME" > "$HAP_NAME.sha256")
+          python3 ../scripts/platform_package_names.py --folder dist --platform harmonyos --version "$VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MarcoMovie-HarmonyOS-HAP
+          path: |
+            flutter/dist/*.hap
+            flutter/dist/*.sha256
 
   publish-release:
     name: Attach Multiplatform Assets & Promote Official Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-android, build-windows, build-macos, build-ios]
+    needs: [build-android-tv, build-android-mobile, build-windows, build-macos, build-ios]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -319,7 +1172,7 @@ jobs:
           VERSION="${TAG#v}"
           VERSION="${VERSION%-preview}"
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$TAG" --repo "${{ github.repository }}" release-artifacts/MarcoMovie-*-windows-setup.exe* release-artifacts/MarcoMovie-*-windows-x64.zip* release-artifacts/MarcoMovie-*-macos.zip* release-artifacts/MarcoMovie-*-ios-unsigned.ipa* --clobber
+            gh release upload "$TAG" --repo "${{ github.repository }}" release-artifacts/MarcoMovie-*-windows-*.exe* release-artifacts/MarcoMovie-*-windows-*.zip* release-artifacts/MarcoMovie-*-macos*.zip* release-artifacts/MarcoMovie-*-ios-*.ipa* --clobber
             # Keep draft releases private until all official-signed APKs, source,
             # platform packages and checksums have been verified together.
             if [ "$(gh release view "$TAG" --repo "${{ github.repository }}" --json isDraft --jq .isDraft)" = "false" ]; then
