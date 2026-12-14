@@ -3,8 +3,8 @@ name: Sync Releases
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 0 * * *'
-
+    - cron: '17 2 * * *'
+  
 jobs:
   sync-releases:
     runs-on: ubuntu-latest
