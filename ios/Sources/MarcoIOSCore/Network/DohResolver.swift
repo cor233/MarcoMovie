@@ -42,6 +42,14 @@ public final class DohResolver: @unchecked Sendable {
     /// Per-IP connection/read timeout cap during Happy-Eyeballs fallback.
     public static let happyEyeballsPerIpCapSeconds: TimeInterval = 3.5
 
+    /// Multi-provider DoH merge window after first valid answer so a single poisoned/flaky resolver
+    /// cannot shadow clean answers from peer resolvers (mirrors Android Cms.resolveViaDoh merge window).
+    public static let multiProviderMergeWindowSeconds: TimeInterval = 0.22
+    /// TTL for pinning a verified responsive direct IP per host.
+    public static let goodIpTtlSeconds: TimeInterval = 600
+    /// Cooldown TTL for demoting a failed/poisoned direct IP per host.
+    public static let badIpTtlSeconds: TimeInterval = 300
+
     /// Constructs an IP-literal DoH / HTTP-DNS endpoint URL cleanly via `URLComponents`.
     public static func makeIpDohEndpointUrl(
         bootstrapIp: String,
@@ -56,7 +64,14 @@ public final class DohResolver: @unchecked Sendable {
     }
 
     /// Domestic fast DoH & public HTTP-DNS tier (Alibaba 223.5.5.5 + Tencent DNSPod 1.12.12.12 / 119.29.29.29).
+    /// Encrypted HTTPS DoH providers (RFC 8484 wire `/dns-query` + JSON `/resolve`) launch immediately;
+    /// cleartext HTTP-DNS (`119.29.29.29/d`) is staggered behind encrypted DoH so it never shadows clean answers.
     public static let domesticProviders: [DohProvider] = [
+        DohProvider(
+            endpoint: makeIpDohEndpointUrl(bootstrapIp: "223.5.5.5", path: "/dns-query"),
+            bootstrapIp: "223.5.5.5",
+            isDomestic: true
+        ),
         DohProvider(
             endpoint: makeIpDohEndpointUrl(bootstrapIp: "223.5.5.5", path: "/resolve"),
             bootstrapIp: "223.5.5.5",
@@ -68,12 +83,12 @@ public final class DohResolver: @unchecked Sendable {
             isDomestic: true
         ),
         DohProvider(
-            endpoint: makeIpDohEndpointUrl(bootstrapIp: "1.12.12.12", path: "/resolve"),
+            endpoint: makeIpDohEndpointUrl(bootstrapIp: "1.12.12.12", path: "/dns-query"),
             bootstrapIp: "1.12.12.12",
             isDomestic: true
         ),
         DohProvider(
-            endpoint: makeIpDohEndpointUrl(bootstrapIp: "1.12.12.12", path: "/dns-query"),
+            endpoint: makeIpDohEndpointUrl(bootstrapIp: "1.12.12.12", path: "/resolve"),
             bootstrapIp: "1.12.12.12",
             isDomestic: true
         ),
@@ -110,7 +125,12 @@ public final class DohResolver: @unchecked Sendable {
         let expiresAt: Date
     }
 
-    private struct DohQueryOutcome: Sendable {
+    private struct GoodIpEntry {
+        let ip: String
+        let expiresAt: Date
+    }
+
+    internal struct DohQueryOutcome: Sendable {
         let ips: [String]
         let minTtl: TimeInterval
         let sawRecord: Bool
@@ -127,6 +147,8 @@ public final class DohResolver: @unchecked Sendable {
     private let cacheLock = NSLock()
     private var cache: [String: CacheEntry] = [:]
     private var cacheOrder: [String] = []
+    private var goodIpByHost: [String: GoodIpEntry] = [:]
+    private var badIpsByHost: [String: [String: Date]] = [:]
     private let inFlightLock = NSLock()
     private var inFlightLookups: [String: (token: UUID, task: Task<[String], Never>)] = [:]
     private let networkQueue = DispatchQueue(label: "com.pilipala.marcomovie.doh", qos: .utility, attributes: .concurrent)
@@ -155,6 +177,8 @@ public final class DohResolver: @unchecked Sendable {
         cacheLock.lock()
         cache.removeAll()
         cacheOrder.removeAll()
+        goodIpByHost.removeAll()
+        badIpsByHost.removeAll()
         cacheLock.unlock()
 
         inFlightLock.lock()
@@ -165,6 +189,106 @@ public final class DohResolver: @unchecked Sendable {
         for task in staleTasks {
             task.cancel()
         }
+    }
+
+    /// Pins a responsive IP for `host` (clearing any bad-IP mark) so subsequent direct-IP
+    /// requests reuse the verified fast edge immediately.
+    public func recordGoodIp(_ ip: String, forHost host: String) {
+        let cleanIp = Self.stripHostBrackets(ip.trimmingCharacters(in: .whitespacesAndNewlines))
+        let normalizedHost = Self.normalizeDnsName(host)
+        guard !cleanIp.isEmpty, !normalizedHost.isEmpty, Self.isIpLiteral(cleanIp) else { return }
+        let expiry = now().addingTimeInterval(Self.goodIpTtlSeconds)
+        cacheLock.lock()
+        goodIpByHost[normalizedHost] = GoodIpEntry(ip: cleanIp, expiresAt: expiry)
+        badIpsByHost[normalizedHost]?.removeValue(forKey: cleanIp)
+        cacheLock.unlock()
+    }
+
+    /// Temporarily demotes a failed/poisoned IP for `host` for `badIpTtlSeconds` so Happy-Eyeballs
+    /// prioritizes healthy peer IPs on follow-up requests.
+    public func recordBadIp(_ ip: String, forHost host: String) {
+        let cleanIp = Self.stripHostBrackets(ip.trimmingCharacters(in: .whitespacesAndNewlines))
+        let normalizedHost = Self.normalizeDnsName(host)
+        guard !cleanIp.isEmpty, !normalizedHost.isEmpty, Self.isIpLiteral(cleanIp) else { return }
+        let expiry = now().addingTimeInterval(Self.badIpTtlSeconds)
+        cacheLock.lock()
+        if goodIpByHost[normalizedHost]?.ip == cleanIp {
+            goodIpByHost.removeValue(forKey: normalizedHost)
+        }
+        var hostBad = badIpsByHost[normalizedHost] ?? [:]
+        hostBad[cleanIp] = expiry
+        badIpsByHost[normalizedHost] = hostBad
+        cacheLock.unlock()
+    }
+
+    /// Reorders candidate IP literals for `host`: pinned good IP first, then non-blacklisted IPv4s,
+    /// then non-blacklisted IPv6s, falling back to IPv4-first order of all candidates if every IP was demoted.
+    public func prioritizeIpsForHost(_ ips: [String], host: String) -> [String] {
+        let deduped = Self.dedupePreservingOrder(
+            ips.map { Self.stripHostBrackets($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                .filter { Self.isIpLiteral($0) }
+        )
+        guard !deduped.isEmpty else { return [] }
+        let normalizedHost = Self.normalizeDnsName(host)
+        guard !normalizedHost.isEmpty else {
+            return Self.orderIpsIpv4First(deduped)
+        }
+
+        let currentNow = now()
+        cacheLock.lock()
+        var pinnedGood: String?
+        if let entry = goodIpByHost[normalizedHost] {
+            if currentNow < entry.expiresAt {
+                pinnedGood = entry.ip
+            } else {
+                goodIpByHost.removeValue(forKey: normalizedHost)
+            }
+        }
+        var activeBad = Set<String>()
+        if var hostBad = badIpsByHost[normalizedHost] {
+            var pruned = false
+            for (badIp, exp) in hostBad {
+                if currentNow < exp {
+                    activeBad.insert(badIp)
+                } else {
+                    hostBad.removeValue(forKey: badIp)
+                    pruned = true
+                }
+            }
+            if pruned {
+                if hostBad.isEmpty {
+                    badIpsByHost.removeValue(forKey: normalizedHost)
+                } else {
+                    badIpsByHost[normalizedHost] = hostBad
+                }
+            }
+        }
+        cacheLock.unlock()
+
+        var healthy: [String] = []
+        var demoted: [String] = []
+        for ip in deduped {
+            if activeBad.contains(ip) {
+                demoted.append(ip)
+            } else {
+                healthy.append(ip)
+            }
+        }
+
+        var ordered: [String] = []
+        var seen = Set<String>()
+        if let good = pinnedGood, !activeBad.contains(good), seen.insert(good).inserted {
+            ordered.append(good)
+        }
+        for ip in Self.orderIpsIpv4First(healthy) where seen.insert(ip).inserted {
+            ordered.append(ip)
+        }
+        if ordered.isEmpty {
+            for ip in Self.orderIpsIpv4First(demoted) where seen.insert(ip).inserted {
+                ordered.append(ip)
+            }
+        }
+        return ordered
     }
 
     // MARK: - Resolution Entrypoint
@@ -235,8 +359,131 @@ public final class DohResolver: @unchecked Sendable {
     }
 
     private enum DohRaceEvent: Sendable {
-        case outcome(DohQueryOutcome?)
+        case outcome(providerIndex: Int, bootstrapIp: String, isPlaintext: Bool, result: DohQueryOutcome?)
+        case mergeWindowExpired
         case deadlineExpired
+    }
+
+    private enum RecordQueryEvent: Sendable {
+        case answer(isIPv4: Bool, payload: Data?)
+        case aaaaGraceExpired
+    }
+
+    private struct DirectIpFetchOutcome: @unchecked Sendable {
+        let ip: String
+        let data: Data
+        let response: HTTPURLResponse
+    }
+
+    private static func isPlaintextHttpDnsProvider(_ provider: DohProvider) -> Bool {
+        let lower = provider.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.hasPrefix("http://")
+    }
+
+    internal static func usesDnsWireFormat(url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https" else { return false }
+        let path = url.path.lowercased()
+        return path == "/dns-query" || path.hasSuffix("/dns-query")
+    }
+
+    internal static func orderIpsIpv4First(_ ips: [String]) -> [String] {
+        var v4: [String] = []
+        var v6: [String] = []
+        var seen = Set<String>()
+        for raw in ips {
+            let ip = stripHostBrackets(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+            guard !ip.isEmpty, seen.insert(ip).inserted else { continue }
+            if isIPv4Literal(ip) {
+                v4.append(ip)
+            } else if isIPv6Literal(ip) {
+                v6.append(ip)
+            }
+        }
+        return v4 + v6
+    }
+
+    /// Merges valid outcomes across multiple DoH providers:
+    /// 1. Prefers encrypted HTTPS DoH answers ahead of cleartext HTTP-DNS answers.
+    /// 2. Promotes IPs agreed upon by >= 2 distinct bootstrap resolvers (consensus).
+    /// 3. Round-robin interleaves unique IPs across providers (IPv4-first) so a single poisoned/flaky
+    ///    resolver can never occupy all Happy-Eyeballs slots.
+    internal static func mergeMultiProviderOutcomes(
+        _ entries: [(providerIndex: Int, bootstrapIp: String, isPlaintext: Bool, outcome: DohQueryOutcome)]
+    ) -> DohQueryOutcome? {
+        guard !entries.isEmpty else { return nil }
+        let sorted = entries.sorted { lhs, rhs in
+            if lhs.isPlaintext != rhs.isPlaintext {
+                return !lhs.isPlaintext && rhs.isPlaintext
+            }
+            return lhs.providerIndex < rhs.providerIndex
+        }
+
+        // Collapse multiple endpoints sharing the same bootstrap resolver IP into one ordered bucket per resolver.
+        var resolverOrder: [String] = []
+        var ipsByResolver: [String: [String]] = [:]
+        var resolverPlaintext: [String: Bool] = [:]
+        var minTtl = maxTtlSeconds
+        var sawRecord = false
+
+        for entry in sorted {
+            let key = entry.bootstrapIp.isEmpty ? "idx:\(entry.providerIndex)" : "\(entry.isPlaintext ? "plain:" : "tls:")\(entry.bootstrapIp)"
+            if ipsByResolver[key] == nil {
+                resolverOrder.append(key)
+                ipsByResolver[key] = []
+                resolverPlaintext[key] = entry.isPlaintext
+            }
+            var bucket = ipsByResolver[key] ?? []
+            var bucketSeen = Set(bucket)
+            for ip in orderIpsIpv4First(entry.outcome.ips) where bucketSeen.insert(ip).inserted {
+                bucket.append(ip)
+            }
+            ipsByResolver[key] = bucket
+            if entry.outcome.sawRecord {
+                sawRecord = true
+                if entry.outcome.minTtl < minTtl {
+                    minTtl = entry.outcome.minTtl
+                }
+            }
+        }
+
+        var supportCount: [String: Int] = [:]
+        for key in resolverOrder {
+            guard resolverPlaintext[key] == false else { continue }
+            for ip in Set(ipsByResolver[key] ?? []) {
+                supportCount[ip, default: 0] += 1
+            }
+        }
+
+        // Interleave encrypted buckets first, then plaintext buckets
+        let encryptedKeys = resolverOrder.filter { resolverPlaintext[$0] == false }
+        let plaintextKeys = resolverOrder.filter { resolverPlaintext[$0] == true }
+
+        func interleave(keys: [String]) -> [String] {
+            var out: [String] = []
+            var seen = Set<String>()
+            let lists = keys.map { ipsByResolver[$0] ?? [] }
+            let maxLen = lists.map(\.count).max() ?? 0
+            for idx in 0..<maxLen {
+                for list in lists where idx < list.count {
+                    let ip = list[idx]
+                    if seen.insert(ip).inserted {
+                        out.append(ip)
+                    }
+                }
+            }
+            return out
+        }
+
+        let interleavedEncrypted = interleave(keys: encryptedKeys)
+        let interleavedPlaintext = interleave(keys: plaintextKeys)
+        let combined = dedupePreservingOrder(interleavedEncrypted + interleavedPlaintext)
+
+        let consensus = combined.filter { (supportCount[$0] ?? 0) >= 2 }
+        let nonConsensus = combined.filter { (supportCount[$0] ?? 0) < 2 }
+        let finalOrdered = orderIpsIpv4First(consensus) + orderIpsIpv4First(nonConsensus)
+        let dedupedFinal = dedupePreservingOrder(finalOrdered)
+        guard !dedupedFinal.isEmpty else { return nil }
+        return DohQueryOutcome(ips: dedupedFinal, minTtl: minTtl, sawRecord: sawRecord)
     }
 
     private func performResolveViaDohOnly(normalized: String) async -> [String] {
@@ -244,39 +491,71 @@ public final class DohResolver: @unchecked Sendable {
             return cached
         }
 
-        let domesticTier = providers.filter { $0.isDomestic }
-        let secondaryTier = providers.filter { !$0.isDomestic }
-        let totalProviders = domesticTier.count + secondaryTier.count
+        let indexedProviders = Array(providers.enumerated())
+        let encryptedDomestic = indexedProviders.filter { $0.element.isDomestic && !Self.isPlaintextHttpDnsProvider($0.element) }
+        let plaintextDomestic = indexedProviders.filter { $0.element.isDomestic && Self.isPlaintextHttpDnsProvider($0.element) }
+        let secondaryTier = indexedProviders.filter { !$0.element.isDomestic }
+        let totalProviders = indexedProviders.count
         guard totalProviders > 0 else { return [] }
 
         let totalTimeout = min(max(queryTimeoutSeconds, 0.2), Self.dohOnlyTotalCapSeconds)
         let totalTimeoutNs = UInt64(totalTimeout * 1_000_000_000)
-        let secondaryStaggerSec: TimeInterval = (!domesticTier.isEmpty && !secondaryTier.isEmpty)
+        let staggerSec: TimeInterval = !encryptedDomestic.isEmpty
+            ? min(0.35, totalTimeout * 0.4)
+            : 0.0
+        let staggerNs = UInt64(staggerSec * 1_000_000_000)
+        let secondaryStaggerSec: TimeInterval = (!encryptedDomestic.isEmpty || !plaintextDomestic.isEmpty)
             ? min(0.35, totalTimeout * 0.4)
             : 0.0
         let secondaryStaggerNs = UInt64(secondaryStaggerSec * 1_000_000_000)
+        let startTime = CFAbsoluteTimeGetCurrent()
 
         let outcome: DohQueryOutcome? = await withTaskGroup(of: DohRaceEvent.self) { group in
-            for provider in domesticTier {
+            for (idx, provider) in encryptedDomestic {
                 group.addTask { [self] in
                     let res = await self.querySingleProvider(
                         provider,
                         normalized: normalized,
                         timeoutSeconds: totalTimeout
                     )
-                    return .outcome(res)
+                    return .outcome(providerIndex: idx, bootstrapIp: provider.bootstrapIp, isPlaintext: false, result: res)
                 }
             }
 
-            for provider in secondaryTier {
+            for (idx, provider) in plaintextDomestic {
+                group.addTask { [self] in
+                    if staggerNs > 0 {
+                        do {
+                            try await Task.sleep(nanoseconds: staggerNs)
+                        } catch {
+                            return .outcome(providerIndex: idx, bootstrapIp: provider.bootstrapIp, isPlaintext: true, result: nil)
+                        }
+                        if Task.isCancelled {
+                            return .outcome(providerIndex: idx, bootstrapIp: provider.bootstrapIp, isPlaintext: true, result: nil)
+                        }
+                    }
+                    let remaining = max(0.1, totalTimeout - staggerSec)
+                    let res = await self.querySingleProvider(
+                        provider,
+                        normalized: normalized,
+                        timeoutSeconds: remaining
+                    )
+                    return .outcome(providerIndex: idx, bootstrapIp: provider.bootstrapIp, isPlaintext: true, result: res)
+                }
+            }
+
+            for (idx, provider) in secondaryTier {
+                let isPlain = Self.isPlaintextHttpDnsProvider(provider)
                 group.addTask { [self] in
                     if secondaryStaggerNs > 0 {
                         do {
                             try await Task.sleep(nanoseconds: secondaryStaggerNs)
                         } catch {
-                            return .outcome(nil)
+                            return .outcome(providerIndex: idx, bootstrapIp: provider.bootstrapIp, isPlaintext: isPlain, result: nil)
                         }
-                        if Task.isCancelled { return .outcome(nil) }
+                        if Task.isCancelled {
+                            return .outcome(providerIndex: idx, bootstrapIp: provider.bootstrapIp, isPlaintext: isPlain, result: nil)
+                        }
                     }
                     let remaining = max(0.1, totalTimeout - secondaryStaggerSec)
                     let res = await self.querySingleProvider(
@@ -284,7 +563,7 @@ public final class DohResolver: @unchecked Sendable {
                         normalized: normalized,
                         timeoutSeconds: remaining
                     )
-                    return .outcome(res)
+                    return .outcome(providerIndex: idx, bootstrapIp: provider.bootstrapIp, isPlaintext: isPlain, result: res)
                 }
             }
 
@@ -294,31 +573,58 @@ public final class DohResolver: @unchecked Sendable {
             }
 
             var completedProviders = 0
+            var collected: [(providerIndex: Int, bootstrapIp: String, isPlaintext: Bool, outcome: DohQueryOutcome)] = []
+            var distinctEncryptedBootstraps = Set<String>()
+            var mergeTimerStarted = false
+
             while let event = await group.next() {
                 switch event {
-                case .deadlineExpired:
+                case .deadlineExpired, .mergeWindowExpired:
                     group.cancelAll()
-                    return nil
-                case .outcome(let candidate):
-                    if let valid = candidate, !valid.ips.isEmpty {
-                        group.cancelAll()
-                        return valid
-                    }
+                    return Self.mergeMultiProviderOutcomes(collected)
+
+                case .outcome(let providerIndex, let bootstrapIp, let isPlaintext, let candidate):
                     completedProviders += 1
-                    if completedProviders >= totalProviders {
+                    if let valid = candidate, !valid.ips.isEmpty {
+                        collected.append((providerIndex, bootstrapIp, isPlaintext, valid))
+                        if !isPlaintext {
+                            let tag = bootstrapIp.isEmpty ? "idx:\(providerIndex)" : bootstrapIp
+                            distinctEncryptedBootstraps.insert(tag)
+                        }
+                        // Return immediately once single-provider finishes, all providers finish,
+                        // or >= 2 distinct encrypted resolvers have answered.
+                        if totalProviders <= 1
+                            || completedProviders >= totalProviders
+                            || distinctEncryptedBootstraps.count >= 2
+                        {
+                            group.cancelAll()
+                            return Self.mergeMultiProviderOutcomes(collected)
+                        }
+                        if !mergeTimerStarted {
+                            mergeTimerStarted = true
+                            let elapsed = CFAbsoluteTimeGetCurrent() - startTime
+                            let remaining = max(0.02, totalTimeout - elapsed)
+                            let mergeWait = min(Self.multiProviderMergeWindowSeconds, remaining)
+                            let mergeNs = UInt64(mergeWait * 1_000_000_000)
+                            group.addTask {
+                                try? await Task.sleep(nanoseconds: mergeNs)
+                                return .mergeWindowExpired
+                            }
+                        }
+                    } else if completedProviders >= totalProviders {
                         group.cancelAll()
-                        return nil
+                        return Self.mergeMultiProviderOutcomes(collected)
                     }
                 }
             }
-            return nil
+            return Self.mergeMultiProviderOutcomes(collected)
         }
 
         if let outcome = outcome, !outcome.ips.isEmpty {
             if outcome.sawRecord && outcome.minTtl > 0 {
                 writeCache(for: normalized, ips: outcome.ips, ttlSeconds: outcome.minTtl)
             }
-            return outcome.ips
+            return prioritizeIpsForHost(outcome.ips, host: normalized)
         }
 
         return []
@@ -332,13 +638,14 @@ public final class DohResolver: @unchecked Sendable {
         if Task.isCancelled { return nil }
         guard let baseEndpoint = URL(string: provider.endpoint) else { return nil }
 
-        // Tencent DNSPod public HTTP-DNS (`119.29.29.29/d?dn=<host>&ttl=1`) plaintext fast path
+        // Tencent DNSPod public HTTP-DNS (`119.29.29.29/d?dn=<host>&ttl=1`) plaintext fallback
         if baseEndpoint.path == "/d" {
             guard let dnspodUrl = Self.buildDnspodHttpDnsQueryUrl(base: baseEndpoint, name: normalized),
                   let raw = try? await self.executeDohQuery(
                       url: dnspodUrl,
                       bootstrapIp: provider.bootstrapIp,
-                      timeoutSeconds: timeoutSeconds
+                      timeoutSeconds: timeoutSeconds,
+                      acceptHeader: "text/plain, */*;q=0.5"
                   ),
                   !Task.isCancelled
             else {
@@ -359,30 +666,85 @@ public final class DohResolver: @unchecked Sendable {
                 }
             }
             guard !resolvedIps.isEmpty else { return nil }
-            return DohQueryOutcome(ips: resolvedIps, minTtl: minTtl, sawRecord: true)
+            return DohQueryOutcome(ips: Self.orderIpsIpv4First(resolvedIps), minTtl: minTtl, sawRecord: true)
         }
 
-        let queryA = Self.buildDohQueryUrl(base: baseEndpoint, name: normalized, recordType: "A")
-        let queryAAAA = Self.buildDohQueryUrl(base: baseEndpoint, name: normalized, recordType: "AAAA")
+        // Use RFC 8484 binary DNS wire format on real `/dns-query` HTTPS endpoints (e.g. AliDNS 223.5.5.5
+        // and DNSPod 1.12.12.12), while preserving JSON `?name=&type=` when an injected `dohQuery` test stub is used.
+        let useWire = (dohQuery == nil) && Self.usesDnsWireFormat(url: baseEndpoint)
+        let queryA: URL?
+        let queryAAAA: URL?
+        let acceptHeader: String
+        if useWire {
+            queryA = Self.buildDohWireQueryUrl(base: baseEndpoint, name: normalized, qtype: 1)
+            queryAAAA = Self.buildDohWireQueryUrl(base: baseEndpoint, name: normalized, qtype: 28)
+            acceptHeader = "application/dns-message, application/dns-json;q=0.8"
+        } else {
+            queryA = Self.buildDohQueryUrl(base: baseEndpoint, name: normalized, recordType: "A")
+            queryAAAA = Self.buildDohQueryUrl(base: baseEndpoint, name: normalized, recordType: "AAAA")
+            acceptHeader = "application/dns-json, application/json"
+        }
 
-        async let rawA: Data? = {
-            guard let url = queryA else { return nil }
-            return try? await self.executeDohQuery(
-                url: url,
-                bootstrapIp: provider.bootstrapIp,
-                timeoutSeconds: timeoutSeconds
-            )
-        }()
-        async let rawAAAA: Data? = {
-            guard let url = queryAAAA else { return nil }
-            return try? await self.executeDohQuery(
-                url: url,
-                bootstrapIp: provider.bootstrapIp,
-                timeoutSeconds: timeoutSeconds
-            )
-        }()
+        // Race A and AAAA concurrently without allowing a slow/stalled AAAA query to block a fast A answer.
+        let (v4Payload, v6Payload): (Data?, Data?) = await withTaskGroup(of: RecordQueryEvent.self) { group in
+            group.addTask { [self] in
+                guard let url = queryA else { return .answer(isIPv4: true, payload: nil) }
+                let raw = try? await self.executeDohQuery(
+                    url: url,
+                    bootstrapIp: provider.bootstrapIp,
+                    timeoutSeconds: timeoutSeconds,
+                    acceptHeader: acceptHeader
+                )
+                return .answer(isIPv4: true, payload: raw)
+            }
+            group.addTask { [self] in
+                guard let url = queryAAAA else { return .answer(isIPv4: false, payload: nil) }
+                let raw = try? await self.executeDohQuery(
+                    url: url,
+                    bootstrapIp: provider.bootstrapIp,
+                    timeoutSeconds: timeoutSeconds,
+                    acceptHeader: acceptHeader
+                )
+                return .answer(isIPv4: false, payload: raw)
+            }
 
-        let payloads = [await rawA, await rawAAAA].compactMap { $0 }
+            var dataA: Data?
+            var dataAAAA: Data?
+            var finishedA = false
+            var finishedAAAA = false
+            var graceScheduled = false
+
+            while let ev = await group.next() {
+                switch ev {
+                case .aaaaGraceExpired:
+                    group.cancelAll()
+                    return (dataA, dataAAAA)
+                case .answer(let isIPv4, let payload):
+                    if isIPv4 {
+                        finishedA = true
+                        dataA = payload
+                        if let validA = payload, !validA.isEmpty, !finishedAAAA, !graceScheduled {
+                            graceScheduled = true
+                            let graceNs = UInt64(min(0.12, max(0.02, timeoutSeconds * 0.2)) * 1_000_000_000)
+                            group.addTask {
+                                try? await Task.sleep(nanoseconds: graceNs)
+                                return .aaaaGraceExpired
+                            }
+                        }
+                    } else {
+                        finishedAAAA = true
+                        dataAAAA = payload
+                    }
+                    if finishedA && finishedAAAA {
+                        group.cancelAll()
+                        return (dataA, dataAAAA)
+                    }
+                }
+            }
+            return (dataA, dataAAAA)
+        }
+
+        let payloads = [v4Payload, v6Payload].compactMap { $0 }
         if Task.isCancelled || payloads.isEmpty { return nil }
 
         var resolvedIps: [String] = []
@@ -391,7 +753,7 @@ public final class DohResolver: @unchecked Sendable {
         var sawRecord = false
 
         for payload in payloads {
-            let parsed = Self.parseDohJsonResponse(payload, queriedName: normalized)
+            let parsed = Self.parseDohAutoResponse(payload, queriedName: normalized)
             for item in parsed {
                 sawRecord = true
                 if seen.insert(item.ip).inserted {
@@ -404,8 +766,9 @@ public final class DohResolver: @unchecked Sendable {
             }
         }
 
-        guard !resolvedIps.isEmpty else { return nil }
-        return DohQueryOutcome(ips: resolvedIps, minTtl: minTtl, sawRecord: sawRecord)
+        let orderedIps = Self.orderIpsIpv4First(resolvedIps)
+        guard !orderedIps.isEmpty else { return nil }
+        return DohQueryOutcome(ips: orderedIps, minTtl: minTtl, sawRecord: sawRecord)
     }
 
     private func coalesceInFlight(
@@ -444,8 +807,9 @@ public final class DohResolver: @unchecked Sendable {
     // MARK: - Direct IP HTTP/1.1 Fetch Over NWConnection (TLS SNI + Host Header)
 
     /// Executes an HTTP/1.1 request by connecting directly to resolved `ips` using `Network.framework`
-    /// with Happy-Eyeballs staggered concurrent racing (up to 3 IPs, 200ms stagger, 3.5s per-IP cap),
-    /// preserving original TLS SNI (`sec_protocol_options_set_tls_server_name`) and HTTP `Host:` header.
+    /// with Happy-Eyeballs staggered concurrent racing (up to 3 prioritized IPs, 200ms stagger, 3.5s per-IP cap),
+    /// preserving original TLS SNI (`sec_protocol_options_set_tls_server_name`) and HTTP `Host:` header,
+    /// and updating per-host good/bad IP reputation on success or transport failure.
     /// Supports chunked transfer decoding, content-length framing, and gzip/deflate decompression.
     public func fetchOverResolvedIp(
         request: URLRequest,
@@ -469,10 +833,8 @@ public final class DohResolver: @unchecked Sendable {
             throw MarcoError.invalidFormat("无效的目标端口")
         }
 
-        let candidates = Array(
-            Self.dedupePreservingOrder(ips.filter { Self.isIpLiteral($0) })
-                .prefix(Self.happyEyeballsMaxIps)
-        )
+        let prioritized = prioritizeIpsForHost(ips, host: host)
+        let candidates = Array(prioritized.prefix(Self.happyEyeballsMaxIps))
         guard !candidates.isEmpty else {
             throw MarcoError.networkFailure("DoH 未解析出可用的目标 IP 地址")
         }
@@ -486,20 +848,30 @@ public final class DohResolver: @unchecked Sendable {
         let perAttemptTimeout = min(max(0.5, timeoutSeconds), Self.happyEyeballsPerIpCapSeconds)
 
         if candidates.count == 1 {
-            let rawResponse = try await sendOverSingleIp(
-                ip: candidates[0],
-                port: nwPort,
-                useTls: isHttps,
-                sniHost: isHttps ? host : nil,
-                wireRequest: wireRequest,
-                maxBytes: Self.maxHttpResponseBytes,
-                timeoutSeconds: perAttemptTimeout,
-                isHead: isHead
-            )
-            return try Self.parseHttp11Response(rawResponse, requestUrl: url, isHead: isHead)
+            let ip = candidates[0]
+            do {
+                let rawResponse = try await sendOverSingleIp(
+                    ip: ip,
+                    port: nwPort,
+                    useTls: isHttps,
+                    sniHost: isHttps ? host : nil,
+                    wireRequest: wireRequest,
+                    maxBytes: Self.maxHttpResponseBytes,
+                    timeoutSeconds: perAttemptTimeout,
+                    isHead: isHead
+                )
+                let parsed = try Self.parseHttp11Response(rawResponse, requestUrl: url, isHead: isHead)
+                recordGoodIp(ip, forHost: host)
+                return parsed
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                recordBadIp(ip, forHost: host)
+                throw error
+            }
         }
 
-        return try await withThrowingTaskGroup(of: (Data, HTTPURLResponse).self) { group in
+        return try await withThrowingTaskGroup(of: DirectIpFetchOutcome.self) { group in
             for (idx, ip) in candidates.enumerated() {
                 let staggerNs = UInt64(idx) * Self.happyEyeballsStaggerMs * 1_000_000
                 group.addTask { [self] in
@@ -507,28 +879,37 @@ public final class DohResolver: @unchecked Sendable {
                         try await Task.sleep(nanoseconds: staggerNs)
                     }
                     try Task.checkCancellation()
-                    let rawResponse = try await self.sendOverSingleIp(
-                        ip: ip,
-                        port: nwPort,
-                        useTls: isHttps,
-                        sniHost: isHttps ? host : nil,
-                        wireRequest: wireRequest,
-                        maxBytes: Self.maxHttpResponseBytes,
-                        timeoutSeconds: perAttemptTimeout,
-                        isHead: isHead
-                    )
-                    return try Self.parseHttp11Response(rawResponse, requestUrl: url, isHead: isHead)
+                    do {
+                        let rawResponse = try await self.sendOverSingleIp(
+                            ip: ip,
+                            port: nwPort,
+                            useTls: isHttps,
+                            sniHost: isHttps ? host : nil,
+                            wireRequest: wireRequest,
+                            maxBytes: Self.maxHttpResponseBytes,
+                            timeoutSeconds: perAttemptTimeout,
+                            isHead: isHead
+                        )
+                        let (data, http) = try Self.parseHttp11Response(rawResponse, requestUrl: url, isHead: isHead)
+                        return DirectIpFetchOutcome(ip: ip, data: data, response: http)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        self.recordBadIp(ip, forHost: host)
+                        throw error
+                    }
                 }
             }
 
             var lastError: Error = MarcoError.networkFailure("DoH 直连目标服务器失败")
             while true {
                 do {
-                    guard let response = try await group.next() else {
+                    guard let outcome = try await group.next() else {
                         break
                     }
                     group.cancelAll()
-                    return response
+                    recordGoodIp(outcome.ip, forHost: host)
+                    return (outcome.data, outcome.response)
                 } catch is CancellationError {
                     if Task.isCancelled {
                         group.cancelAll()
@@ -703,13 +1084,40 @@ public final class DohResolver: @unchecked Sendable {
     }
 
     private static let knownGfwSinkholeIPv4s: Set<UInt32> = [
-        packIPv4(159, 106, 121, 75),
-        packIPv4(203, 98, 7, 65),
+        packIPv4(4, 36, 66, 178),
         packIPv4(8, 7, 198, 45),
         packIPv4(37, 61, 54, 158),
         packIPv4(46, 82, 174, 68),
         packIPv4(59, 24, 3, 173),
+        packIPv4(64, 33, 88, 161),
+        packIPv4(64, 33, 99, 47),
+        packIPv4(64, 66, 163, 251),
+        packIPv4(65, 104, 202, 252),
+        packIPv4(65, 160, 219, 113),
+        packIPv4(66, 45, 252, 237),
+        packIPv4(72, 14, 205, 99),
+        packIPv4(72, 14, 205, 104),
+        packIPv4(74, 86, 151, 162),
+        packIPv4(78, 16, 49, 15),
         packIPv4(93, 46, 8, 89),
+        packIPv4(128, 121, 126, 139),
+        packIPv4(159, 106, 121, 75),
+        packIPv4(169, 132, 13, 103),
+        packIPv4(192, 67, 198, 6),
+        packIPv4(202, 106, 1, 2),
+        packIPv4(202, 160, 128, 195),
+        packIPv4(202, 181, 7, 85),
+        packIPv4(203, 98, 7, 65),
+        packIPv4(203, 161, 230, 171),
+        packIPv4(207, 12, 88, 98),
+        packIPv4(208, 56, 31, 43),
+        packIPv4(209, 36, 73, 33),
+        packIPv4(209, 145, 54, 50),
+        packIPv4(209, 220, 30, 174),
+        packIPv4(211, 94, 66, 147),
+        packIPv4(213, 169, 251, 35),
+        packIPv4(216, 221, 188, 182),
+        packIPv4(216, 234, 179, 13),
         packIPv4(243, 185, 187, 39),
     ]
 
@@ -762,32 +1170,246 @@ public final class DohResolver: @unchecked Sendable {
             return true
         }
 
-        // Meta sinkhole subnets (31.13.64.0/18, 69.171.224.0/19, 157.240.0.0/16)
+        // Meta sinkhole subnets (31.13.64.0/18, 66.220.144.0/20, 69.63.176.0/20, 69.171.224.0/19, 157.240.0.0/16, 185.60.216.0/22)
         let isMetaRange = (b0 == 31 && b1 == 13 && (b2 & 0xC0) == 64)
+            || (b0 == 66 && b1 == 220 && (b2 & 0xF0) == 144)
+            || (b0 == 69 && b1 == 63 && (b2 & 0xF0) == 176)
             || (b0 == 69 && b1 == 171 && (b2 & 0xE0) == 224)
             || (b0 == 157 && b1 == 240)
+            || (b0 == 185 && b1 == 60 && (b2 & 0xFC) == 216)
         if isMetaRange && !hostMatchesAnySuffix(normalizedHost, suffixes: metaTrustedSuffixes) {
             return true
         }
 
-        // Twitter/X sinkhole subnet (199.59.148.0/22)
-        if b0 == 199 && b1 == 59 && (b2 & 0xFC) == 148
-            && !hostMatchesAnySuffix(normalizedHost, suffixes: twitterTrustedSuffixes)
-        {
+        // Twitter/X sinkhole subnets (199.59.148.0/22, 199.16.156.0/22, 104.244.42.0/24)
+        let isTwitterRange = (b0 == 199 && b1 == 59 && (b2 & 0xFC) == 148)
+            || (b0 == 199 && b1 == 16 && (b2 & 0xFC) == 156)
+            || (b0 == 104 && b1 == 244 && b2 == 42)
+        if isTwitterRange && !hostMatchesAnySuffix(normalizedHost, suffixes: twitterTrustedSuffixes) {
             return true
         }
 
-        // Dropbox / common sinkhole subnet (108.160.160.0/20)
-        if b0 == 108 && b1 == 160 && (b2 & 0xF0) == 160
-            && !hostMatchesAnySuffix(normalizedHost, suffixes: dropboxTrustedSuffixes)
-        {
+        // Dropbox / common sinkhole subnets (108.160.160.0/20, 162.125.0.0/16)
+        let isDropboxRange = (b0 == 108 && b1 == 160 && (b2 & 0xF0) == 160)
+            || (b0 == 162 && b1 == 125)
+        if isDropboxRange && !hostMatchesAnySuffix(normalizedHost, suffixes: dropboxTrustedSuffixes) {
             return true
         }
 
         return false
     }
 
-    // MARK: - DoH JSON Parsing
+    // MARK: - DoH JSON & RFC 8484 Wire Format Parsing
+
+    internal static func base64UrlNoPad(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    internal static func buildDnsWireQuery(name: String, qtype: UInt16) -> Data? {
+        let normalized = normalizeDnsName(name)
+        guard !normalized.isEmpty else { return nil }
+        var out = Data(capacity: 64)
+        // RFC 8484 §4.1 header: ID=0, RD=1 (0x0100), QDCOUNT=1, AN/NS/AR=0
+        out.append(contentsOf: [0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        for rawLabel in normalized.split(separator: ".", omittingEmptySubsequences: false) {
+            let labelBytes = Array(String(rawLabel).utf8)
+            guard !labelBytes.isEmpty, labelBytes.count <= 63 else { return nil }
+            out.append(UInt8(labelBytes.count))
+            out.append(contentsOf: labelBytes)
+        }
+        out.append(0x00)
+        out.append(UInt8((qtype >> 8) & 0xFF))
+        out.append(UInt8(qtype & 0xFF))
+        out.append(0x00)
+        out.append(0x01) // QCLASS = IN
+        return out
+    }
+
+    internal static func buildDohWireQueryUrl(base: URL, name: String, qtype: UInt16) -> URL? {
+        guard let wire = buildDnsWireQuery(name: name, qtype: qtype),
+              var comps = URLComponents(url: base, resolvingAgainstBaseURL: false)
+        else {
+            return nil
+        }
+        var items = comps.queryItems ?? []
+        items.append(URLQueryItem(name: "dns", value: base64UrlNoPad(wire)))
+        comps.queryItems = items
+        return comps.url
+    }
+
+    private static func readDnsWireName(in bytes: [UInt8], offset: Int) -> (name: String, nextOffset: Int)? {
+        guard offset >= 0, offset < bytes.count else { return nil }
+        var cursor = offset
+        var returnOffset = offset
+        var jumped = false
+        var hops = 0
+        var labels: [String] = []
+
+        while cursor < bytes.count {
+            let length = bytes[cursor]
+            if length == 0 {
+                if !jumped {
+                    returnOffset = cursor + 1
+                }
+                return (labels.joined(separator: "."), returnOffset)
+            }
+            if (length & 0xC0) == 0xC0 {
+                guard cursor + 1 < bytes.count, hops < 16 else { return nil }
+                let ptr = (Int(length & 0x3F) << 8) | Int(bytes[cursor + 1])
+                guard ptr < bytes.count else { return nil }
+                if !jumped {
+                    returnOffset = cursor + 2
+                    jumped = true
+                }
+                cursor = ptr
+                hops += 1
+                continue
+            }
+            guard (length & 0xC0) == 0 else { return nil }
+            let labelLen = Int(length)
+            let start = cursor + 1
+            let end = start + labelLen
+            guard end <= bytes.count else { return nil }
+            let label = String(decoding: bytes[start..<end], as: UTF8.self)
+            labels.append(label)
+            cursor = end
+            if !jumped {
+                returnOffset = cursor
+            }
+        }
+        return nil
+    }
+
+    /// Parses an RFC 1035 / RFC 8484 binary DNS wire response, following CNAME chains up to 8 hops
+    /// and strictly rejecting bogon / Fake-IP / GFW-poisoned answers.
+    internal static func parseDnsWireResponse(
+        _ data: Data,
+        queriedName: String
+    ) -> [(ip: String, ttl: TimeInterval)] {
+        let bytes = Array(data)
+        guard bytes.count >= 12 else { return [] }
+        let flags = (UInt16(bytes[2]) << 8) | UInt16(bytes[3])
+        let rcode = flags & 0x000F
+        let truncated = (flags & 0x0200) != 0
+        guard rcode == 0, !truncated else { return [] }
+
+        let qdCount = Int((UInt16(bytes[4]) << 8) | UInt16(bytes[5]))
+        let anCount = Int((UInt16(bytes[6]) << 8) | UInt16(bytes[7]))
+        guard anCount > 0, anCount <= 128 else { return [] }
+
+        var cursor = 12
+        for _ in 0..<qdCount {
+            guard let (_, nextPos) = readDnsWireName(in: bytes, offset: cursor),
+                  nextPos + 4 <= bytes.count
+            else {
+                return []
+            }
+            cursor = nextPos + 4
+        }
+
+        struct RawWireRecord {
+            let owner: String
+            let type: UInt16
+            let ttl: TimeInterval
+            let cnameTarget: String?
+            let ip: String?
+        }
+
+        var records: [RawWireRecord] = []
+        records.reserveCapacity(anCount)
+
+        for _ in 0..<anCount {
+            guard let (rawOwner, afterName) = readDnsWireName(in: bytes, offset: cursor),
+                  afterName + 10 <= bytes.count
+            else {
+                break
+            }
+            let rrType = (UInt16(bytes[afterName]) << 8) | UInt16(bytes[afterName + 1])
+            let rrClass = (UInt16(bytes[afterName + 2]) << 8) | UInt16(bytes[afterName + 3])
+            let ttlRaw = (UInt32(bytes[afterName + 4]) << 24)
+                | (UInt32(bytes[afterName + 5]) << 16)
+                | (UInt32(bytes[afterName + 6]) << 8)
+                | UInt32(bytes[afterName + 7])
+            let rdLen = Int((UInt16(bytes[afterName + 8]) << 8) | UInt16(bytes[afterName + 9]))
+            let rdataStart = afterName + 10
+            guard rdataStart + rdLen <= bytes.count else { break }
+            cursor = rdataStart + rdLen
+
+            guard rrClass == 1 else { continue }
+            let owner = normalizeDnsName(rawOwner)
+            if rrType == 5 {
+                if let (rawTarget, _) = readDnsWireName(in: bytes, offset: rdataStart) {
+                    let target = normalizeDnsName(rawTarget)
+                    if !target.isEmpty {
+                        records.append(RawWireRecord(owner: owner, type: 5, ttl: TimeInterval(ttlRaw), cnameTarget: target, ip: nil))
+                    }
+                }
+            } else if rrType == 1, rdLen == 4 {
+                let ip = "\(bytes[rdataStart]).\(bytes[rdataStart + 1]).\(bytes[rdataStart + 2]).\(bytes[rdataStart + 3])"
+                records.append(RawWireRecord(owner: owner, type: 1, ttl: TimeInterval(ttlRaw), cnameTarget: nil, ip: ip))
+            } else if rrType == 28, rdLen == 16 {
+                var v6 = in6_addr()
+                withUnsafeMutableBytes(of: &v6) { dst in
+                    for i in 0..<16 {
+                        dst[i] = bytes[rdataStart + i]
+                    }
+                }
+                var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                if inet_ntop(AF_INET6, &v6, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                    let ip = String(cString: buf)
+                    records.append(RawWireRecord(owner: owner, type: 28, ttl: TimeInterval(ttlRaw), cnameTarget: nil, ip: ip))
+                }
+            }
+        }
+
+        let normalizedQuery = normalizeDnsName(queriedName)
+        var owners: Set<String> = [normalizedQuery]
+        for _ in 0..<8 {
+            var added = false
+            for rec in records where rec.type == 5 {
+                if owners.contains(rec.owner), let target = rec.cnameTarget, owners.insert(target).inserted {
+                    added = true
+                }
+            }
+            if !added { break }
+        }
+
+        var results: [(ip: String, ttl: TimeInterval)] = []
+        var seen = Set<String>()
+        for rec in records where rec.type == 1 || rec.type == 28 {
+            guard owners.contains(rec.owner),
+                  let ip = rec.ip,
+                  !ip.isEmpty,
+                  !isPoisonedIp(ip, forHost: normalizedQuery),
+                  seen.insert(ip).inserted
+            else {
+                continue
+            }
+            results.append((ip: ip, ttl: rec.ttl))
+        }
+        return results
+    }
+
+    internal static func parseDohAutoResponse(
+        _ data: Data,
+        queriedName: String
+    ) -> [(ip: String, ttl: TimeInterval)] {
+        guard !data.isEmpty else { return [] }
+        let firstNonSpace = data.first { byte in
+            byte != 0x20 && byte != 0x09 && byte != 0x0A && byte != 0x0D
+        }
+        if firstNonSpace == 0x7B { // '{'
+            let jsonRes = parseDohJsonResponse(data, queriedName: queriedName)
+            if !jsonRes.isEmpty { return jsonRes }
+            return parseDnsWireResponse(data, queriedName: queriedName)
+        }
+        let wireRes = parseDnsWireResponse(data, queriedName: queriedName)
+        if !wireRes.isEmpty { return wireRes }
+        return parseDohJsonResponse(data, queriedName: queriedName)
+    }
 
     internal static func parseDohJsonResponse(_ data: Data, queriedName: String) -> [(ip: String, ttl: TimeInterval)] {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
@@ -848,7 +1470,12 @@ public final class DohResolver: @unchecked Sendable {
 
     // MARK: - Internal Transport & Cache Helpers
 
-    private func executeDohQuery(url: URL, bootstrapIp: String, timeoutSeconds: TimeInterval) async throws -> Data {
+    private func executeDohQuery(
+        url: URL,
+        bootstrapIp: String,
+        timeoutSeconds: TimeInterval,
+        acceptHeader: String = "application/dns-json, application/json"
+    ) async throws -> Data {
         if let dohQuery = dohQuery {
             return try await runWithTimeout(seconds: timeoutSeconds) {
                 try await dohQuery(url, bootstrapIp)
@@ -866,7 +1493,7 @@ public final class DohResolver: @unchecked Sendable {
 
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSeconds)
         req.httpMethod = "GET"
-        req.setValue("application/dns-json", forHTTPHeaderField: "Accept")
+        req.setValue(acceptHeader, forHTTPHeaderField: "Accept")
         req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         let wire = Self.buildHttp11RequestData(request: req, url: url, host: host, isHttps: isHttps, port: Int(portVal))
 
@@ -1436,13 +2063,18 @@ public final class DohResolver: @unchecked Sendable {
 
     private func readCache(for host: String) -> [String]? {
         cacheLock.lock()
-        defer { cacheLock.unlock() }
-        guard let entry = cache[host] else { return nil }
+        guard let entry = cache[host] else {
+            cacheLock.unlock()
+            return nil
+        }
         if now() < entry.expiresAt {
-            return entry.ips
+            let ips = entry.ips
+            cacheLock.unlock()
+            return prioritizeIpsForHost(ips, host: host)
         }
         cache.removeValue(forKey: host)
         cacheOrder.removeAll { $0 == host }
+        cacheLock.unlock()
         return nil
     }
 

@@ -1004,14 +1004,16 @@ final class MobileLivePage {
                                 info.addView(cName);
 
                                 String epg = ch.options.get("epg");
+                                String lineSummary =
+                                        ch.streams.size() > 1
+                                                ? (ch.streams.size() + " 条线路")
+                                                : "直连";
                                 String meta =
                                         (epg != null && !epg.trim().isEmpty())
-                                                ? ("正在播：" + epg.trim())
-                                                : (grp.name
-                                                        + " · "
-                                                        + (ch.streams.size() > 1
-                                                                ? ch.streams.size() + " 条线路"
-                                                                : "直连"));
+                                                ? (ch.streams.size() > 1
+                                                        ? (lineSummary + " · 正在播：" + epg.trim())
+                                                        : ("正在播：" + epg.trim()))
+                                                : (grp.name + " · " + lineSummary);
                                 TextView sub = a.text(meta, 11.5f, p.textSecondary);
                                 sub.setSingleLine(true);
                                 sub.setEllipsize(TextUtils.TruncateAt.END);
@@ -1269,7 +1271,11 @@ final class MobileLivePage {
                             });
                 };
 
-        refreshBtn.setOnClickListener(v -> loadCatalog[0].run());
+        refreshBtn.setOnClickListener(
+                v -> {
+                    LiveController.clearCatalogCache();
+                    loadCatalog[0].run();
+                });
         loadCatalog[0].run();
     }
 

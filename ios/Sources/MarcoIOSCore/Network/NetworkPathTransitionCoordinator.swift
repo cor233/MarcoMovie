@@ -367,16 +367,24 @@ public final class NetworkPathTransitionCoordinator: @unchecked Sendable {
             callback(event)
         }
 
-        NotificationCenter.default.post(
-            name: .marcoNetworkEnvironmentDidChange,
-            object: self,
-            userInfo: [
-                "event": event,
-                "generation": event.generation,
-                "kind": event.kind.rawValue,
-                "trigger": event.trigger,
-            ]
-        )
+        let postOnMain: @Sendable () -> Void = { [weak self] in
+            guard let self = self else { return }
+            NotificationCenter.default.post(
+                name: .marcoNetworkEnvironmentDidChange,
+                object: self,
+                userInfo: [
+                    "event": event,
+                    "generation": event.generation,
+                    "kind": event.kind.rawValue,
+                    "trigger": event.trigger,
+                ]
+            )
+        }
+        if Thread.isMainThread {
+            postOnMain()
+        } else {
+            DispatchQueue.main.async(execute: postOnMain)
+        }
         return event
     }
 

@@ -680,7 +680,7 @@ final class V4PolishAndSyncTests: XCTestCase {
         XCTAssertTrue(dvMp4Stream.isLikelyDolbyVision)
         XCTAssertEqual(dvPlan.avPreferredForwardBufferSeconds, 45.0, accuracy: 0.01)
 
-        // 3. MKV / Remux / 115 & Quark & Xunlei 4K original disc / ASS & PGS / FLV / TS / RTMP live -> .mpv + videotoolbox + nv12
+        // 3. MKV / Remux / 115 & Quark & Xunlei 4K original disc / ASS & PGS / FLV / TS / RTMP live -> .mpv + videotoolbox + auto
         let mpvRequiredStreams: [(String, StreamFeatureProfile)] = [
             ("MKV", mkvStream),
             ("Remux", StreamFeatureProfile(url: "https://cdn.marco.test/vod/stream", episodeName: "4K BluRay Remux 原盘")),
@@ -703,9 +703,9 @@ final class V4PolishAndSyncTests: XCTestCase {
             )
             XCTAssertEqual(plan.engine, .mpv, "\(label) should auto-select .mpv")
             XCTAssertEqual(plan.mpvHwdec, "videotoolbox", "\(label) should enforce videotoolbox hwdec")
-            XCTAssertEqual(plan.mpvHwdecImageFormat, "nv12", "\(label) should enforce nv12 image format")
+            XCTAssertEqual(plan.mpvHwdecImageFormat, "auto", "\(label) should enforce auto image format")
             XCTAssertEqual(plan.mpvProperties["hwdec"], "videotoolbox", "\(label) mpvProperties hwdec mismatch")
-            XCTAssertEqual(plan.mpvProperties["hwdec-image-format"], "nv12", "\(label) mpvProperties format mismatch")
+            XCTAssertEqual(plan.mpvProperties["hwdec-image-format"], "auto", "\(label) mpvProperties format mismatch")
             XCTAssertFalse(plan.thermalDowngradeActive)
         }
 

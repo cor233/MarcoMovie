@@ -140,7 +140,10 @@ final class PlayerBubble {
         glass.setStroke(
                 modernTv ? Math.max(1, Math.round(u * .75f)) : a.dp(1),
                 modernTv ? 0xff3b4456 : 0x38ffffff);
-        panel.setBackground(modernTv ? TvGlassTier.createLiquidPanel(a, u * 18f, TvGlassTier.currentTier(a)) : glass);
+        panel.setBackground(
+                modernTv
+                        ? TvGlassTier.createLiquidPanel(a, u * 18f, TvGlassTier.currentTier(a))
+                        : glass);
         // Avoid expensive GPU ambient/spot shadow pass on Android 9 TV Dialog panels.
         if (!modernTv) {
             UiCompat.setElevation(panel, a.dp(8));

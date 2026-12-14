@@ -4,9 +4,13 @@ Compiles exclusively into android-tv/build/local-proxy-check to avoid colliding 
 """
 from pathlib import Path
 import os
+import sys
 import shutil
 import subprocess
 import textwrap
+
+from android_compile_support import ensure_all_android_dep_jars, ensure_android_jar
+from java_dependencies import ensure_json_jar
 
 ROOT = Path(__file__).resolve().parents[2]
 JDK = Path(os.environ.get('MARCOMOVIE_JDK', os.environ.get('JAVA_HOME', 'missing-jdk')))
@@ -22,7 +26,7 @@ def java_tool(name: str) -> str:
     return found
 
 
-ANDROID_JAR = Path(os.environ.get('MARCOMOVIE_ANDROID_JAR', str(ROOT / 'tools/android-35/android.jar')))
+ANDROID_JAR = ensure_android_jar()
 BUILD_DIR = ROOT / 'android-tv/build/local-proxy-check'
 CLASSES_DIR = BUILD_DIR / 'classes'
 SHIM_SRC_DIR = BUILD_DIR / 'shim-src'
@@ -33,15 +37,11 @@ if BUILD_DIR.exists():
 CLASSES_DIR.mkdir(parents=True, exist_ok=True)
 SHIM_CLASSES_DIR.mkdir(parents=True, exist_ok=True)
 
-DEPS = [
-    ROOT / 'android-tv/tests/lib/json-20240303.jar',
-    *sorted((ROOT / 'android-tv/build/aar').glob('*/classes.jar')),
-    *sorted((ROOT / 'tools/java-dependencies').glob('*.jar')),
-]
+DEPS = [ensure_json_jar(), *ensure_all_android_dep_jars(ROOT / "android-tv/build/test-dep-classes")]
 
 COMPILE_CP = os.pathsep.join(str(p) for p in [ANDROID_JAR, *DEPS] if p.exists())
 
-# 1. Compile our modified Android sources + test against the real Android 35 SDK & Media3 JARs
+# 1. Compile our modified Android sources + test against the TV compile SDK & Media3 JARs
 MAIN_JAVA_ROOT = ROOT / 'android-tv/src/main/java'
 GENERATED_ROOT = ROOT / 'android-tv/build/generated'
 if not GENERATED_ROOT.exists():
@@ -103,6 +103,14 @@ subprocess.run(
 (SHIM_SRC_DIR / 'android/text').mkdir(parents=True, exist_ok=True)
 (SHIM_SRC_DIR / 'android/util').mkdir(parents=True, exist_ok=True)
 
+# Media3 tags real Android HTTP requests for system traffic accounting.
+(SHIM_SRC_DIR / 'android/net/TrafficStats.java').write_text(
+    "package android.net; public final class TrafficStats {"
+    "public static void setThreadStatsTag(int tag) {} "
+    "public static void clearThreadStatsTag() {}}",
+    encoding='utf-8',
+)
+
 (SHIM_SRC_DIR / 'android/net/Uri.java').write_text(
     textwrap.dedent(
         """\
@@ -124,6 +132,7 @@ subprocess.run(
             public int getPort() { return parsed != null ? parsed.getPort() : -1; }
             public String getPath() { return parsed != null ? parsed.getPath() : null; }
             public String getQuery() { return parsed != null ? parsed.getQuery() : null; }
+            public String getEncodedQuery() { return parsed != null ? parsed.getRawQuery() : null; }
             public String getLastPathSegment() {
                 String p = getPath();
                 if (p == null || p.isEmpty()) return null;
@@ -205,10 +214,12 @@ result = subprocess.run(
         RUN_CP,
         'com.pilipala.marcomovie.LocalProxyRangeChecks',
     ],
-    check=True,
     text=True,
     encoding='utf-8',
     errors='replace',
     capture_output=True,
 )
 print(result.stdout, end='')
+if result.returncode:
+    print(result.stderr, file=sys.stderr)
+    sys.exit(result.returncode)

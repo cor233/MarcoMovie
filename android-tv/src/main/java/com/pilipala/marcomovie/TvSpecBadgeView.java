@@ -74,8 +74,7 @@ final class TvSpecBadgeView extends View {
         this.displayText = formatDisplayText(this.rawLabel, this.kind);
         this.useDoubleD = shouldUseDoubleDEmblem(this.rawLabel, this.kind);
         String upper = this.rawLabel.toUpperCase(Locale.ROOT);
-        this.combinedDvAtmos =
-                this.kind == KIND_DOLBY_VISION && upper.contains("ATMOS");
+        this.combinedDvAtmos = this.kind == KIND_DOLBY_VISION && upper.contains("ATMOS");
         this.channelLayout = extractChannelLayout(this.rawLabel);
         this.codecPart = stripChannelLayout(this.rawLabel, this.channelLayout);
         this.unitPx = Math.max(1f, unitPx);
@@ -306,12 +305,13 @@ final class TvSpecBadgeView extends View {
                                         ? "ATMOS"
                                         : (upper.contains("DD+")
                                                 ? "DIGITAL+"
-                                                : (upper.contains("DD")
-                                                        ? "DIGITAL"
-                                                        : "AUDIO"));
+                                                : (upper.contains("DD") ? "DIGITAL" : "AUDIO"));
                         w = measureDolbyStackedLockup(bottom);
                     } else {
-                        String label = codecPart.isEmpty() ? displayText : codecPart.toUpperCase(Locale.ROOT);
+                        String label =
+                                codecPart.isEmpty()
+                                        ? displayText
+                                        : codecPart.toUpperCase(Locale.ROOT);
                         mainPaint.setTextSize(u * 13.8f);
                         w = mainPaint.measureText(label);
                     }
@@ -322,7 +322,8 @@ final class TvSpecBadgeView extends View {
                 }
             case KIND_AUDIO_FORMAT:
                 {
-                    String label = codecPart.isEmpty() ? displayText : codecPart.toUpperCase(Locale.ROOT);
+                    String label =
+                            codecPart.isEmpty() ? displayText : codecPart.toUpperCase(Locale.ROOT);
                     mainPaint.setTextSize(u * 13.4f);
                     float w = mainPaint.measureText(label);
                     if (!channelLayout.isEmpty()) {
@@ -406,8 +407,7 @@ final class TvSpecBadgeView extends View {
         int desiredW = Math.max(Math.round(unitPx * 24f), Math.round(measuredContentW));
         int desiredH = Math.round(badgeHeightPx);
         setMeasuredDimension(
-                resolveSize(desiredW, widthMeasureSpec),
-                resolveSize(desiredH, heightMeasureSpec));
+                resolveSize(desiredW, widthMeasureSpec), resolveSize(desiredH, heightMeasureSpec));
     }
 
     @Override
@@ -509,16 +509,7 @@ final class TvSpecBadgeView extends View {
         Paint.FontMetrics fm = mainPaint.getFontMetrics();
         float baseline = cy - (fm.ascent + fm.descent) * 0.5f;
         drawSculptedText(
-                c,
-                token,
-                x,
-                baseline,
-                size,
-                h,
-                0xffffe799,
-                0xffff9f38,
-                0xffcf5a14,
-                0x36ff9f0a);
+                c, token, x, baseline, size, h, 0xffffe799, 0xffff9f38, 0xffcf5a14, 0x36ff9f0a);
     }
 
     /**
@@ -553,7 +544,8 @@ final class TvSpecBadgeView extends View {
         vectorPaint.setStrokeWidth(Math.max(1f, u * 0.95f));
         c.drawRoundRect(scratchRect, corner, corner, vectorPaint);
 
-        drawDoubleDGlyph(c, ddCx + u * 0.4f, cy + u * 0.8f, ddW * 0.36f, ddH * 0.34f, vectorShadowPaint);
+        drawDoubleDGlyph(
+                c, ddCx + u * 0.4f, cy + u * 0.8f, ddW * 0.36f, ddH * 0.34f, vectorShadowPaint);
         drawDoubleDGlyph(c, ddCx, cy, ddW * 0.36f, ddH * 0.34f, vectorPaint);
         vectorPaint.setShader(null);
 
@@ -586,8 +578,7 @@ final class TvSpecBadgeView extends View {
         return tx + textW;
     }
 
-    private void drawDoubleDGlyph(
-            Canvas c, float cx, float cy, float halfW, float halfH, Paint p) {
+    private void drawDoubleDGlyph(Canvas c, float cx, float cy, float halfW, float halfH, Paint p) {
         p.setStyle(Paint.Style.FILL);
         float gap = halfW * 0.16f;
         float dSpan = halfW - gap * 0.5f;
@@ -634,16 +625,7 @@ final class TvSpecBadgeView extends View {
             Paint.FontMetrics fm = mainPaint.getFontMetrics();
             float baseline = cy - (fm.ascent + fm.descent) * 0.5f;
             drawSculptedText(
-                    c,
-                    label,
-                    x,
-                    baseline,
-                    size,
-                    h,
-                    0xffffffff,
-                    0xff93d8ff,
-                    0xff3b82f6,
-                    0x2e3b82f6);
+                    c, label, x, baseline, size, h, 0xffffffff, 0xff93d8ff, 0xff3b82f6, 0x2e3b82f6);
             nextX = x + mainPaint.measureText(label);
         }
         if (!channelLayout.isEmpty()) {
@@ -659,16 +641,7 @@ final class TvSpecBadgeView extends View {
         Paint.FontMetrics fm = mainPaint.getFontMetrics();
         float baseline = cy - (fm.ascent + fm.descent) * 0.5f;
         drawSculptedText(
-                c,
-                label,
-                x,
-                baseline,
-                size,
-                h,
-                0xffffffff,
-                0xff99f6e4,
-                0xff2dd4bf,
-                0x2814b8a6);
+                c, label, x, baseline, size, h, 0xffffffff, 0xff99f6e4, 0xff2dd4bf, 0x2814b8a6);
         float nextX = x + mainPaint.measureText(label);
         if (!channelLayout.isEmpty()) {
             drawSurroundConstellation(c, nextX + u * 6.5f, cy, h, channelLayout);
@@ -689,8 +662,7 @@ final class TvSpecBadgeView extends View {
      * Signature radial surround-speaker dot constellation encircling warm champagne-gold {@code
      * 7.1} / {@code 5.1} / {@code 2.0} channel numerals (directly inspired by UHD Blu-ray HUDs).
      */
-    private void drawSurroundConstellation(
-            Canvas c, float leftX, float cy, int h, String layout) {
+    private void drawSurroundConstellation(Canvas c, float leftX, float cy, int h, String layout) {
         float u = unitPx;
         float radius = u * 11.2f;
         float cx = leftX + radius;
@@ -749,16 +721,7 @@ final class TvSpecBadgeView extends View {
             Paint.FontMetrics fm = mainPaint.getFontMetrics();
             float baseline = cy - (fm.ascent + fm.descent) * 0.5f;
             drawSculptedText(
-                    c,
-                    "HLG",
-                    x,
-                    baseline,
-                    size,
-                    h,
-                    0xffffffff,
-                    0xff7dd3fc,
-                    0xff0284c7,
-                    0x3038bdf8);
+                    c, "HLG", x, baseline, size, h, 0xffffffff, 0xff7dd3fc, 0xff0284c7, 0x3038bdf8);
             float tw = mainPaint.measureText("HLG");
             ringPaint.setStrokeWidth(Math.max(1f, u * 1.0f));
             ringPaint.setColor(0xaa7dd3fc);
@@ -770,16 +733,7 @@ final class TvSpecBadgeView extends View {
         Paint.FontMetrics fm = mainPaint.getFontMetrics();
         float baseline = cy - (fm.ascent + fm.descent) * 0.5f;
         drawSculptedText(
-                c,
-                "HDR",
-                x,
-                baseline,
-                baseSize,
-                h,
-                0xffffffff,
-                0xffbae6fd,
-                0xff38bdf8,
-                0x3038bdf8);
+                c, "HDR", x, baseline, baseSize, h, 0xffffffff, 0xffbae6fd, 0xff38bdf8, 0x3038bdf8);
         float baseW = mainPaint.measureText("HDR");
         String sup = upper.contains("10+") ? "10+" : (upper.contains("10") ? "10" : "");
         float totalW = baseW;
@@ -863,16 +817,7 @@ final class TvSpecBadgeView extends View {
         Paint.FontMetrics fm = mainPaint.getFontMetrics();
         float baseline = cy - (fm.ascent + fm.descent) * 0.5f - u * 0.7f;
         drawSculptedText(
-                c,
-                token,
-                x,
-                baseline,
-                size,
-                h,
-                0xffffffff,
-                0xffc7d2fe,
-                0xff818cf8,
-                0x286366f1);
+                c, token, x, baseline, size, h, 0xffffffff, 0xffc7d2fe, 0xff818cf8, 0x286366f1);
         float tw = mainPaint.measureText(token);
         ringPaint.setStrokeWidth(Math.max(0.9f, u * 0.9f));
         ringPaint.setColor(0x66818cf8);
@@ -990,15 +935,6 @@ final class TvSpecBadgeView extends View {
         Paint.FontMetrics fm = mainPaint.getFontMetrics();
         float baseline = cy - (fm.ascent + fm.descent) * 0.5f;
         drawSculptedText(
-                c,
-                displayText,
-                x,
-                baseline,
-                size,
-                h,
-                0xf4ffffff,
-                0xd8d6dde8,
-                0xb09ca3af,
-                0);
+                c, displayText, x, baseline, size, h, 0xf4ffffff, 0xd8d6dde8, 0xb09ca3af, 0);
     }
 }

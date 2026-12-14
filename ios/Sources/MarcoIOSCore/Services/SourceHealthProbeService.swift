@@ -144,6 +144,13 @@ public enum SiteHealthStatus: Codable, Equatable, Sendable {
         }
     }
 
+    public var requiresManualVerification: Bool {
+        if case .unreachable(let reason) = self {
+            return SourceHealthProbeService.looksLikeVerificationText(reason)
+        }
+        return false
+    }
+
     public var shortBadgeText: String {
         switch self {
         case .healthy(let ms, _):
@@ -154,8 +161,8 @@ public enum SiteHealthStatus: Codable, Equatable, Sendable {
             return "空源"
         case .parseFailed:
             return "解析异常"
-        case .unreachable:
-            return "失效"
+        case .unreachable(let reason):
+            return SourceHealthProbeService.looksLikeVerificationText(reason) ? "需验证" : "失效"
         case .unsupported:
             return "受限"
         }
@@ -334,6 +341,7 @@ public struct DepotHealthProbeProgress: Equatable, Sendable {
 public final class SourceHealthProbeService: @unchecked Sendable {
     public static let defaultSiteConcurrency: Int = 8
     public static let defaultSiteTimeoutSeconds: TimeInterval = 5.5
+    public static let defaultHeavyRuntimeTimeoutSeconds: TimeInterval = 10.0
     public static let defaultSlowThresholdMs: Int = 2200
     public static let defaultDepotConcurrency: Int = 6
     public static let defaultDepotTimeoutSeconds: TimeInterval = 5.0
@@ -353,6 +361,20 @@ public final class SourceHealthProbeService: @unchecked Sendable {
         self.cmsClient = cmsClient
         self.storage = storage
         self.latencyTracker = latencyTracker ?? cmsClient.latencyTracker
+    }
+
+    /// Computes the effective per-site timeout budget for real network probing (`customHandler == nil`).
+    /// Guard-ported and CatPaw sites frequently perform multi-domain failover or local runtime cold-starts,
+    /// so they receive at least `10.0s` to prevent false timeouts on live networks.
+    public static func effectiveProbeTimeout(
+        for site: CmsSite,
+        requestedTimeout: TimeInterval
+    ) -> TimeInterval {
+        let clamped = max(0.2, requestedTimeout)
+        if site.isGuardPortedSource || site.isCatPaw {
+            return max(clamped, defaultHeavyRuntimeTimeoutSeconds)
+        }
+        return clamped
     }
 
     /// Concurrently probes the given `sites` with bounded worker concurrency, streams progress
@@ -392,11 +414,14 @@ public final class SourceHealthProbeService: @unchecked Sendable {
                         guard let site = await coordinator.nextSite() else { return }
                         if Task.isCancelled { return }
 
+                        let effectiveTimeout: TimeInterval
                         let status: SiteHealthStatus
                         if let custom = customHandler {
+                            effectiveTimeout = clampedTimeout
                             status = await custom(site)
                         } else {
-                            status = await self.probeSingleSite(site, timeoutSeconds: clampedTimeout)
+                            effectiveTimeout = Self.effectiveProbeTimeout(for: site, requestedTimeout: clampedTimeout)
+                            status = await self.probeSingleSite(site, timeoutSeconds: effectiveTimeout)
                         }
                         if Task.isCancelled { return }
 
@@ -406,7 +431,7 @@ public final class SourceHealthProbeService: @unchecked Sendable {
                             status: status,
                             checkedAtMs: nowMs
                         )
-                        let recordedMs = Double(status.latencyMs ?? Int(clampedTimeout * 1000.0))
+                        let recordedMs = Double(status.latencyMs ?? Int(effectiveTimeout * 1000.0))
                         self.latencyTracker.record(
                             siteKey: site.key,
                             latencyMs: recordedMs,
@@ -616,7 +641,7 @@ public final class SourceHealthProbeService: @unchecked Sendable {
         return .unreachable(reason: desc.isEmpty ? "无法连接片源或请求超时" : desc)
     }
 
-    private static func looksLikeVerificationText(_ text: String) -> Bool {
+    public static func looksLikeVerificationText(_ text: String) -> Bool {
         let lower = text.lowercased()
         let tokens = [
             "drpy_verification_required",
@@ -656,6 +681,8 @@ public final class SourceHealthProbeService: @unchecked Sendable {
         let startNs = DispatchTime.now().uptimeNanoseconds
         let clientRef = cmsClient
         let storageRef = storage
+        let isHeavyRuntime = site.isGuardPortedSource || site.isCatPaw
+        let secondaryCap: TimeInterval = isHeavyRuntime ? 4.5 : 3.0
 
         do {
             let home = try await Self.withTimeout(
@@ -676,7 +703,7 @@ public final class SourceHealthProbeService: @unchecked Sendable {
             if !home.categories.isEmpty || site.searchable {
                 var secondaryError: Error?
                 let elapsedSec = Double(elapsedMs) / 1000.0
-                let searchBudget = min(3.0, max(0.8, timeoutSeconds - elapsedSec))
+                let searchBudget = min(secondaryCap, max(0.8, timeoutSeconds - elapsedSec))
 
                 if site.searchable {
                     do {
@@ -701,7 +728,7 @@ public final class SourceHealthProbeService: @unchecked Sendable {
 
                 if let firstCategory = home.categories.first {
                     let afterSearchSec = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000_000.0
-                    let categoryBudget = min(3.0, max(0.8, timeoutSeconds - afterSearchSec))
+                    let categoryBudget = min(secondaryCap, max(0.8, timeoutSeconds - afterSearchSec))
                     do {
                         let catListing = try await Self.withTimeout(
                             seconds: categoryBudget,

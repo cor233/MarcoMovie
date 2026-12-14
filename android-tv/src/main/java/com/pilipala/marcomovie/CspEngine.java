@@ -197,6 +197,7 @@ public final class CspEngine implements SourceEngine {
     final Spider spider;
     final Object pluginLock;
     public final String pluginSha256;
+    final boolean verifiedPanAccountStore;
     private volatile boolean homeWarmed = false;
 
     public CspEngine(Application application, Cms.Config config, Cms.Site selected)
@@ -205,25 +206,18 @@ public final class CspEngine implements SourceEngine {
         site = selected;
         if (!eligible(selected)) throw new IOException("此来源不是实验 CSP JAR 接口支持的 csp_ 站点");
         try {
-            String primaryJar =
-                    selected.jar != null && !selected.jar.trim().isEmpty()
-                            ? selected.jar
-                            : config.spider;
+            String primaryJar = selected.primaryJar(config);
+            String ownerDefault = selected.defaultJar(config);
             String requestedJar = primaryJar;
             File artifact;
             try {
                 artifact = obtain(application, primaryJar);
             } catch (Exception firstError) {
-                if (selected.jar != null
-                        && !selected.jar.trim().isEmpty()
-                        && config.spider != null
-                        && !config.spider.trim().isEmpty()
-                        && !selected.jar.equals(config.spider)) {
-                    artifact = obtain(application, config.spider);
-                    primaryJar = config.spider;
-                } else {
+                if (ownerDefault.isEmpty() || ownerDefault.equals(primaryJar)) {
                     throw firstError;
                 }
+                artifact = obtain(application, ownerDefault);
+                primaryJar = ownerDefault;
             }
             String resolvedSha = verifiedShaForFile(artifact);
             if (resolvedSha == null) resolvedSha = digest(artifact, "SHA-256");
@@ -247,7 +241,8 @@ public final class CspEngine implements SourceEngine {
             ClassLoader previous = caller.getContextClassLoader();
             caller.setContextClassLoader(loader);
             try {
-                Object candidate = loader.loadClass(className).getDeclaredConstructor().newInstance();
+                Object candidate =
+                        loader.loadClass(className).getDeclaredConstructor().newInstance();
                 if (!(candidate instanceof Spider)) throw new IOException("插件父接口与当前宿主不兼容");
                 spider = (Spider) candidate;
                 spider.siteKey = site.key == null ? "" : site.key;
@@ -257,15 +252,26 @@ public final class CspEngine implements SourceEngine {
                     } catch (Throwable ignored) {
                     }
                     boolean usingRequestedJar = primaryJar.equals(requestedJar);
-                    Object ext = usingRequestedJar ? NetdiskCookieSync.approvedExt(app, config, site) : site.ext;
+                    Object ext =
+                            usingRequestedJar
+                                    ? NetdiskCookieSync.approvedExt(app, config, site)
+                                    : site.ext;
+                    verifiedPanAccountStore =
+                            usingRequestedJar
+                                    && "767edff08eb9cd63c69e3a82059cd5b4cbed082d5aa377370c9f857fe00de6dd"
+                                            .equals(pluginSha256);
                     // This Pan implementation fetches each provider field as a URL during init.
-                    if (usingRequestedJar && "767edff08eb9cd63c69e3a82059cd5b4cbed082d5aa377370c9f857fe00de6dd"
-                            .equals(pluginSha256)) {
-                        for (Class<?> parent = candidate.getClass(); parent != null;
+                    if (verifiedPanAccountStore) {
+                        for (Class<?> parent = candidate.getClass();
+                                parent != null;
                                 parent = parent.getSuperclass()) {
                             if ("com.github.catvod.spider.Pan".equals(parent.getName())) {
-                                ext = NetdiskCookieSync.panFileExt(app, site.ext,
-                                        NetdiskCookieSync.approvedCredentials(app, config, site));
+                                ext =
+                                        NetdiskCookieSync.panFileExt(
+                                                app,
+                                                site.ext,
+                                                NetdiskCookieSync.approvedCredentials(
+                                                        app, config, site));
                                 break;
                             }
                         }
@@ -353,8 +359,9 @@ public final class CspEngine implements SourceEngine {
             // Single-site JARs can implement only Spider.init(Context, String).
             java.lang.reflect.Method bootstrap = null;
             try {
-                bootstrap = loader.loadClass("com.github.catvod.spider.Init")
-                        .getMethod("init", Context.class);
+                bootstrap =
+                        loader.loadClass("com.github.catvod.spider.Init")
+                                .getMethod("init", Context.class);
             } catch (ClassNotFoundException | NoSuchMethodException optionalBootstrapMissing) {
                 // The selected spider still has to load and initialize successfully.
             }
@@ -1285,6 +1292,13 @@ public final class CspEngine implements SourceEngine {
         return call("category", () -> spider.categoryContent(id, "" + page, true, values));
     }
 
+    private String requestSpiderDetail(String id) throws Exception {
+        // Some JARs consume or rewrite this list while resolving folders and detail actions.
+        ArrayList<String> ids = new ArrayList<>(1);
+        ids.add(id);
+        return spider.detailContent(ids);
+    }
+
     public String detail(String id) throws Exception {
         return call(
                 "detail",
@@ -1295,7 +1309,7 @@ public final class CspEngine implements SourceEngine {
                     }
                     initPluginProxy(spiderLoader);
                     try {
-                        return spider.detailContent(Collections.singletonList(id));
+                        return requestSpiderDetail(id);
                     } catch (Throwable t) {
                         Throwable cause = unwrap(t);
                         if (SourceController.isConfigOrNetdiskSite(site)
@@ -1329,11 +1343,22 @@ public final class CspEngine implements SourceEngine {
                     if (page <= 1) {
                         boolean signatureUnsupported = false;
                         try {
-                            if (requireResponse && spider.getClass().getMethod("searchContent", String.class,
-                                    boolean.class).getDeclaringClass() == Spider.class) {
-                                if (spider.getClass().getMethod("searchContent", String.class, boolean.class,
-                                        String.class).getDeclaringClass() == Spider.class)
-                                    throw new IOException("插件未提供搜索接口");
+                            if (requireResponse
+                                    && spider.getClass()
+                                                    .getMethod(
+                                                            "searchContent",
+                                                            String.class,
+                                                            boolean.class)
+                                                    .getDeclaringClass()
+                                            == Spider.class) {
+                                if (spider.getClass()
+                                                .getMethod(
+                                                        "searchContent",
+                                                        String.class,
+                                                        boolean.class,
+                                                        String.class)
+                                                .getDeclaringClass()
+                                        == Spider.class) throw new IOException("插件未提供搜索接口");
                                 signatureUnsupported = true;
                             } else raw = spider.searchContent(keyword, false);
                         } catch (NoSuchMethodError
@@ -1389,70 +1414,87 @@ public final class CspEngine implements SourceEngine {
                         activeProxyLoader = (DexClassLoader) spiderLoader;
                     }
                     initPluginProxy(spiderLoader);
-                    Throwable lastError = null;
-                    String raw = null;
-                    for (int attempt = 0; attempt < 2; attempt++) {
-                        try {
-                            raw = spider.playerContent(flag, id, Collections.emptyList());
-                            if (raw != null && !raw.trim().isEmpty()) {
-                                break;
-                            }
-                        } catch (Throwable t) {
-                            lastError = unwrap(t);
-                            if (attempt == 0) {
-                                try {
-                                    Thread.sleep(150);
-                                } catch (InterruptedException ie) {
-                                    Thread.currentThread().interrupt();
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if (raw != null) {
-                        String trimmed = raw.trim();
-                        if (!trimmed.isEmpty()) {
-                            if (trimmed.startsWith("{")) {
-                                String sub = consumeRecentPluginSubtitle(25000L);
-                                if (!sub.isEmpty()) {
-                                    try {
-                                        JSONObject jo = new JSONObject(trimmed);
-                                        if (!jo.has("subs") && !jo.has("subtitles")) {
-                                            jo.put(
-                                                    "subs",
-                                                    new JSONArray()
-                                                            .put(
-                                                                    new JSONObject()
-                                                                            .put("name", "插件外挂字幕")
-                                                                            .put("url", sub)));
-                                            return jo.toString();
-                                        }
-                                    } catch (Throwable ignored) {
-                                    }
-                                }
-                                return trimmed;
-                            }
-                            if (Cms.isHttp(trimmed)
-                                    || Cms.isMedia(trimmed)
-                                    || trimmed.startsWith("magnet:?")) {
-                                return new JSONObject()
-                                        .put("url", trimmed)
-                                        .put("parse", 0)
-                                        .toString();
-                            }
-                        }
-                    }
-                    String fallbackId = id == null ? "" : id.trim();
-                    if (!fallbackId.isEmpty()
-                            && (Cms.isMedia(fallbackId) || fallbackId.startsWith("magnet:?"))) {
-                        return new JSONObject().put("url", fallbackId).put("parse", 0).toString();
-                    }
-                    if (lastError != null) {
-                        if (lastError instanceof Exception) throw (Exception) lastError;
-                        throw new IOException(lastError);
-                    }
-                    return new JSONObject().put("url", "").put("parse", 0).toString();
+                    return resolveSpiderPlayer(spider, flag, id);
                 });
+    }
+
+    static String resolveSpiderPlayer(Spider spider, String flag, String id) throws Exception {
+        Throwable lastError = null;
+        String raw = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                raw = spider.playerContent(flag, id, Collections.emptyList());
+                if (raw != null && !raw.trim().isEmpty()) break;
+            } catch (Throwable t) {
+                lastError = unwrap(t);
+                if (PlaybackFailure.requiresNetdiskLogin(lastError.getMessage())) {
+                    return loginRequiredPlayerResult();
+                }
+                if (attempt == 0) {
+                    try {
+                        Thread.sleep(150);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw ie;
+                    }
+                }
+            }
+        }
+        String value = raw == null ? "" : raw.trim();
+        if (value.startsWith("{")) {
+            String sub = consumeRecentPluginSubtitle(25000L);
+            if (sub.isEmpty()) return value;
+            JSONObject result = new JSONObject(value);
+            if (!result.has("subs") && !result.has("subtitles")) {
+                result.put(
+                        "subs",
+                        new JSONArray()
+                                .put(new JSONObject().put("name", "插件外挂字幕").put("url", sub)));
+            }
+            return result.toString();
+        }
+        return unstructuredPlayerResult(value, id, lastError);
+    }
+
+    private static String loginRequiredPlayerResult() throws JSONException {
+        return new JSONObject()
+                .put("url", "")
+                .put("parse", 0)
+                .put("msg", "来源提示需要登录，请检查对应账号的登录状态")
+                .toString();
+    }
+
+    private static String unstructuredPlayerResult(String value, String id, Throwable lastError)
+            throws Exception {
+        if (value.isEmpty()) {
+            if (lastError instanceof Exception) throw (Exception) lastError;
+            if (lastError != null) throw new IOException(lastError);
+            // Some direct-link spiders implement playerContent as a no-op.
+            value = id == null ? "" : id.trim();
+        } else if (!Cms.isMedia(value) && !value.startsWith("magnet:?")) {
+            String message = "来源未返回有效的播放地址";
+            if (value.length() <= 200
+                    && !value.startsWith("<")
+                    && !value.startsWith("[")
+                    && !value.startsWith("{")
+                    && !value.contains("\n")
+                    && !value.contains("\r")
+                    && !"null".equals(value)
+                    && !"false".equals(value)) {
+                if (PlaybackFailure.requiresNetdiskLogin(value)) return loginRequiredPlayerResult();
+                message = CrashReportStore.sanitize(value);
+            }
+            return new JSONObject().put("url", "").put("parse", 0).put("msg", message).toString();
+        }
+        if (Cms.isNetdiskSharePage(value)) {
+            return new JSONObject()
+                    .put("url", "")
+                    .put("parse", 0)
+                    .put("msg", "来源返回了网盘分享页，请重试或切换线路")
+                    .toString();
+        }
+        boolean direct = Cms.isMedia(value) || value.startsWith("magnet:?");
+        return new JSONObject().put("url", direct ? value : "").put("parse", 0).toString();
     }
 
     public String action(String value) throws Exception {
@@ -1520,7 +1562,7 @@ public final class CspEngine implements SourceEngine {
             try {
                 syncAllPluginActivities(MainActivity.activeActivity);
                 ensureConfigHomeWarmed();
-                String res = spider.detailContent(Collections.singletonList(id));
+                String res = requestSpiderDetail(id);
                 diagnostic("detail_action_ok", site.api, null);
                 return res == null ? "" : res;
             } catch (Throwable error) {
@@ -1629,6 +1671,32 @@ public final class CspEngine implements SourceEngine {
         if (!expectedMd5.isEmpty() && !expectedMd5.equals(actualMd5)) return false;
         VERIFIED_CACHE.put(sha, new VerifiedArtifact(cached, actualSha, actualMd5));
         return true;
+    }
+
+    /** Routing hint only. The selector is written after verification in obtain(); loading still verifies the JAR. */
+    static String selectedContentId(File filesDir, String declaration) {
+        try {
+            String address = declaration.split("(?i);md5;", 2)[0];
+            if (address.startsWith("file:")) {
+                File local = new File(URI.create(address)).getCanonicalFile();
+                return local.getPath().startsWith(filesDir.getCanonicalPath() + File.separator)
+                        ? verifiedShaForFile(local)
+                        : null;
+            }
+            if (!Cms.isHttp(address)) return null;
+            File folder = new File(filesDir, "csp");
+            File choice =
+                    new File(folder, "selection-" + hex(declaration.getBytes("UTF-8")) + ".txt");
+            if (!choice.isFile() || choice.length() != 64) return null;
+            try (InputStream input = new FileInputStream(choice)) {
+                String id = Cms.read(input, 64);
+                return id.matches("[0-9a-f]{64}") && new File(folder, id + ".jar").isFile()
+                        ? id
+                        : null;
+            }
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     static File obtain(Context app, String declaration) throws Exception {

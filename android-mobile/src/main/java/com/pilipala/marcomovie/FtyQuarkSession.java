@@ -40,13 +40,11 @@ final class FtyQuarkSession {
 
     static void restore(
             Context context, String scope, Cms.Site site, Object spider, File jar, String sha) {
-        if (!site.api.toLowerCase(java.util.Locale.ROOT).endsWith("guard"))
-            return;
+        if (!site.api.toLowerCase(java.util.Locale.ROOT).endsWith("guard")) return;
         // The credential grant is per imported source. Never infer consent from the adapter name.
         MainActivity activity = MainActivity.activeActivity;
         if (activity == null || activity.privateMode) return;
-        String cookie =
-                NetdiskCookieSync.authorizedSiteAccounts(context, scope).get("quark");
+        String cookie = NetdiskCookieSync.authorizedSiteAccounts(context, scope).get("quark");
         if (cookie == null || cookie.isEmpty()) {
             AppLog.i("CloudPlayback", "FTY Quark source has no shared session");
             return;
@@ -73,15 +71,22 @@ final class FtyQuarkSession {
                 binding = BINDINGS.get(cloud);
             }
             if (binding == null) {
-                File contract = loader == spider.getClass().getClassLoader()
-                        ? jar : delegateFile(context, loader);
+                File contract =
+                        loader == spider.getClass().getClassLoader()
+                                ? jar
+                                : delegateFile(context, loader);
                 binding = contract == null ? null : find(contract);
                 if (binding == null && loader != spider.getClass().getClassLoader())
                     binding = packagedBinding(jar);
                 if (binding == null) {
-                    AppLog.i("CloudPlayback", "FTY Quark layout unavailable; plugin="
-                            + sha.substring(0, 12) + " file=" + (contract != null)
-                            + " ticket=" + !ticket.isEmpty());
+                    AppLog.i(
+                            "CloudPlayback",
+                            "FTY Quark layout unavailable; plugin="
+                                    + sha.substring(0, 12)
+                                    + " file="
+                                    + (contract != null)
+                                    + " ticket="
+                                    + !ticket.isEmpty());
                     return;
                 }
                 synchronized (BINDINGS) {
@@ -133,8 +138,8 @@ final class FtyQuarkSession {
                 byte b = payload[i];
                 if (b == 1 || b == 2 || b == 5 || b == 6) payload[i] ^= 7;
             }
-            try (java.util.zip.ZipInputStream in = new java.util.zip.ZipInputStream(
-                    new java.io.ByteArrayInputStream(payload))) {
+            try (java.util.zip.ZipInputStream in =
+                    new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(payload))) {
                 ZipEntry dex = in.getNextEntry();
                 if (dex == null || !"classes.dex".equals(dex.getName())) return null;
                 byte[] header = new byte[112];
@@ -142,7 +147,8 @@ final class FtyQuarkSession {
                 int size = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN).getInt(32);
                 if (size < header.length || size > MAX_DEX_BYTES) return null;
                 byte[] bytes = java.util.Arrays.copyOf(header, size);
-                new java.io.DataInputStream(in).readFully(bytes, header.length, size - header.length);
+                new java.io.DataInputStream(in)
+                        .readFully(bytes, header.length, size - header.length);
                 if (in.read() != -1) return null;
                 return findBinding(java.util.Collections.singletonList(new Dex(bytes)));
             }

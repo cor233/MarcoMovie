@@ -64,7 +64,7 @@ public final class VpxLibrary {
   /** Returns the version of the underlying library if available, or null otherwise. */
   @Nullable
   public static String getVersion() {
-    return isAvailable() ? vpxGetVersion() : null;
+    return isAvailable() ? vpxGetVersionMedia3() : null;
   }
 
   /**
@@ -73,7 +73,7 @@ public final class VpxLibrary {
    */
   @Nullable
   public static String getBuildConfig() {
-    return isAvailable() ? vpxGetBuildConfig() : null;
+    return isAvailable() ? vpxGetBuildConfigMedia3() : null;
   }
 
   /** Returns true if the underlying libvpx library supports high bit depth. */
@@ -89,9 +89,13 @@ public final class VpxLibrary {
         || (cryptoType != C.CRYPTO_TYPE_UNSUPPORTED && cryptoType == VpxLibrary.cryptoType);
   }
 
-  private static native String vpxGetVersion();
+  private static native String vpxGetVersionMedia3();
 
-  private static native String vpxGetBuildConfig();
+  private static native String vpxGetBuildConfigMedia3();
 
-  public static native boolean vpxIsSecureDecodeSupported();
+  public static boolean vpxIsSecureDecodeSupported() {
+    return vpxIsSecureDecodeSupportedMedia3();
+  }
+
+  private static native boolean vpxIsSecureDecodeSupportedMedia3();
 }

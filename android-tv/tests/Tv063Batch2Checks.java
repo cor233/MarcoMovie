@@ -228,15 +228,45 @@ public final class Tv063Batch2Checks {
                         && HomeDock.wrapHorizontalIndex(3, 9, false) == 4,
                 "Item4 middle top-nav steps move cleanly left and right");
 
+        HomeDock.HorizontalPress press = new HomeDock.HorizontalPress();
+        int index = press.target(4, 9, false, 0, 500L, 500L);
+        check(index == 5, "A fresh press steps immediately");
+        int moves = 0;
+        int earliestMoveMs = Integer.MAX_VALUE;
+        for (int i = 1; i <= 120; i++) {
+            int next = press.target(index, 9, false, i, 500L, 500L + i * 16L);
+            if (next != index) {
+                moves++;
+                earliestMoveMs = Math.min(earliestMoveMs, i * 16);
+            }
+            index = next;
+        }
+        check(earliestMoveMs >= 200, "Rapid repeats are absorbed before the repeat interval");
+        check(index == 8 && moves == 3, "Held RIGHT stops at the last item without wrapping");
+        check(
+                press.target(8, 9, false, 0, 2500L, 2500L) == 0,
+                "A new RIGHT press at the boundary can still wrap");
+        check(
+                press.target(3, 9, true, 0, 2510L, 2510L) == 2
+                        && press.target(2, 9, true, 1, 2510L, 2750L) == 1
+                        && press.target(1, 9, true, 2, 2510L, 3000L) == 0
+                        && press.target(0, 9, true, 3, 2510L, 3250L) == 0,
+                "Held LEFT stops at the first item and reversing direction responds immediately");
+        check(
+                press.target(2, 9, false, 120, 500L, 3500L) == 2,
+                "A delayed repeat from an older press cannot move the current focus");
+
         String dockSrc =
                 readSrc("android-tv/src/main/java/com/pilipala/marcomovie/HomeDock.java")
-                        .replaceAll("\\s+", " ");
+                        .replaceAll("\\s+", "");
         check(
-                dockSrc.contains("wrapHorizontalIndex(i, items.length, true)")
-                                && dockSrc.contains("wrapHorizontalIndex(i, items.length, false)")
-                                && dockSrc.contains("wrapHorizontalIndex( index, items.length")
-                        || dockSrc.contains("wrapHorizontalIndex(index, items.length"),
-                "Item4 HomeDock wires infinite circular wrap in both D-pad key handler and nextFocusIds");
+                dockSrc.contains("wrapHorizontalIndex(i,items.length,true)")
+                        && dockSrc.contains("wrapHorizontalIndex(i,items.length,false)")
+                        && dockSrc.contains(
+                                "horizontalPress.target(index,items.length,key==KeyEvent.KEYCODE_DPAD_LEFT,"
+                                        + "event.getRepeatCount(),event.getDownTime(),android.os.SystemClock.uptimeMillis())")
+                        && dockSrc.contains("if(next!=index)items[next].requestFocus()"),
+                "HomeDock routes repeated horizontal keys through the bounded repeat handler");
     }
 
     private static void checkItem5CustomNavAndLanQrServer() throws Exception {

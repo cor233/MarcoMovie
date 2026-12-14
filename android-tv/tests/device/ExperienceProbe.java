@@ -125,6 +125,105 @@ public final class ExperienceProbe extends Instrumentation {
         return new JSONObject().put("list", list).toString();
     }
 
+    void checkCardRecovery(SharedPreferences fixture) throws Exception {
+        final String title = "卡片匹配样本第二季";
+        final String oldTitle = title + "【4K】";
+        final String media = args.getString("media");
+        final AtomicInteger preferredMisses = new AtomicInteger();
+        final AtomicInteger cleanedRequests = new AtomicInteger();
+        final AtomicInteger wrongEpisodeDetails = new AtomicInteger();
+        final AtomicInteger rightEpisodeDetails = new AtomicInteger();
+        final CountDownLatch lateSourceStarted = new CountDownLatch(1);
+        final CountDownLatch allowLateSource = new CountDownLatch(1);
+        runOnMainSync(() -> {
+            a.prefs = fixture;
+            if (a.startupIntro != null) a.startupIntro.cancel();
+            a.back.clear();
+            Cms.Config config = new Cms.Config();
+            config.raw = "{}";
+            for (int i = 0; i < 20; i++) {
+                final int index = i;
+                Cms.Site site = new Cms.Site();
+                site.key = "experience-card-" + i;
+                site.name = "卡片测试源 " + i;
+                site.type = 1;
+                site.api = "https://fixture.test/card/" + i;
+                site.searchable = true;
+                config.sites.add(site);
+                a.engines.put(site.key, new SourceEngine() {
+                    public String home() { return "{\"list\":[]}"; }
+                    public String category(String id, int page) { return home(); }
+                    public boolean requiresExternalRuntime() { return false; }
+
+                    public String search(String query, int page) throws Exception {
+                        if (index < 16 && oldTitle.equals(query)) preferredMisses.incrementAndGet();
+                        if (!title.equals(query) || index != 19) return home();
+                        cleanedRequests.incrementAndGet();
+                        lateSourceStarted.countDown();
+                        if (!allowLateSource.await(7, TimeUnit.SECONDS)) return home();
+                        return new JSONObject().put("list", new JSONArray()
+                                .put(new JSONObject().put("vod_id", "wrong").put("vod_name", title))
+                                .put(new JSONObject().put("vod_id", "right").put("vod_name", title))
+                                .put(new JSONObject().put("vod_id", "remake")
+                                        .put("vod_name", "卡片匹配样本第三季")))
+                                .toString();
+                    }
+
+                    public String detail(String id) throws Exception {
+                        if ("wrong".equals(id)) wrongEpisodeDetails.incrementAndGet();
+                        if ("right".equals(id)) rightEpisodeDetails.incrementAndGet();
+                        String episode = "wrong".equals(id) ? "S03E05" : "第5集";
+                        return new JSONObject().put("list", new JSONArray().put(
+                                new JSONObject().put("vod_id", id).put("vod_name", title)
+                                        .put("vod_play_from", "备用线路")
+                                        .put("vod_play_url", episode + "$" + media))).toString();
+                    }
+                });
+            }
+            a.config = config;
+            Cms.Video curated = new Cms.Video();
+            curated.title = oldTitle;
+            TvDetailHost.openCurated(a, curated);
+        });
+        try {
+            check("recommendation_reaches_source_after_first_16",
+                    lateSourceStarted.await(12, TimeUnit.SECONDS) && preferredMisses.get() == 16);
+            check("recommendation_keeps_pending_state",
+                    ui(() -> tag("detail-play") instanceof TextView
+                            && !((TextView) tag("detail-play")).getText().toString()
+                                    .contains("暂未匹配")));
+        } finally {
+            allowLateSource.countDown();
+        }
+        await(() -> tag("detail-play") != null && tag("detail-play").isEnabled(), 10000);
+        check("recommendation_binds_from_clean_title", cleanedRequests.get() == 1);
+
+        WatchHistory.Entry bookmark = new WatchHistory.Entry();
+        bookmark.site = "experience-card-missing";
+        bookmark.id = "old-id";
+        bookmark.title = oldTitle;
+        bookmark.poster = "";
+        bookmark.line = "旧线路";
+        bookmark.episode = "S02E05";
+        bookmark.index = 4;
+        bookmark.position = 3000;
+        bookmark.duration = 60000;
+        bookmark.updated = System.currentTimeMillis();
+        fixture.edit().putString("watch_history", WatchHistory.upsert("[]", bookmark)).commit();
+        runOnMainSync(() -> a.resumeHistory(bookmark));
+        await(() -> a.prepared && a.current.player, 18000);
+        check("history_recovers_late_source_and_correct_episode",
+                ui(() -> a.playingBookmark != null
+                        && "experience-card-19".equals(a.playingBookmark.site)
+                        && "right".equals(a.playingBookmark.id)
+                        && "第5集".equals(a.activeEpisode.name)));
+        check("history_retries_another_candidate_at_same_source",
+                cleanedRequests.get() == 2 && wrongEpisodeDetails.get() >= 1
+                        && rightEpisodeDetails.get() >= 1);
+        await(() -> a.player.getCurrentPosition() >= 2800, 5000);
+        check("history_preserves_position", ui(() -> a.player.getCurrentPosition() >= 2800));
+    }
+
     @Override
     public void onStart() {
         SharedPreferences original = null;
@@ -143,6 +242,11 @@ public final class ExperienceProbe extends Instrumentation {
                     .putBoolean("startup_animation", false)
                     .putInt("search_threads", 6)
                     .commit();
+            if (args.getBoolean("cardMatch") || "true".equals(args.getString("cardMatch"))) {
+                checkCardRecovery(fixture);
+                report.put("passed", true);
+                return;
+            }
             final Cms.Site[] first = {null};
             runOnMainSync(
                     () -> {
@@ -562,10 +666,10 @@ public final class ExperienceProbe extends Instrumentation {
                             a.open(new MainActivity.Screen(a::home), false);
                         });
             }
+            Bundle result = new Bundle();
+            result.putString("result", report.toString());
+            sendStatus(0, result);
+            finish(Activity.RESULT_OK, new Bundle());
         }
-        Bundle result = new Bundle();
-        result.putString("result", report.toString());
-        sendStatus(0, result);
-        finish(Activity.RESULT_OK, new Bundle());
     }
 }

@@ -135,6 +135,7 @@ public final class Cms {
     }
 
     public static final class Site {
+        static final String OWNER_SPIDER_FIELD = "_marco_owner_spider";
         public static final String STATUS_OK = "ok";
         public static final String STATUS_NEEDS_JAR = "needs-jar";
         public static final String STATUS_UNSUPPORTED_TYPE = "unsupported-type";
@@ -145,6 +146,8 @@ public final class Cms {
         public static final int MAX_EXT_SIZE = 128 * 1024;
 
         public String key = "", name = "", api = "", playUrl = "", jar = "";
+        // null for standalone configurations. An empty value for a merged site forbids a fallback.
+        private String ownerSpider;
         public String originalKey = "", originalApi = "", group = "默认分组";
         public int type;
         public final Map<String, String> headers = new LinkedHashMap<>();
@@ -152,6 +155,15 @@ public final class Cms {
         public boolean searchable = true;
         public Object ext;
         public boolean extTooLarge;
+
+        String defaultJar(Config config) {
+            if (ownerSpider != null) return ownerSpider;
+            return config == null || config.spider == null ? "" : config.spider;
+        }
+
+        String primaryJar(Config config) {
+            return jar == null || jar.trim().isEmpty() ? defaultJar(config) : jar;
+        }
 
         public String siteId() {
             return originalKey != null && !originalKey.isEmpty() ? originalKey : key;
@@ -329,9 +341,14 @@ public final class Cms {
                 action,
                 tag,
                 doubanScore = "",
-                doubanId = "";
+                doubanId = "",
+                tmdbSeriesId = "",
+                tvmazeSeriesId = "",
+                imdbSeriesId = "",
+                tvdbSeriesId = "";
         public final List<String> aliases = new ArrayList<>();
         public final List<Line> lines = new ArrayList<>();
+        boolean hasPendingLinkNotice;
     }
 
     public static double parseValidDoubanScore(String raw) {
@@ -359,6 +376,8 @@ public final class Cms {
         public String name, url;
         public final Map<String, String> headers = new LinkedHashMap<>();
         public JSONObject media = new JSONObject();
+        // Only set for an object attached to this exact source episode.
+        public JSONObject details;
     }
 
     public static final class Listing {
@@ -460,6 +479,95 @@ public final class Cms {
                 || lower.startsWith("content://");
     }
 
+    /** Recognize the public share viewer, without classifying downloads on the same provider. */
+    public static boolean isNetdiskSharePage(String value) {
+        if (value == null) return false;
+        String address = value.trim();
+        int pipe = address.indexOf('|');
+        if (pipe >= 0) address = address.substring(0, pipe);
+        java.util.regex.Matcher header = INLINE_PLAY_HEADER.matcher(address);
+        if (header.find()) address = address.substring(0, header.start());
+        try {
+            URI uri = new URI(address.trim());
+            String scheme = uri.getScheme(), host = uri.getHost(), path = uri.getRawPath();
+            if (host == null
+                    || path == null
+                    || !("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme))) {
+                return false;
+            }
+            host = host.toLowerCase(Locale.ROOT);
+            if (host.endsWith(".")) host = host.substring(0, host.length() - 1);
+            switch (host) {
+                case "pan.baidu.com":
+                case "yun.baidu.com":
+                    if (path.equals("/share/init")
+                            || path.equals("/wap/init")
+                            || path.equals("/share/link")
+                            || path.equals("/wap/link")) {
+                        return hasShareQueryValue(uri, "surl")
+                                || hasShareQueryValue(uri, "shareid");
+                    }
+                    return SHARE_PATH.matcher(path).matches();
+                case "cloud.189.cn":
+                    return path.matches("/t/[A-Za-z0-9_-]+/?")
+                            || (path.equals("/web/share") && hasShareQueryValue(uri, "code"));
+                case "caiyun.139.com":
+                case "yun.139.com":
+                    return path.matches("/w/i/[A-Za-z0-9_-]+/?")
+                            || (path.equals("/m/i")
+                                    && uri.getRawQuery() != null
+                                    && uri.getRawQuery().matches("[A-Za-z0-9_-]+(?:&.*)?"));
+                case "alipan.com":
+                case "www.alipan.com":
+                case "aliyundrive.com":
+                case "www.aliyundrive.com":
+                    return SHARE_PATH.matcher(path).matches()
+                            || path.matches("/s/[A-Za-z0-9_-]+/folder/[A-Za-z0-9_-]+/?");
+                case "123pan.com":
+                case "www.123pan.com":
+                case "123pan.cn":
+                case "www.123pan.cn":
+                case "123684.com":
+                case "www.123684.com":
+                case "123865.com":
+                case "www.123865.com":
+                case "123912.com":
+                case "www.123912.com":
+                case "123592.com":
+                case "www.123592.com":
+                    return path.matches("/s/[A-Za-z0-9_-]+(?:\\.html)?/?");
+                case "pan.quark.cn":
+                case "drive.uc.cn":
+                case "fast.uc.cn":
+                case "pan.xunlei.com":
+                case "115.com":
+                case "115cdn.com":
+                case "anxia.com":
+                case "mypikpak.com":
+                    return SHARE_PATH.matcher(path).matches();
+                default:
+                    return false;
+            }
+        } catch (URISyntaxException invalid) {
+            return false;
+        }
+    }
+
+    private static final java.util.regex.Pattern SHARE_PATH =
+            java.util.regex.Pattern.compile("/s/[A-Za-z0-9_-]+/?");
+    private static final java.util.regex.Pattern INLINE_PLAY_HEADER =
+            java.util.regex.Pattern.compile(
+                    "@(?i:Referer|User-Agent|Cookie|Origin|Authorization)=");
+
+    private static boolean hasShareQueryValue(URI uri, String key) {
+        String query = uri.getRawQuery();
+        if (query == null) return false;
+        for (String pair : query.split("&")) {
+            if (pair.startsWith(key + "=") && pair.length() > key.length() + 1) return true;
+        }
+        return false;
+    }
+
     public static boolean isDirectStreamUrl(String value) {
         if (value == null || value.isEmpty()) return false;
         String lower = value.trim().toLowerCase(Locale.ROOT);
@@ -485,6 +593,7 @@ public final class Cms {
         if (!isHttp(value)) return false;
         String path = value.split("[?#]", 2)[0].toLowerCase(Locale.ROOT);
         return path.endsWith(".m3u8")
+                || path.endsWith(".iso")
                 || path.endsWith(".mp4")
                 || path.endsWith(".flv")
                 || path.endsWith(".mkv")
@@ -642,10 +751,10 @@ public final class Cms {
                 origin != null && origin.trim().regionMatches(true, 0, "clan://", 0, 7)
                         ? normalizeClanUri(origin)
                         : origin;
-        if (isHttp(target)
-                || target.isEmpty()
+        if (target.isEmpty()
                 || target.startsWith("file://")
                 || target.startsWith("csp_")
+                || isHttp(target)
                 || effectiveOrigin == null
                 || (!isHttp(effectiveOrigin) && !effectiveOrigin.startsWith("file://")))
             return target;
@@ -912,8 +1021,9 @@ public final class Cms {
 
     public static boolean isHtml(String s) {
         if (s == null) return false;
-        String t = s.replaceFirst("^\\uFEFF", "").trim().toLowerCase(Locale.ROOT);
-        return t.startsWith("<!doctype") || t.startsWith("<html");
+        String t = (s.startsWith("\uFEFF") ? s.substring(1) : s).trim();
+        return t.regionMatches(true, 0, "<!doctype", 0, 9)
+                || t.regionMatches(true, 0, "<html", 0, 5);
     }
 
     static boolean isScriptOrJarApi(String api) {
@@ -960,8 +1070,22 @@ public final class Cms {
         return bytes;
     }
 
+    private static boolean configExceedsLimit(String text) {
+        // Every UTF-16 code unit expands to at most three UTF-8 bytes.
+        return text == null
+                || text.length() > MAX_JSON
+                || (text.length() > MAX_JSON / 3 && utf8ByteLength(text) > MAX_JSON);
+    }
+
     public static Config parseConfig(String text, String origin) throws Exception {
-        if (text == null || text.length() > MAX_JSON || utf8ByteLength(text) > MAX_JSON) {
+        return parseConfig(text, origin, null);
+    }
+
+    // A merge consumes both the typed config and its decoded source object. Return that same
+    // object for this one call without retaining multi-megabyte arbitrary fields in Cms.Config.
+    static Config parseConfig(String text, String origin, JSONObject[] sourceObject)
+            throws Exception {
+        if (configExceedsLimit(text)) {
             throw new IOException("配置超过 16 MB 限制");
         }
         String trimmed = text.trim().replaceFirst("^\\uFEFF", "");
@@ -1029,7 +1153,8 @@ public final class Cms {
                                 .put("ext", new JSONObject().put("_mm_entrySource", trimmed));
                 return parseConfig(
                         new JSONObject().put("sites", new JSONArray().put(rule)).toString(),
-                        origin);
+                        origin,
+                        sourceObject);
             } else if (looksLikeJsSpider(trimmed, origin)
                     && origin != null
                     && (isHttp(origin) || origin.startsWith("file://"))) {
@@ -1043,7 +1168,7 @@ public final class Cms {
                                 .put("ext", new JSONObject().put("_mm_entrySource", trimmed))
                                 .put("searchable", 1);
                 JSONObject synth = new JSONObject().put("sites", new JSONArray().put(siteObj));
-                return parseConfig(synth.toString(), origin);
+                return parseConfig(synth.toString(), origin, sourceObject);
             } else if (looksLikePySpider(trimmed, origin)) {
                 String title = extractScriptTitle(trimmed, origin, "PY");
                 JSONObject siteObj = new JSONObject();
@@ -1064,12 +1189,13 @@ public final class Cms {
                 }
                 siteObj.put("searchable", 1);
                 JSONObject synth = new JSONObject().put("sites", new JSONArray().put(siteObj));
-                return parseConfig(synth.toString(), origin);
+                return parseConfig(synth.toString(), origin, sourceObject);
             }
         }
         String json = withoutComments(trimmed);
         JSONObject root;
-        if (json.trim().startsWith("[")) {
+        boolean arrayInput = json.trim().startsWith("[");
+        if (arrayInput) {
             JSONArray array = new JSONArray(json);
             if (!isSiteArray(array)) throw new IOException("配置数组需要包含带 api 的来源对象");
             root = new JSONObject().put("sites", array);
@@ -1080,6 +1206,7 @@ public final class Cms {
             String directOrigin = optSafeString(root, Warehouse.ORIGIN, "").trim();
             root = directCmsConfig(root, directOrigin.isEmpty() ? origin : directOrigin);
             text = root.toString();
+            arrayInput = false;
         }
         JSONArray sites = root.optJSONArray("sites");
         if ((sites == null || sites.length() == 0)
@@ -1095,7 +1222,7 @@ public final class Cms {
                             Cms::fetchImport,
                             raw -> new JSONObject(withoutComments(raw)),
                             (raw, base) -> parseConfig(raw, base));
-            return parseConfig(resolved, origin);
+            return parseConfig(resolved, origin, sourceObject);
         }
         if ((sites == null || sites.length() == 0)
                 && root.optJSONArray("lives") != null
@@ -1108,6 +1235,34 @@ public final class Cms {
                             .put("type", 3)
                             .put("api", "csp_LivePlaceholder"));
         }
+        if (sourceObject != null) sourceObject[0] = arrayInput ? null : root;
+        return parseResolvedConfig(root, sites, text, origin, null);
+    }
+
+    /** Canonical JSON produced by the TV subscription merger has already been decoded. */
+    static Config parseMergedConfig(JSONObject root, String origin) throws Exception {
+        return parseMergedConfig(root, origin, null);
+    }
+
+    static Config parseMergedConfig(JSONObject root, String origin, List<Site> decodedRows)
+            throws Exception {
+        String text = root.toString();
+        if (configExceedsLimit(text)) {
+            throw new IOException("配置超过 16 MB 限制");
+        }
+        return parseResolvedConfig(root, root.optJSONArray("sites"), text, origin, decodedRows);
+    }
+
+    private static String resolveConfigJar(String origin, String declaration) {
+        int delimiter = declaration.indexOf(";md5;");
+        if (delimiter < 0) return resolve(origin, declaration);
+        return resolve(origin, declaration.substring(0, delimiter))
+                + declaration.substring(delimiter);
+    }
+
+    private static Config parseResolvedConfig(
+            JSONObject root, JSONArray sites, String text, String origin, List<Site> decodedRows)
+            throws Exception {
         String taggedOrigin = optSafeString(root, Warehouse.ORIGIN, "").trim();
         if (!taggedOrigin.isEmpty()) origin = taggedOrigin;
         if (sites == null || sites.length() == 0) throw new IOException("配置中没有 sites 来源列表");
@@ -1119,13 +1274,7 @@ public final class Cms {
         if (directory != null) out.depots = directory;
         String rawSpider = optSafeString(root, "spider", "").trim();
         if (rawSpider.isEmpty()) rawSpider = optSafeString(root, "jar", "").trim();
-        if (!rawSpider.isEmpty()) {
-            String[] spParts = rawSpider.split(";md5;", 2);
-            out.spider =
-                    resolve(origin, spParts[0]) + (spParts.length == 2 ? ";md5;" + spParts[1] : "");
-        } else {
-            out.spider = "";
-        }
+        out.spider = rawSpider.isEmpty() ? "" : resolveConfigJar(origin, rawSpider);
         JSONArray parses = root.optJSONArray("parses");
         if (parses != null) {
             for (int i = 0; i < Math.min(100, parses.length()); i++) {
@@ -1178,10 +1327,15 @@ public final class Cms {
             }
         }
         Set<String> keys = new HashSet<>();
+        // Merged subscriptions commonly repeat one identical jar on hundreds of consecutive rows.
+        String lastJar = rawSpider;
+        String lastResolvedJar = out.spider;
         for (int i = 0; i < sites.length(); i++) {
             JSONObject j = sites.optJSONObject(i);
             if (j == null) continue;
-            Site s = new Site();
+            Site decoded = decodedRows == null ? null : decodedRows.get(i);
+            Site s = decoded == null ? new Site() : decoded;
+            int decodedType = s.type;
             String rawKey = optSafeString(j, "key", "").trim();
             s.key = rawKey.isEmpty() ? "site-" + i : rawKey;
             String rawName = optSafeString(j, "name", "").trim();
@@ -1194,17 +1348,28 @@ public final class Cms {
             s.api = resolve(origin, optSafeString(j, "api", "").trim());
             s.originalApi = s.api;
             String rawJar = optSafeString(j, "jar", "").trim();
-            if (!rawJar.isEmpty()) {
-                String[] jarParts = rawJar.split(";md5;", 2);
-                s.jar =
-                        resolve(origin, jarParts[0])
-                                + (jarParts.length == 2 ? ";md5;" + jarParts[1] : "");
+            if (!rawJar.isEmpty() && !rawJar.equals(lastJar)) {
+                lastJar = rawJar;
+                lastResolvedJar = resolveConfigJar(origin, rawJar);
             }
+            s.jar = rawJar.isEmpty() ? "" : lastResolvedJar;
+            s.ownerSpider =
+                    origin != null && origin.startsWith("marco-tv-multi://")
+                            ? optSafeString(j, Site.OWNER_SPIDER_FIELD, "")
+                            : null;
             if (s.type == -1
                     && isHttp(s.api)
                     && (s.jar == null || s.jar.isEmpty())
                     && !isScriptOrJarApi(s.api)) {
                 s.type = hasXmlInUrlPath(s.api) ? 0 : 1;
+            }
+            // This is the same source row. Only its merged parser fallback and new origin can
+            // change these fields; the merger does not alter headers, UA or the searchable flag.
+            if (decoded != null && decodedType == s.type) {
+                if (s.playUrl.isEmpty() && s.requiresParser) s.playUrl = defaultJsonParseUrl;
+                s.ext = resolveConfigExt(s.ext, origin);
+                out.sites.add(s);
+                continue;
             }
             s.playUrl = optSafeString(j, "playUrl", "").trim();
             if (s.playUrl.isEmpty()
@@ -1219,29 +1384,12 @@ public final class Cms {
                             && "null".equalsIgnoreCase(((String) rawExt).trim()))) {
                 rawExt = null;
             }
-            s.ext = rawExt;
-            if (origin != null && !origin.isEmpty()) {
-                if (s.ext instanceof String) {
-                    String ext = (String) s.ext;
-                    if (ext.startsWith("./") || ext.startsWith("../")) s.ext = resolve(origin, ext);
-                } else if (s.ext instanceof JSONObject) {
-                    JSONObject extObj = (JSONObject) s.ext;
-                    for (String field : new String[] {"json", "url", "rule"}) {
-                        String val = optSafeString(extObj, field, null);
-                        if (val != null) val = val.trim();
-                        if (val != null && (val.startsWith("./") || val.startsWith("../"))) {
-                            try {
-                                extObj.put(field, resolve(origin, val));
-                            } catch (Exception ignored) {
-                            }
-                        }
-                    }
-                }
-            }
+            s.ext = resolveConfigExt(rawExt, origin);
             s.requiresParser =
                     !s.playUrl.isEmpty()
                             || Json.integer(j, "parse", 0) == 1
                             || Json.integer(j, "jx", 0) == 1;
+            if (decoded != null) s.headers.clear();
             s.headers.put("User-Agent", USER_AGENT);
             Object h = j.isNull("headers") ? null : j.opt("headers");
             if (h == null || h == JSONObject.NULL) {
@@ -1285,6 +1433,26 @@ public final class Cms {
         }
         if (out.sites.isEmpty()) throw new IOException("配置没有可识别的站点");
         return out;
+    }
+
+    private static Object resolveConfigExt(Object ext, String origin) {
+        if (origin == null || origin.isEmpty()) return ext;
+        if (ext instanceof String) {
+            String path = (String) ext;
+            if (path.startsWith("./") || path.startsWith("../")) return resolve(origin, path);
+        } else if (ext instanceof JSONObject) {
+            JSONObject object = (JSONObject) ext;
+            for (String field : new String[] {"json", "url", "rule"}) {
+                String path = optSafeString(object, field, "").trim();
+                if (path.startsWith("./") || path.startsWith("../")) {
+                    try {
+                        object.put(field, resolve(origin, path));
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+        return ext;
     }
 
     static boolean isSiteArray(JSONArray entries) {
@@ -2422,9 +2590,7 @@ public final class Cms {
                 if (done == null) break;
                 try {
                     IndexedDohQueryResult res = done.get();
-                    if (res != null
-                            && res.result != null
-                            && !res.result.addresses.isEmpty()) {
+                    if (res != null && res.result != null && !res.result.addresses.isEmpty()) {
                         collected[res.endpointIndex] = res;
                         if (!hasAnyAnswer) {
                             hasAnyAnswer = true;
@@ -2454,15 +2620,11 @@ public final class Cms {
             }
             if (!merged.isEmpty()) {
                 long ttlSec = minTtlSec == Long.MAX_VALUE ? 120L : minTtlSec;
-                long ttlMs =
-                        Math.max(
-                                MIN_DOH_TTL_MS,
-                                Math.min(MAX_DOH_TTL_MS, ttlSec * 1000L));
+                long ttlMs = Math.max(MIN_DOH_TTL_MS, Math.min(MAX_DOH_TTL_MS, ttlSec * 1000L));
                 if (DOH_CACHE.size() >= MAX_DOH_CACHE_ENTRIES) {
                     evictDohCache(System.currentTimeMillis());
                 }
-                List<InetAddress> immutable =
-                        Collections.unmodifiableList(new ArrayList<>(merged));
+                List<InetAddress> immutable = Collections.unmodifiableList(new ArrayList<>(merged));
                 DOH_CACHE.put(
                         asciiHost,
                         new DohCacheEntry(immutable, System.currentTimeMillis() + ttlMs));
@@ -2846,6 +3008,61 @@ public final class Cms {
         return v.title == null ? "" : v.title.trim();
     }
 
+    // Some sites expose a listing before its real play target is available. Spider targets
+    // can be opaque strings (including numeric IDs), so only reject explicit absence markers.
+    static boolean hasEpisodeTarget(String raw) {
+        if (raw == null) return false;
+        String value = raw.trim();
+        return !value.isEmpty()
+                && !"null".equalsIgnoreCase(value)
+                && !"undefined".equalsIgnoreCase(value)
+                && !"待补链".equals(value)
+                && !"待補鏈".equals(value)
+                && !"失效待补链".equals(value)
+                && !"失效待補鏈".equals(value);
+    }
+
+    static boolean pendingLinkNotice(String label) {
+        if (label == null) return false;
+        return label.contains("待补链")
+                || label.contains("待補鏈")
+                || label.contains("等待补链")
+                || label.contains("等待補鏈")
+                || label.contains("补链中")
+                || label.contains("補鏈中");
+    }
+
+    static boolean pendingLine(Line line) {
+        if (line == null) return false;
+        if (pendingLinkNotice(line.name)) return true;
+        if (line.episodes.isEmpty()) return false;
+        for (Episode ep : line.episodes) {
+            if (ep == null || !pendingLinkNotice(ep.name)) return false;
+        }
+        return true;
+    }
+
+    static boolean hasReadyLines(Video video) {
+        if (video == null) return false;
+        for (Line line : video.lines) {
+            if (line == null || pendingLine(line)) continue;
+            for (Episode ep : line.episodes)
+                if (ep != null && hasEpisodeTarget(ep.url)) return true;
+        }
+        return false;
+    }
+
+    static boolean hasPlayableLines(Video video) {
+        if (video == null) return false;
+        for (Line line : video.lines) {
+            if (line == null) continue;
+            for (Episode episode : line.episodes) {
+                if (episode != null && hasEpisodeTarget(episode.url)) return true;
+            }
+        }
+        return false;
+    }
+
     private static void parsePlayLines(Video v, String[] from, String[] urls) {
         for (int i = 0; i < urls.length; i++) {
             if (urls[i] == null || urls[i].trim().isEmpty()) continue;
@@ -2854,16 +3071,106 @@ public final class Cms {
                     i < from.length && from[i] != null && !from[i].trim().isEmpty()
                             ? from[i].trim()
                             : "线路 " + (i + 1);
+            if (pendingLinkNotice(l.name)) v.hasPendingLinkNotice = true;
             for (String part : urls[i].split("#")) {
                 if (part.trim().isEmpty()) continue;
                 int at = part.indexOf('$');
+                String target = at >= 0 ? part.substring(at + 1) : part;
+                if (pendingLinkNotice(at >= 0 ? part.substring(0, at) : part))
+                    v.hasPendingLinkNotice = true;
+                if (!hasEpisodeTarget(target)) {
+                    if (pendingLinkNotice(target)) v.hasPendingLinkNotice = true;
+                    continue;
+                }
                 Episode e = new Episode();
                 e.name = at >= 0 ? part.substring(0, at) : "播放";
-                e.url = at >= 0 ? part.substring(at + 1) : part;
+                e.url = target;
                 l.episodes.add(e);
             }
             if (!l.episodes.isEmpty()) v.lines.add(l);
         }
+    }
+
+    /** Some CMS engines emit both a legacy playlist and richer per-episode objects. */
+    private static void readStructuredPlayLines(Video video, JSONArray rows, boolean hasLegacy) {
+        if (rows == null) return;
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject row = rows.optJSONObject(i);
+            if (row == null) continue;
+            JSONObject info = row.optJSONObject("player_info");
+            String name = optSafeString(info, "show", optSafeString(info, "from", "")).trim();
+            if (name.isEmpty())
+                name = optSafeString(row, "from", optSafeString(row, "name", "默认线路")).trim();
+            if (pendingLinkNotice(name)) video.hasPendingLinkNotice = true;
+            Line line = null;
+            if (hasLegacy) {
+                for (Line candidate : video.lines) {
+                    if (!name.equals(candidate.name)) continue;
+                    if (line != null) {
+                        line = null;
+                        break;
+                    } // Ambiguous duplicate line names
+                    line = candidate;
+                }
+                if (line == null) continue;
+            } else {
+                String flat = row.opt("url") instanceof String ? row.optString("url").trim() : "";
+                int previous = video.lines.size();
+                if (!flat.isEmpty()) {
+                    parsePlayLines(video, new String[] {name}, new String[] {flat});
+                }
+                if (video.lines.size() != previous) {
+                    line = video.lines.get(previous);
+                } else {
+                    line = new Line();
+                    line.name = name;
+                }
+            }
+            boolean attach = hasLegacy || !line.episodes.isEmpty();
+            Map<String, Episode> targets = new HashMap<>();
+            if (attach) {
+                for (Episode ep : line.episodes) {
+                    targets.put(ep.url, targets.containsKey(ep.url) ? null : ep);
+                }
+            }
+            Object urls = row.opt("urls");
+            if (urls instanceof JSONArray) {
+                JSONArray list = (JSONArray) urls;
+                for (int n = 0; n < list.length(); n++)
+                    readStructuredEpisode(video, line, list.optJSONObject(n), attach, targets);
+            } else if (urls instanceof JSONObject) {
+                JSONObject list = (JSONObject) urls;
+                Iterator<String> keys = list.keys();
+                while (keys.hasNext())
+                    readStructuredEpisode(
+                            video, line, list.optJSONObject(keys.next()), attach, targets);
+            }
+            if (!attach && !line.episodes.isEmpty()) video.lines.add(line);
+        }
+    }
+
+    private static void readStructuredEpisode(
+            Video video, Line line, JSONObject item, boolean attach, Map<String, Episode> targets) {
+        if (item == null) return;
+        String url = optSafeString(item, "url", "").trim();
+        if (pendingLinkNotice(optSafeString(item, "name", ""))) video.hasPendingLinkNotice = true;
+        if (!hasEpisodeTarget(url)) {
+            if (pendingLinkNotice(url)) video.hasPendingLinkNotice = true;
+            return;
+        }
+        Episode ep = attach ? targets.get(url) : new Episode();
+        if (ep == null) return;
+        if (attach && ep.details != null) {
+            ep.details = null;
+            targets.remove(url);
+            return;
+        }
+        if (!attach) {
+            ep.name = optSafeString(item, "name", "正片");
+            ep.url = url;
+            line.episodes.add(ep);
+        }
+        ep.details = item;
     }
 
     private static void prioritizeDirectStreamLines(Video v) {
@@ -2931,50 +3238,27 @@ public final class Cms {
                         .replaceAll("<[^>]*>", " ")
                         .replace("&nbsp;", " ")
                         .trim();
+        String providerType = optSafeString(j, "tmdb_type", "");
+        if (!"movie".equalsIgnoreCase(providerType)) {
+            String id = optSafeString(j, "tmdb_series_id", "");
+            if (id.isEmpty() && "tv".equalsIgnoreCase(providerType)) {
+                id = optSafeString(j, "tmdb_id", optSafeString(j, "vod_tmdb_id", ""));
+            }
+            if (id.matches("[1-9][0-9]{0,9}")) v.tmdbSeriesId = id;
+            String maze = optSafeString(j, "tvmaze_series_id", "");
+            String imdb = optSafeString(j, "imdb_series_id", "");
+            String tvdb = optSafeString(j, "tvdb_series_id", "");
+            if (maze.matches("[1-9][0-9]{0,9}")) v.tvmazeSeriesId = maze;
+            if (imdb.matches("tt[0-9]{5,12}")) v.imdbSeriesId = imdb;
+            if (tvdb.matches("[1-9][0-9]{0,9}")) v.tvdbSeriesId = tvdb;
+        }
         String rawFrom = optSafeString(j, "vod_play_from", "");
         String rawUrl = optSafeString(j, "vod_play_url", "");
-        if (rawUrl.isEmpty() && j.has("vod_play_list")) {
-            JSONArray playList = j.optJSONArray("vod_play_list");
-            if (playList != null) {
-                List<String> froms = new ArrayList<>();
-                List<String> urls = new ArrayList<>();
-                for (int i = 0; i < playList.length(); i++) {
-                    JSONObject p = playList.optJSONObject(i);
-                    if (p == null) continue;
-                    String u = Json.str(p, "url", "");
-                    JSONObject urlsObj = p.optJSONObject("urls");
-                    if (u.isEmpty() && urlsObj != null) {
-                        List<String> segs = new ArrayList<>();
-                        Iterator<String> it = urlsObj.keys();
-                        while (it.hasNext()) {
-                            JSONObject ep = urlsObj.optJSONObject(it.next());
-                            if (ep == null) continue;
-                            String epUrl = Json.str(ep, "url", "");
-                            if (epUrl.isEmpty()) continue;
-                            String epName = Json.str(ep, "name", "正片");
-                            segs.add(epName + "$" + epUrl);
-                        }
-                        u = joinStrings("#", segs);
-                    }
-                    if (u.isEmpty()) continue;
-                    JSONObject pInfo = p.optJSONObject("player_info");
-                    String showName =
-                            pInfo != null
-                                    ? Json.str(pInfo, "show", Json.str(pInfo, "from", ""))
-                                    : "";
-                    if (showName.isEmpty())
-                        showName = Json.str(p, "from", Json.str(p, "name", "默认线路"));
-                    froms.add(showName);
-                    urls.add(u);
-                }
-                if (!froms.isEmpty()) {
-                    rawFrom = joinStrings("$$$", froms);
-                    rawUrl = joinStrings("$$$", urls);
-                }
-            }
+        v.hasPendingLinkNotice = pendingLinkNotice(rawFrom);
+        if (!rawUrl.isEmpty()) {
+            parsePlayLines(v, rawFrom.split("\\$\\$\\$", -1), rawUrl.split("\\$\\$\\$", -1));
         }
-        String[] from = rawFrom.split("\\$\\$\\$", -1), urls = rawUrl.split("\\$\\$\\$", -1);
-        parsePlayLines(v, from, urls);
+        readStructuredPlayLines(v, j.optJSONArray("vod_play_list"), !v.lines.isEmpty());
         prioritizeDirectStreamLines(v);
         return v;
     }

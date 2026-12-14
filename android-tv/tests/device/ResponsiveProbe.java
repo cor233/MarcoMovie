@@ -15,10 +15,12 @@ public final class ResponsiveProbe extends Instrumentation {
     MainActivity a;
     final CountDownLatch launched = new CountDownLatch(1);
     final JSONObject result = new JSONObject();
+    String alistFixture;
 
     @Override
     public void onCreate(Bundle b) {
         super.onCreate(b);
+        alistFixture = b == null ? null : b.getString("alistBase");
         start();
     }
 
@@ -131,6 +133,49 @@ public final class ResponsiveProbe extends Instrumentation {
                 && r.height() >= v.getHeight() - 2;
     }
 
+    // The fixture exposes /剧集 and /家庭 4K at its root, and /剧集/第一季 below it.
+    private void checkAlistFolders() throws Exception {
+        Cms.Site site = new Cms.Site();
+        site.key = "probe-alist-folders";
+        site.name = "测试挂载";
+        site.api = AlistEngine.PREFIX + site.key;
+        AlistEngine engine =
+                new AlistEngine(
+                        new AlistEngine.MountConfig(
+                                site.key, site.name, alistFixture, "/", "", "", "", ""));
+        runOnMainSync(
+                () -> {
+                    if (a.startupIntro != null) a.startupIntro.cancel();
+                    synchronized (a) {
+                        a.engines.put(site.key, engine);
+                    }
+                    a.open(
+                            new MainActivity.Screen(() -> a.videos(site, "/", site.name, 1, null)),
+                            false);
+                });
+        await(() -> namedFolder("剧集") != null && namedFolder("家庭 4K") != null);
+        runOnMainSync(() -> namedFolder("剧集").performClick());
+        await(() -> namedFolder("第一季") != null);
+        runOnMainSync(a::onBackPressed);
+        await(() -> namedFolder("剧集") != null && namedFolder("家庭 4K") != null);
+        result.put("named_root_and_nested_folders", true);
+    }
+
+    private View namedFolder(String name) {
+        ArrayList<View> matched = new ArrayList<>();
+        a.root.findViewsWithText(matched, name, View.FIND_VIEWS_WITH_TEXT);
+        for (View label : matched) {
+            if (!(label instanceof TextView)
+                    || !name.contentEquals(((TextView) label).getText())
+                    || !label.isShown()
+                    || !visible(label)) continue;
+            for (View v = label; v.getParent() instanceof View; v = (View) v.getParent()) {
+                if (v.isClickable() && name.equals(v.getContentDescription())) return v;
+            }
+        }
+        return null;
+    }
+
     String listing(boolean folder) throws Exception {
         JSONArray list = new JSONArray();
         for (int i = 0; i < 24; i++)
@@ -156,6 +201,11 @@ public final class ResponsiveProbe extends Instrumentation {
             await(() -> a.layoutReady);
             original = a.config;
             originalPrefs = a.prefs;
+            if (alistFixture != null) {
+                checkAlistFolders();
+                result.put("passed", true);
+                return;
+            }
             SharedPreferences prefs = context.getSharedPreferences("responsive_probe", 0);
             prefs.edit()
                     .clear()
@@ -335,10 +385,10 @@ public final class ResponsiveProbe extends Instrumentation {
                             a.open(new MainActivity.Screen(a::home), false);
                         });
             }
+            Bundle b = new Bundle();
+            b.putString("result", result.toString());
+            sendStatus(0, b);
+            finish(Activity.RESULT_OK, new Bundle());
         }
-        Bundle b = new Bundle();
-        b.putString("result", result.toString());
-        sendStatus(0, b);
-        finish(Activity.RESULT_OK, new Bundle());
     }
 }

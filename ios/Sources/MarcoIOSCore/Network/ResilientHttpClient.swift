@@ -1293,7 +1293,7 @@ public final class ResilientHttpClient: @unchecked Sendable {
         stateLock.unlock()
 
         for old in oldSessions {
-            old.invalidateAndCancel()
+            old.marcoCancelTasksAndGracefullyInvalidate()
         }
     }
 

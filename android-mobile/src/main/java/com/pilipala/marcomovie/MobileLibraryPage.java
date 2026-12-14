@@ -266,6 +266,14 @@ final class MobileLibraryPage {
         LinearLayout groupCard = createGroupedListCard(a, p);
         for (int i = 0; i < items.size(); i++) {
             final WatchHistory.Entry e = items.get(i);
+            final String displayTitle =
+                    (e.title != null && !e.title.trim().isEmpty())
+                            ? e.title.trim()
+                            : ((e.episode != null && !e.episode.trim().isEmpty())
+                                    ? e.episode.trim()
+                                    : (e.id != null && !e.id.trim().isEmpty()
+                                            ? e.id.trim()
+                                            : "未命名影片"));
             if (i > 0) addInsetDivider(a, groupCard, p, 76);
 
             LinearLayout row = a.row();
@@ -277,7 +285,7 @@ final class MobileLibraryPage {
                             MobileBottomSheet.showConfirm(
                                     a,
                                     "移除观看记录？",
-                                    "将从观看历史中移除《" + e.title + "》的播放进度。",
+                                    "将从观看历史中移除《" + displayTitle + "》的播放进度。",
                                     "确认移除",
                                     true,
                                     () ->
@@ -300,7 +308,7 @@ final class MobileLibraryPage {
             row.addView(pic, pLp);
 
             LinearLayout info = a.vertical();
-            TextView t = a.text(e.title, 14.5f, p.textPrimary);
+            TextView t = a.text(displayTitle, 14.5f, p.textPrimary);
             t.setTypeface(null, Typeface.BOLD);
             t.setSingleLine(true);
             t.setEllipsize(TextUtils.TruncateAt.END);

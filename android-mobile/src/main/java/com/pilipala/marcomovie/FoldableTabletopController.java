@@ -200,6 +200,7 @@ final class FoldableTabletopController {
     private SensorManager sensorManager;
     private Sensor hingeSensor;
     private SensorEventListener hingeSensorListener;
+    private boolean hingeSensorRegistered;
 
     private final Runnable hidePeekRunnable =
             () -> {
@@ -618,38 +619,67 @@ final class FoldableTabletopController {
             Object comp = getComp.invoke(ext);
             if (comp == null) return;
 
-            Method addMethod = null;
-            Class<?> consumerInterface = null;
+            Method v2Method = null;
+            Class<?> v2Consumer = null;
+            Method v1Method = null;
+            Class<?> v1Consumer = null;
             for (Method m : comp.getClass().getMethods()) {
                 if (!"addWindowLayoutInfoListener".equals(m.getName())) continue;
                 Class<?>[] pts = m.getParameterTypes();
-                if (pts.length == 2 && Activity.class.isAssignableFrom(pts[0])) {
-                    addMethod = m;
-                    consumerInterface = pts[1];
-                    break;
+                if (pts.length == 2
+                        && pts[0].isAssignableFrom(Activity.class)
+                        && pts[1].isInterface()) {
+                    if (pts[1].getName().contains("androidx.window.extensions.core")) {
+                        v2Method = m;
+                        v2Consumer = pts[1];
+                    } else if (v1Method == null) {
+                        v1Method = m;
+                        v1Consumer = pts[1];
+                    }
                 }
             }
-            if (addMethod == null || consumerInterface == null) return;
-
-            Object proxy =
-                    Proxy.newProxyInstance(
-                            consumerInterface.getClassLoader(),
-                            new Class<?>[] {consumerInterface},
-                            new InvocationHandler() {
-                                @Override
-                                public Object invoke(Object p, Method m, Object[] args) {
-                                    if ("accept".equals(m.getName())
-                                            && args != null
-                                            && args.length == 1
-                                            && args[0] != null) {
-                                        onWindowLayoutInfoReflective(args[0]);
-                                    }
-                                    return null;
-                                }
-                            });
-            addMethod.invoke(comp, a, proxy);
-            windowLayoutComponent = comp;
-            windowLayoutConsumerProxy = proxy;
+            Method[] addCandidates = new Method[] {v2Method, v1Method};
+            Class<?>[] consumerCandidates = new Class<?>[] {v2Consumer, v1Consumer};
+            for (int idx = 0; idx < addCandidates.length; idx++) {
+                Method addMethod = addCandidates[idx];
+                Class<?> consumerInterface = consumerCandidates[idx];
+                if (addMethod == null || consumerInterface == null) continue;
+                try {
+                    Object proxy =
+                            Proxy.newProxyInstance(
+                                    consumerInterface.getClassLoader(),
+                                    new Class<?>[] {consumerInterface},
+                                    new InvocationHandler() {
+                                        @Override
+                                        public Object invoke(Object p, Method m, Object[] args) {
+                                            String name = m.getName();
+                                            if ("equals".equals(name)) {
+                                                return args != null
+                                                        && args.length == 1
+                                                        && p == args[0];
+                                            }
+                                            if ("hashCode".equals(name)) {
+                                                return System.identityHashCode(p);
+                                            }
+                                            if ("toString".equals(name)) {
+                                                return "FoldableTabletopController$ExtensionsConsumer";
+                                            }
+                                            if ("accept".equals(name)
+                                                    && args != null
+                                                    && args.length == 1
+                                                    && args[0] != null) {
+                                                onWindowLayoutInfoReflective(args[0]);
+                                            }
+                                            return null;
+                                        }
+                                    });
+                    addMethod.invoke(comp, a, proxy);
+                    windowLayoutComponent = comp;
+                    windowLayoutConsumerProxy = proxy;
+                    return;
+                } catch (Throwable ignored) {
+                }
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -693,6 +723,7 @@ final class FoldableTabletopController {
     }
 
     private void registerHingeSensor() {
+        unregisterHingeSensor();
         try {
             sensorManager = (SensorManager) a.getSystemService(Context.SENSOR_SERVICE);
             if (sensorManager == null) return;
@@ -733,10 +764,23 @@ final class FoldableTabletopController {
                         @Override
                         public void onAccuracyChanged(Sensor sensor, int accuracy) {}
                     };
-            sensorManager.registerListener(
-                    hingeSensorListener, hingeSensor, SensorManager.SENSOR_DELAY_NORMAL);
+            hingeSensorRegistered =
+                    sensorManager.registerListener(
+                            hingeSensorListener, hingeSensor, SensorManager.SENSOR_DELAY_NORMAL);
         } catch (Throwable ignored) {
+            hingeSensorRegistered = false;
         }
+    }
+
+    private void unregisterHingeSensor() {
+        if (sensorManager != null && hingeSensorListener != null && hingeSensorRegistered) {
+            try {
+                sensorManager.unregisterListener(hingeSensorListener);
+            } catch (Throwable ignored) {
+            }
+        }
+        hingeSensorRegistered = false;
+        hingeSensorListener = null;
     }
 
     private void onWindowLayoutInfoReflective(Object layoutInfo) {
@@ -855,12 +899,7 @@ final class FoldableTabletopController {
     }
 
     void onPause() {
-        if (sensorManager != null && hingeSensorListener != null) {
-            try {
-                sensorManager.unregisterListener(hingeSensorListener);
-            } catch (Throwable ignored) {
-            }
-        }
+        unregisterHingeSensor();
     }
 
     void onUpperStageSingleTap() {
@@ -1114,7 +1153,8 @@ final class FoldableTabletopController {
             try {
                 for (Method m : windowLayoutComponent.getClass().getMethods()) {
                     if ("removeWindowLayoutInfoListener".equals(m.getName())
-                            && m.getParameterTypes().length == 1) {
+                            && m.getParameterTypes().length == 1
+                            && m.getParameterTypes()[0].isInstance(windowLayoutConsumerProxy)) {
                         m.invoke(windowLayoutComponent, windowLayoutConsumerProxy);
                         break;
                     }
@@ -1136,11 +1176,6 @@ final class FoldableTabletopController {
             } catch (Throwable ignored) {
             }
         }
-        if (sensorManager != null && hingeSensorListener != null) {
-            try {
-                sensorManager.unregisterListener(hingeSensorListener);
-            } catch (Throwable ignored) {
-            }
-        }
+        unregisterHingeSensor();
     }
 }

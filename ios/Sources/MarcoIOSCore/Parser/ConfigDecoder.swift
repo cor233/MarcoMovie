@@ -453,7 +453,7 @@ public enum ConfigDecoder {
     }
 
     public static func isCatPawBundle(_ code: String) -> Bool {
-        code.contains("catServerFactory") && code.contains("catDartServerPort")
+        CatpawSourceHost.isBundle(code)
     }
 
     public static func looksLikeScript(_ raw: String) -> Bool {

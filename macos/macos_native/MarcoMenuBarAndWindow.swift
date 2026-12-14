@@ -780,14 +780,17 @@ extension MainFlutterWindow {
 
   func marcoNotifyDisplayChanged() {
     let displayID = self.marcoCurrentDisplayID()
-    NotificationCenter.default.post(
-      name: Self.marcoDisplayChangedNotification,
-      object: nil,
-      userInfo: ["displayID": NSNumber(value: displayID)]
-    )
+    let refreshInfo = self.marcoBuildDisplayRefreshInfo()
+    DispatchQueue.main.async {
+      NotificationCenter.default.post(
+        name: Self.marcoDisplayChangedNotification,
+        object: nil,
+        userInfo: ["displayID": NSNumber(value: displayID)]
+      )
+    }
     self.marcoWindowChannel?.invokeMethod(
       "onDisplayRefreshRateChanged",
-      arguments: self.marcoBuildDisplayRefreshInfo()
+      arguments: refreshInfo
     )
   }
 

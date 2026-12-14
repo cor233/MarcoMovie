@@ -39,6 +39,10 @@ final class QueuedSourceEngine implements SourceEngine {
         return gate.call(false, () -> delegate.search(query, page));
     }
 
+    public String search(String query, int page, boolean quick) throws Exception {
+        return gate.call(false, () -> delegate.search(query, page, quick));
+    }
+
     public String detail(String id) throws Exception {
         if (!delegate.requiresExternalRuntime()) return delegate.detail(id);
         return gate.call(true, () -> delegate.detail(id));

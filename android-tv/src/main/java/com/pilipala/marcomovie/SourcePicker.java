@@ -1031,7 +1031,8 @@ final class SourcePicker {
         if (site == null) return false;
         String cleanName = newName == null ? "" : newName.trim();
         String cleanApi = newApi == null ? "" : newApi.trim();
-        String cleanGroup = newGroup == null || newGroup.trim().isEmpty() ? DEFAULT_GROUP : newGroup.trim();
+        String cleanGroup =
+                newGroup == null || newGroup.trim().isEmpty() ? DEFAULT_GROUP : newGroup.trim();
         if (cleanName.isEmpty() || cleanApi.isEmpty()) return false;
         try {
             String key = activeProfileKey(a, config);
@@ -1070,7 +1071,11 @@ final class SourcePicker {
     }
 
     static int removeSitesProgrammatic(MainActivity a, java.util.List<String> siteKeys) {
-        if (a == null || a.config == null || a.prefs == null || siteKeys == null || siteKeys.isEmpty()) {
+        if (a == null
+                || a.config == null
+                || a.prefs == null
+                || siteKeys == null
+                || siteKeys.isEmpty()) {
             return 0;
         }
         Cms.Config config = a.config;
@@ -1353,8 +1358,13 @@ final class SourcePicker {
         return (innerDp >= (360f * safeF) && safeF <= 1.25f) ? 2 : 1;
     }
 
-    static int tvSiteColumns(int width, int gap, int horizontalPadding,
-            int minimumCardWidth, android.text.TextPaint paint, java.util.List<SiteRow> rows) {
+    static int tvSiteColumns(
+            int width,
+            int gap,
+            int horizontalPadding,
+            int minimumCardWidth,
+            android.text.TextPaint paint,
+            java.util.List<SiteRow> rows) {
         float needed = minimumCardWidth;
         for (SiteRow row : rows) {
             needed = Math.max(needed, paint.measureText(row.name) + horizontalPadding);
@@ -1362,8 +1372,8 @@ final class SourcePicker {
         return adaptiveTvSiteColumns(width, gap, minimumCardWidth, needed, rows.size());
     }
 
-    static int adaptiveTvSiteColumns(int width, int gap, int minimumCardWidth,
-            float needed, int count) {
+    static int adaptiveTvSiteColumns(
+            int width, int gap, int minimumCardWidth, float needed, int count) {
         for (int columns = Math.min(4, count); columns > 2; columns--) {
             if (columns * needed + (columns - 1) * gap <= width) return columns;
         }
@@ -2279,7 +2289,8 @@ final class SourcePicker {
             panel.setClipChildren(false);
             panel.setClipToPadding(false);
             if (tv) {
-                panel.setBackground(TvGlassTier.createLiquidPanel(a, a.dp(22), TvGlassTier.currentTier(a)));
+                panel.setBackground(
+                        TvGlassTier.createLiquidPanel(a, a.dp(22), TvGlassTier.currentTier(a)));
             } else {
                 a.glass(panel, 22);
             }
@@ -2312,10 +2323,7 @@ final class SourcePicker {
             topBar.addView(headerSummary, hsLp);
 
             final Button prefBtn =
-                    a.navButton(
-                            "默认偏好源",
-                            "source-preferred",
-                            () -> SourcePreferences.choose(a));
+                    a.navButton("默认偏好源", "source-preferred", () -> SourcePreferences.choose(a));
             prefBtn.setId(View.generateViewId());
             prefBtn.setTextSize(12.5f);
             prefBtn.setPadding(a.dp(12), a.dp(4), a.dp(12), a.dp(4));
@@ -2396,7 +2404,14 @@ final class SourcePicker {
             final java.util.List<String> topToolPreviews = new java.util.ArrayList<>();
             final Button btnQrConsole =
                     createLightweightPillButton(
-                            a, "📱 手机扫码管理", "source-qr-console", tv ? 13.5f : 12.5f, true, 15, 6, 36);
+                            a,
+                            "📱 手机扫码管理",
+                            "source-qr-console",
+                            tv ? 13.5f : 12.5f,
+                            true,
+                            15,
+                            6,
+                            36);
             this.topQrBtn = btnQrConsole;
             btnQrConsole.setOnClickListener(
                     v ->
@@ -2409,6 +2424,18 @@ final class SourcePicker {
                                     }));
             topToolButtons.add(btnQrConsole);
             topToolPreviews.add("当前聚焦：📱 手机扫码管理  ·  按确认键扫码管理全部片源与设置  ·  ↓ 选择片源线路");
+            if (tv && !a.privateMode) {
+                Button mediaLibraries =
+                        createLightweightPillButton(
+                                a, "媒体库", "source-media-libraries", 13.5f, true, 15, 6, 36);
+                mediaLibraries.setOnClickListener(
+                        v -> {
+                            dialog.dismiss();
+                            TvMediaLibraryPicker.show(a);
+                        });
+                topToolButtons.add(mediaLibraries);
+                topToolPreviews.add("浏览此电视的 Emby、本地硬盘和 AList 网盘");
+            }
 
             final Button btnQuickVerify =
                     createLightweightPillButton(
@@ -2491,7 +2518,11 @@ final class SourcePicker {
                 tb.setId(View.generateViewId());
                 tb.setBackground(
                         makeCardDrawable(
-                                a, baseBg, baseStroke, accent ? qrStrokeRestPx : 1, accent ? 12 : 10));
+                                a,
+                                baseBg,
+                                baseStroke,
+                                accent ? qrStrokeRestPx : 1,
+                                accent ? 12 : 10));
                 final FocusMotion.SpringHandle tbSpring =
                         FocusMotion.bindCustomSpring(
                                 a,
@@ -2509,8 +2540,7 @@ final class SourcePicker {
                                     }
                                     GradientDrawable gd = (GradientDrawable) tb.getBackground();
                                     gd.setColor(
-                                            FocusMotion.lerpColor(
-                                                    baseBg, MainActivity.WHITE, p));
+                                            FocusMotion.lerpColor(baseBg, MainActivity.WHITE, p));
                                     int strokeW =
                                             accent
                                                     ? Math.round(
@@ -2674,10 +2704,7 @@ final class SourcePicker {
                                 manage(a);
                             });
             final Button btnAddSource =
-                    a.navButton(
-                            tv ? "添加新源" : "更新配置",
-                            "source-update",
-                            a::importDialog);
+                    a.navButton(tv ? "添加新源" : "更新配置", "source-update", a::importDialog);
             final Button btnDone = a.navButton("完成", "source-close", dialog::dismiss);
             final java.util.List<Button> footerBtns = new java.util.ArrayList<>();
             footerBtns.add(btnManageSubs);
@@ -2692,10 +2719,7 @@ final class SourcePicker {
             }
             if (CatPawSettings.available(a)) {
                 final Button btnCatPaw =
-                        a.navButton(
-                                "CatPaw 配置",
-                                "catpaw-settings",
-                                () -> CatPawSettings.choose(a));
+                        a.navButton("CatPaw 配置", "catpaw-settings", () -> CatPawSettings.choose(a));
                 footerBtns.add(btnCatPaw);
             }
             footerBtns.add(btnAddSource);
@@ -2822,7 +2846,8 @@ final class SourcePicker {
                                     if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN
                                             && ev.getAction() == KeyEvent.ACTION_DOWN) {
                                         int total = siteAdapter.getItemCount();
-                                        if (position >= 0 && position + sitesLm.getSpanCount() >= total) {
+                                        if (position >= 0
+                                                && position + sitesLm.getSpanCount() >= total) {
                                             btnManageSubs.requestFocus();
                                             return true;
                                         }
@@ -3027,8 +3052,15 @@ final class SourcePicker {
                                 }
                                 for (int pi = 0; pi < groupPillButtons.size(); pi++) {
                                     View pill = groupPillButtons.get(pi);
-                                    pill.setNextFocusLeftId(groupPillButtons.get(Math.max(0, pi - 1)).getId());
-                                    pill.setNextFocusRightId(groupPillButtons.get(Math.min(groupPillButtons.size() - 1, pi + 1)).getId());
+                                    pill.setNextFocusLeftId(
+                                            groupPillButtons.get(Math.max(0, pi - 1)).getId());
+                                    pill.setNextFocusRightId(
+                                            groupPillButtons
+                                                    .get(
+                                                            Math.min(
+                                                                    groupPillButtons.size() - 1,
+                                                                    pi + 1))
+                                                    .getId());
                                 }
                             }
                             if (rebuiltPills || !activeGroup.equals(lastStyledActiveGroup)) {
@@ -3044,8 +3076,14 @@ final class SourcePicker {
                         if (tv) {
                             TextView measure = a.text("", 16.5f, MainActivity.WHITE);
                             measure.setTypeface(null, Typeface.BOLD);
-                            int span = tvSiteColumns(innerWidth, cardGap * 2, a.dp(32),
-                                    a.dp(132), measure.getPaint(), curItems);
+                            int span =
+                                    tvSiteColumns(
+                                            innerWidth,
+                                            cardGap * 2,
+                                            a.dp(32),
+                                            a.dp(132),
+                                            measure.getPaint(),
+                                            curItems);
                             if (sitesLm.getSpanCount() != span) sitesLm.setSpanCount(span);
                         }
                         siteAdapter.submit(curItems, "全部".equals(activeGroup));
@@ -3601,8 +3639,7 @@ final class SourcePicker {
             if (topToolsScroll != null) topToolsScroll.scrollTo(0, 0);
             topQrBtn.requestFocus();
             if (topQrSpring != null) topQrSpring.setFocused(true);
-            String preview =
-                    "当前聚焦：📱 手机扫码管理  ·  按确认键扫码管理全部片源与设置  ·  ↓ 选择片源线路";
+            String preview = "当前聚焦：📱 手机扫码管理  ·  按确认键扫码管理全部片源与设置  ·  ↓ 选择片源线路";
             if (!preview.equals(lastPreview)) {
                 lastPreview = preview;
                 focusPreview.setText(preview);
@@ -3919,7 +3956,9 @@ final class SourcePicker {
         prof.preScrollMs = round3((tScrollEndNs - tScrollStartNs) / 1e6);
 
         View originTrigger =
-                origin != null && origin.triggerViewRef != null ? origin.triggerViewRef.get() : null;
+                origin != null && origin.triggerViewRef != null
+                        ? origin.triggerViewRef.get()
+                        : null;
         shell.focusToken =
                 TvDialogFocusCoordinator.captureAndRegister(
                         a,
@@ -4013,11 +4052,19 @@ final class SourcePicker {
                     });
             return;
         }
-        commitSelectedSiteForCrashGuard(a, site.key);
+        if (HomeScreen.deferPluginLibrary(a.isTvDevice() && !a.privateMode, false, site)) {
+            // Cached listings need no crash marker. The loader claims one before calling the
+            // plugin.
+            saveSelectedSiteOnly(a, site.key);
+        } else {
+            commitSelectedSiteForCrashGuard(a, site.key);
+        }
         handingOff[0] = true;
         if (a.activePickerOrigin == origin) a.activePickerOrigin = null;
         dialog.dismiss();
-        a.open(new MainActivity.Screen(a::home), false);
+        MainActivity.Screen home = new MainActivity.Screen(a::home);
+        home.explicitlySelectedHomeSite = site.key;
+        a.open(home, false);
     }
 
     private static void showSubscriptionActionPanel(

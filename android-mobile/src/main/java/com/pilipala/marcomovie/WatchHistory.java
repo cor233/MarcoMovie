@@ -13,7 +13,17 @@ final class WatchHistory {
     static final int LIMIT = 60;
     static final String CORRUPTED_PREF = "watch_history_corrupted";
     static volatile boolean historyCorrupted = false;
+    private static final java.util.concurrent.atomic.AtomicLong REVISION =
+            new java.util.concurrent.atomic.AtomicLong(1L);
     private static volatile Thread storageThread;
+
+    static long revision() {
+        return REVISION.get();
+    }
+
+    static void bumpRevision() {
+        REVISION.incrementAndGet();
+    }
     static final ExecutorService STORAGE_EXECUTOR =
             Executors.newSingleThreadExecutor(
                     r -> {
@@ -96,6 +106,7 @@ final class WatchHistory {
                         String updated = upsert(current, snapshot);
                         if (updated != null && !updated.equals(current)) {
                             persistence.writeState(updated, historyCorrupted);
+                            bumpRevision();
                         }
                         return updated;
                     }
@@ -117,6 +128,7 @@ final class WatchHistory {
                             String updated = remove(current, key);
                             if (updated != null && !updated.equals(current)) {
                                 persistence.writeState(updated, historyCorrupted);
+                                bumpRevision();
                             }
                             return updated;
                         } finally {
@@ -217,6 +229,7 @@ final class WatchHistory {
         if (store != null) {
             store.writeHistoryState("[]", false);
         }
+        bumpRevision();
         return "[]";
     }
 
@@ -231,6 +244,7 @@ final class WatchHistory {
         if (store != null) {
             store.writeHistoryState(normalized, false);
         }
+        bumpRevision();
         return normalized;
     }
 
@@ -1396,12 +1410,12 @@ final class WatchHistory {
         JSONObject json() throws JSONException {
             JSONObject obj =
                     new JSONObject()
-                            .put("site", site)
-                            .put("id", id)
-                            .put("title", title)
-                            .put("poster", poster)
-                            .put("line", line)
-                            .put("episode", episode)
+                            .put("site", site != null ? site : "")
+                            .put("id", id != null ? id : "")
+                            .put("title", title != null ? title : "")
+                            .put("poster", poster != null ? poster : "")
+                            .put("line", line != null ? line : "")
+                            .put("episode", episode != null ? episode : "")
                             .put("index", index)
                             .put("position", position)
                             .put("duration", duration)
@@ -1434,6 +1448,127 @@ final class WatchHistory {
         }
     }
 
+    /** Returns the first non-empty, non-"null" trimmed string across candidate JSON keys. */
+    static String optFirstSafeString(JSONObject o, String... keys) {
+        if (o == null || keys == null) return "";
+        for (String k : keys) {
+            String v = Cms.optSafeString(o, k).trim();
+            if (!v.isEmpty()) return v;
+        }
+        return "";
+    }
+
+    /** Normalizes 10-digit Unix seconds into 13-digit epoch milliseconds. */
+    static long normalizeEpochMs(long raw) {
+        if (raw <= 0L) return 0L;
+        if (raw >= 1_000_000_000L && raw < 100_000_000_000L) {
+            return raw * 1000L;
+        }
+        return raw;
+    }
+
+    private static long parseIso8601EpochMs(String raw) {
+        if (raw == null) return 0L;
+        String s = raw.trim();
+        if (s.length() < 10 || s.indexOf('-') < 0) return 0L;
+        // Normalize trailing "Z" -> "+0000" and "+08:00" -> "+0800" for API 14+ SimpleDateFormat.
+        String norm = s;
+        if (norm.endsWith("Z") || norm.endsWith("z")) {
+            norm = norm.substring(0, norm.length() - 1) + "+0000";
+        } else if (norm.length() > 6) {
+            char sign = norm.charAt(norm.length() - 6);
+            if ((sign == '+' || sign == '-') && norm.charAt(norm.length() - 3) == ':') {
+                norm = norm.substring(0, norm.length() - 3) + norm.substring(norm.length() - 2);
+            }
+        }
+        // Truncate sub-millisecond fractional precision (e.g. .123456 -> .123) if present.
+        int dot = norm.indexOf('.');
+        if (dot > 0) {
+            int end = dot + 1;
+            while (end < norm.length() && Character.isDigit(norm.charAt(end))) end++;
+            String frac = norm.substring(dot + 1, end);
+            if (frac.length() > 3) frac = frac.substring(0, 3);
+            while (frac.length() < 3) frac = frac + "0";
+            norm = norm.substring(0, dot + 1) + frac + norm.substring(end);
+        }
+        final String[] patterns = {
+            "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
+            "yyyy-MM-dd'T'HH:mm:ssZ",
+            "yyyy-MM-dd'T'HH:mm:ss.SSS",
+            "yyyy-MM-dd'T'HH:mm:ss",
+            "yyyy-MM-dd HH:mm:ss"
+        };
+        for (String pat : patterns) {
+            try {
+                java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat(pat, Locale.US);
+                sdf.setLenient(false);
+                if (!pat.endsWith("Z")) {
+                    sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
+                }
+                Date parsed = sdf.parse(norm);
+                if (parsed != null && parsed.getTime() > 0L) {
+                    return parsed.getTime();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return 0L;
+    }
+
+    /** Parses an epoch timestamp across multiple candidate keys (ms, 10-digit sec, numeric string, ISO-8601). */
+    static long parseEpochMs(JSONObject o, String... keys) {
+        if (o == null || keys == null) return 0L;
+        for (String k : keys) {
+            if (k == null || !o.has(k) || o.isNull(k)) continue;
+            Object val = o.opt(k);
+            if (val == null || val == JSONObject.NULL) continue;
+            if (val instanceof Number) {
+                long n = ((Number) val).longValue();
+                if (n > 0L) return normalizeEpochMs(n);
+                continue;
+            }
+            String s = String.valueOf(val).trim();
+            if (s.isEmpty() || "null".equalsIgnoreCase(s)) continue;
+            try {
+                long n = Long.parseLong(s);
+                if (n > 0L) return normalizeEpochMs(n);
+                continue;
+            } catch (NumberFormatException ignored) {
+            }
+            try {
+                double d = Double.parseDouble(s);
+                if (d > 0d) return normalizeEpochMs((long) d);
+                continue;
+            } catch (NumberFormatException ignored) {
+            }
+            long iso = parseIso8601EpochMs(s);
+            if (iso > 0L) return iso;
+        }
+        return 0L;
+    }
+
+    static long optNonNegativeLong(JSONObject o, String... keys) {
+        if (o == null || keys == null) return 0L;
+        for (String k : keys) {
+            if (k == null || !o.has(k) || o.isNull(k)) continue;
+            Object val = o.opt(k);
+            if (val == null || val == JSONObject.NULL) continue;
+            if (val instanceof Number) {
+                long n = ((Number) val).longValue();
+                if (n >= 0L) return n;
+                continue;
+            }
+            String s = String.valueOf(val).trim();
+            if (s.isEmpty() || "null".equalsIgnoreCase(s)) continue;
+            try {
+                long n = (long) Double.parseDouble(s);
+                if (n >= 0L) return n;
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return 0L;
+    }
+
     static List<Entry> read(String text) {
         return read(text, null);
     }
@@ -1450,17 +1585,19 @@ final class WatchHistory {
                 JSONObject o = a.optJSONObject(i);
                 if (o == null) continue;
                 Entry e = new Entry();
-                e.site = Cms.optSafeString(o, "site");
-                e.id = Cms.optSafeString(o, "id");
-                e.title = Cms.optSafeString(o, "title");
-                e.poster = Cms.optSafeString(o, "poster");
-                e.line = Cms.optSafeString(o, "line");
-                e.lineId = Cms.optSafeString(o, "lineId");
-                e.driveKey = Cms.optSafeString(o, "driveKey");
-                e.episode = Cms.optSafeString(o, "episode");
-                e.episodeKey = Cms.optSafeString(o, "episodeKey");
-                e.episodeMediaId = sanitizeEpisodeMediaId(Cms.optSafeString(o, "episodeMediaId"));
-                String legacyUrl = Cms.optSafeString(o, "episodeUrl");
+                e.site = optFirstSafeString(o, "site", "siteKey", "site_key");
+                e.id = optFirstSafeString(o, "id", "vodId", "vod_id");
+                e.title = optFirstSafeString(o, "title", "vodName", "vod_name", "name");
+                e.poster = optFirstSafeString(o, "poster", "vodPic", "vod_pic", "pic");
+                e.line = optFirstSafeString(o, "line", "routeName", "playFrom");
+                e.lineId = optFirstSafeString(o, "lineId", "routeId");
+                e.driveKey = optFirstSafeString(o, "driveKey", "drive_key");
+                e.episode = optFirstSafeString(o, "episode", "episodeName", "episodeTitle", "ep");
+                e.episodeKey = optFirstSafeString(o, "episodeKey", "episode_key");
+                e.episodeMediaId =
+                        sanitizeEpisodeMediaId(
+                                optFirstSafeString(o, "episodeMediaId", "episode_media_id"));
+                String legacyUrl = optFirstSafeString(o, "episodeUrl", "episode_url");
                 if (e.episodeKey.isEmpty() && !legacyUrl.isEmpty()) {
                     e.episodeKey = stableEpisodeKey(legacyUrl);
                 }
@@ -1468,7 +1605,7 @@ final class WatchHistory {
                     e.driveKey = detectDriveKeyFromUrl(legacyUrl);
                 }
                 e.episodeUrl = "";
-                String rawShare = Cms.optSafeString(o, "shareUrl");
+                String rawShare = optFirstSafeString(o, "shareUrl", "share_url");
                 if (Cms.Site.looksLikeNetdiskShareId(rawShare)) {
                     e.shareUrl = rawShare.trim();
                 } else if (Cms.Site.looksLikeNetdiskShareId(e.id)) {
@@ -1476,10 +1613,18 @@ final class WatchHistory {
                 } else {
                     e.shareUrl = "";
                 }
-                e.index = Math.max(0, o.optInt("index"));
-                e.position = Math.max(0, o.optInt("position"));
-                e.duration = Math.max(0, o.optInt("duration"));
-                e.updated = o.optLong("updated");
+                e.index = (int) Math.min(Integer.MAX_VALUE, optNonNegativeLong(o, "index", "episodeIndex"));
+                e.position =
+                        (int)
+                                Math.min(
+                                        Integer.MAX_VALUE,
+                                        optNonNegativeLong(o, "position", "positionMs", "position_ms"));
+                e.duration =
+                        (int)
+                                Math.min(
+                                        Integer.MAX_VALUE,
+                                        optNonNegativeLong(o, "duration", "durationMs", "duration_ms"));
+                e.updated = parseEpochMs(o, "updated", "updatedAt", "updated_at", "timestamp", "time");
                 if (!e.site.isEmpty() && !e.id.isEmpty() && keys.add(e.key())) out.add(e);
             }
         } catch (Exception e) {

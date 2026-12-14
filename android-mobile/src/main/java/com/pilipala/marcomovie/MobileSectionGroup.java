@@ -140,6 +140,7 @@ final class MobileSectionGroup {
         LinearLayout row = buildBaseRow(a, p, icon, badgeTintColor, title, p.textPrimary);
 
         final UiWidgets.IosSwitchView sw = new UiWidgets.IosSwitchView(a, checked);
+        sw.setTag("ios-switch-view");
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(a.dp(48), a.dp(28));
         slp.leftMargin = a.dp(10);
         row.addView(sw, slp);
@@ -152,6 +153,12 @@ final class MobileSectionGroup {
                     if (onToggle != null) onToggle.onToggle(next);
                 });
         return row;
+    }
+
+    static UiWidgets.IosSwitchView findSwitch(View row) {
+        if (row == null) return null;
+        View v = row.findViewWithTag("ios-switch-view");
+        return v instanceof UiWidgets.IosSwitchView ? (UiWidgets.IosSwitchView) v : null;
     }
 
     static LinearLayout actionRow(

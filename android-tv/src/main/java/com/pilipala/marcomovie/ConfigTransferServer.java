@@ -30,6 +30,20 @@ final class ConfigTransferServer implements Closeable {
         return this;
     }
 
+    interface DocumentImporter {
+        void add(String name, byte[] bytes) throws Exception;
+
+        void finish() throws Exception;
+    }
+
+    volatile DocumentImporter documentImporter;
+    static final int MAX_FILE_BYTES = 28 * 1024 * 1024;
+
+    ConfigTransferServer withDocuments(DocumentImporter handler) {
+        documentImporter = handler;
+        return this;
+    }
+
     interface SyncHandler {
         String sync(String remotePayloadJson) throws Exception;
     }
@@ -204,7 +218,13 @@ final class ConfigTransferServer implements Closeable {
             if (qIdx >= 0) reqPath = reqPath.substring(0, qIdx);
             boolean isSyncRequest = syncHandler != null && reqPath.equals(path + "/sync");
             boolean isBindRequest = bindHandler != null && reqPath.equals(path + "/bind");
-            if (!reqPath.equals(path) && !isSyncRequest && !isBindRequest) {
+            boolean uploadScript = documentImporter != null && reqPath.equals(path + "/upload.js");
+            boolean batch = documentImporter != null && reqPath.equals(path + "/files");
+            if (!reqPath.equals(path)
+                    && !isSyncRequest
+                    && !isBindRequest
+                    && !uploadScript
+                    && !batch) {
                 reply(out, 404, "text/plain", "页面不存在");
                 return;
             }
@@ -226,7 +246,13 @@ final class ConfigTransferServer implements Closeable {
                 serveSync(first[0], headers, host, in, out);
                 return;
             }
-            if (first[0].equals("GET")) {
+            if (uploadScript) {
+                if ("GET".equals(first[0]))
+                    reply(out, 200, "application/javascript", uploadScript());
+                else reply(out, 405, "text/plain", "请求方式不支持");
+                return;
+            }
+            if (!batch && first[0].equals("GET")) {
                 reply(out, 200, "text/html", importer == null ? syncOnlyPage() : page(""));
                 return;
             }
@@ -245,6 +271,10 @@ final class ConfigTransferServer implements Closeable {
             }
             String contentType =
                     headers.containsKey("content-type") ? headers.get("content-type") : "";
+            if (batch) {
+                receiveDocuments(headers, in, out);
+                return;
+            }
             boolean file = fileImporter != null && "application/json".equalsIgnoreCase(contentType);
             if ((!file && !contentType.startsWith("application/x-www-form-urlencoded"))
                     || headers.containsKey("transfer-encoding")) {
@@ -319,6 +349,84 @@ final class ConfigTransferServer implements Closeable {
             }
         } catch (Exception ignored) {
         }
+    }
+
+    /** Length-prefixed documents let the phone send one selection and the TV buffer one file. */
+    private void receiveDocuments(Map<String, String> headers, InputStream in, OutputStream out)
+            throws IOException {
+        if (!"application/octet-stream".equalsIgnoreCase(headers.get("content-type"))
+                || headers.containsKey("transfer-encoding")) {
+            reply(out, 415, "text/plain", "请使用配置页面选择文件");
+            return;
+        }
+        long remaining;
+        try {
+            remaining = Long.parseLong(headers.get("content-length"));
+        } catch (NumberFormatException bad) {
+            remaining = -1;
+        }
+        if (remaining <= 0) {
+            reply(out, 400, "text/plain", "请选择文件");
+            return;
+        }
+        if (applied.get() || !importing.compareAndSet(false, true)) {
+            reply(out, 409, "text/plain", "本次扫码已导入或正在导入文件");
+            return;
+        }
+        int good = 0, total = 0;
+        StringBuilder details = new StringBuilder();
+        try {
+            if (applied.get() || expired()) {
+                reply(out, 409, "text/plain", "本次扫码已结束");
+                return;
+            }
+            while (remaining > 0) {
+                if (expired()) throw new IOException("扫码已过期");
+                String row = line(in, 4096);
+                remaining -= row.length() + 1L;
+                int space = row.indexOf(' ');
+                if (space <= 0) throw new IOException("文件信息不完整");
+                int size = Integer.parseInt(row.substring(0, space));
+                String name = URLDecoder.decode(row.substring(space + 1), "UTF-8");
+                if (name.isEmpty()
+                        || name.length() > 255
+                        || size <= 0
+                        || size > MAX_FILE_BYTES
+                        || size > remaining
+                        || name.matches("(?s).*[\\p{Cntrl}/\\\\].*"))
+                    throw new IOException("文件名称或大小无效");
+                byte[] bytes = new byte[size];
+                new DataInputStream(in).readFully(bytes);
+                remaining -= size;
+                total++;
+                try {
+                    documentImporter.add(name, bytes);
+                    good++;
+                } catch (Exception error) {
+                    details.append("\n")
+                            .append(name)
+                            .append("：")
+                            .append(error.getMessage() == null ? "无法导入" : error.getMessage());
+                }
+            }
+        } catch (Exception bad) {
+            details.append("\n").append("传输未完成，请重新选择剩余文件");
+        } finally {
+            if (good > 0) {
+                applied.set(true);
+                try {
+                    documentImporter.finish();
+                } catch (Exception failure) {
+                    details.append("\n片源已保存，刷新失败");
+                }
+            }
+            importing.set(false);
+        }
+        reply(
+                out,
+                good == 0 ? 400 : 200,
+                "text/plain",
+                "已导入 " + good + "/" + total + " 个文件" + details);
     }
 
     private void serveSync(
@@ -469,7 +577,7 @@ final class ConfigTransferServer implements Closeable {
         String head =
                 "HTTP/1.1 "
                         + code
-                        + " Response\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'\r\nContent-Type: "
+                        + " Response\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'\r\nContent-Type: "
                         + type
                         + "; charset=utf-8\r\nContent-Length: "
                         + body.length
@@ -479,10 +587,27 @@ final class ConfigTransferServer implements Closeable {
         out.flush();
     }
 
-    static String page(String note) {
+    String page(String note) {
         return "<!doctype html><html lang=zh-CN><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Marco Movie 配置</title><style>body{margin:0;background:#101013;color:#f5f5f7;font:17px system-ui;padding:28px}main{max-width:520px;margin:8vh auto}h1{font-size:30px}p{line-height:1.7;color:#bfbfc7}textarea,button{box-sizing:border-box;width:100%;border:0;border-radius:18px;padding:16px;font:inherit;margin:10px 0}textarea{background:#292930;color:white;min-height:124px;resize:vertical}button{background:#f5f5f7;color:#101013;font-weight:600}label.opt{display:flex;align-items:center;gap:10px;color:#d8e8ff;font-size:15px;margin:6px 2px 12px}label.opt input{width:20px;height:20px}.note{color:#d8e8ff}</style><main><h1>Marco Movie</h1><p>粘贴 1 个或多个自行获取的配置地址到下方（每行一个，可选「分组名,网址」格式），多源导入将自动按源分组。</p><p class=note>"
                 + note
-                + "</p><form method=post accept-charset=UTF-8><textarea name=address required maxlength=16384 autocomplete=off autocapitalize=off spellcheck=false placeholder='粘贴配置地址，支持多行导入多个源，如：&#10;源A,https://source-a.example/a.json&#10;源B,https://source-b.example/b.json'></textarea><label class=opt><input type=checkbox name=merge value=1>追加到电视已有片源并按源自动分组</label><button>导入到电视</button></form><label>或选择手机中的 JSON 配置文件（最大 4 MB，配置内使用完整网络地址）<input type=file id=cfg accept='.json,application/json'></label><button type=button id=send>导入配置文件</button><p id=result role=status></p><script>document.getElementById('send').onclick=function(){var f=document.getElementById('cfg').files[0],s=document.getElementById('result');if(!f||!f.size||f.size>4194304){s.textContent='请选择 4 MB 以内的 JSON 文件';return}var x=new XMLHttpRequest();this.disabled=true;var b=this;x.open('POST',location.pathname);x.setRequestHeader('Content-Type','application/json');x.onloadend=function(){b.disabled=false;s.textContent=x.status===200?'文件已导入电视':'导入失败，请检查文件或重新扫码'};x.send(f)}</script><p>本产品仅为工具，不内置影视资源。此页面只在本次扫码配置期间可用。</p></main></html>";
+                + "</p><form method=post accept-charset=UTF-8><textarea name=address required maxlength=16384 autocomplete=off autocapitalize=off spellcheck=false placeholder='粘贴配置地址，支持多行导入多个源，如：&#10;源A,https://source-a.example/a.json&#10;源B,https://source-b.example/b.json'></textarea><label class=opt><input type=checkbox name=merge value=1>追加到电视已有片源并按源自动分组</label><button>导入到电视</button></form><label>选择本地配置、ZIP 包或 PY 脚本，可多选（每个最大 28 MB）<input type=file id=cfg multiple accept='.zip,.py,.json,.js,.mjs,.txt,.m3u,.m3u8'></label><button type=button id=send>追加所选文件</button><pre id=result role=status style='white-space:pre-wrap'></pre>"
+                + "<script src='"
+                + path
+                + "/upload.js"
+                + "'></script><p>本产品仅为工具，不内置影视资源。此页面只在本次扫码配置期间可用。</p></main></html>";
+    }
+
+    static String uploadScript() {
+        return "document.getElementById('send').onclick=function(){"
+                + "var files=document.getElementById('cfg').files,s=document.getElementById('result'),b=this,parts=[],errors=[];"
+                + "for(var i=0;i<files.length;i++){var f=files[i];if(!f.size||f.size>"
+                + MAX_FILE_BYTES
+                + "){errors.push(f.name+'：文件为空或超过 28 MB');continue;}parts.push(f.size+' '+encodeURIComponent(f.name)+'\\n',f);}"
+                + "if(!parts.length){s.textContent=errors.join('\\n')||'请选择文件';return;}"
+                + "b.disabled=true;s.textContent='正在导入…';var x=new XMLHttpRequest();"
+                + "x.open('POST',location.pathname+'/files');x.setRequestHeader('Content-Type','application/octet-stream');"
+                + "x.onloadend=function(){b.disabled=x.status===200;s.textContent=[x.responseText||'传输中断'].concat(errors).join('\\n');};"
+                + "x.send(new Blob(parts));};";
     }
 
     public void close() {

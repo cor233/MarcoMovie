@@ -24,15 +24,20 @@ public final class LiveCatalogChecks {
 
     public static void main(String[] args) throws Exception {
         org.json.JSONArray feeds = new org.json.JSONArray();
-        for (String owner : new String[]{"alpha", "beta"}) {
-            org.json.JSONObject feed = new org.json.JSONObject().put("name", "央视频道").put("url", "./channels.m3u");
-            LiveCatalog.appendSubscriptionFeeds(feeds, feed, owner, "https://" + owner + ".test/config.json", "");
+        for (String owner : new String[] {"alpha", "beta"}) {
+            org.json.JSONObject feed =
+                    new org.json.JSONObject().put("name", "央视频道").put("url", "./channels.m3u");
+            LiveCatalog.appendSubscriptionFeeds(
+                    feeds, feed, owner, "https://" + owner + ".test/config.json", "");
         }
-        List<LiveCatalog.Source> scoped = LiveCatalog.sources(new org.json.JSONObject().put("lives", feeds).toString(), "");
-        check(scoped.size() == 2 && scoped.get(0).url.equals("https://alpha.test/channels.m3u")
-                && scoped.get(1).url.equals("https://beta.test/channels.m3u")
-                && scoped.get(1).owner.equals("beta")
-                && !scoped.get(0).selectionKey().equals(scoped.get(1).selectionKey()),
+        List<LiveCatalog.Source> scoped =
+                LiveCatalog.sources(new org.json.JSONObject().put("lives", feeds).toString(), "");
+        check(
+                scoped.size() == 2
+                        && scoped.get(0).url.equals("https://alpha.test/channels.m3u")
+                        && scoped.get(1).url.equals("https://beta.test/channels.m3u")
+                        && scoped.get(1).owner.equals("beta")
+                        && !scoped.get(0).selectionKey().equals(scoped.get(1).selectionKey()),
                 "same-named feeds retain their subscription, relative URL and independent selection");
 
         pluginCatalogues();

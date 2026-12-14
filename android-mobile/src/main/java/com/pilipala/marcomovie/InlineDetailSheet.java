@@ -32,6 +32,7 @@ final class InlineDetailSheet extends ViewGroup {
     private int stop = HALF;
     private float top;
     private int dockInset, dockBottom, dockClearance;
+    private int postureBottomInsetPx = -1;
     private boolean entering, dragging, fromGrip, tracking, horizontal;
     private float downX, downY, lastY;
     private ValueAnimator animation;
@@ -107,10 +108,17 @@ final class InlineDetailSheet extends ViewGroup {
         contentScroll = new ScrollView(a);
         contentScroll.setFillViewport(true);
         contentScroll.setVerticalScrollBarEnabled(false);
+        try {
+            contentScroll.setClipChildren(false);
+            contentScroll.setClipToPadding(false);
+        } catch (LinkageError ignored) {
+        }
         panel.addView(contentScroll, new LinearLayout.LayoutParams(-1, 0, 1f));
 
         // Draw the title last and reserve its measured height even at the highest stop.
         title.setPadding(a.dp(16), a.dp(14), a.dp(16), a.dp(10));
+        title.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        title.setContentDescription(title.getText());
         title.setShadowLayer(a.dp(4), 0, a.dp(1), 0xE6000000);
         title.setBackground(
                 new GradientDrawable(
@@ -119,11 +127,42 @@ final class InlineDetailSheet extends ViewGroup {
         addView(title);
     }
 
+    /**
+     * Updates sheet safe insets, snap stops, and bounds cleanly on fold/rotation/split-screen
+     * posture changes without detaching {@code lowerBody} or resetting {@code contentScroll} Y.
+     */
+    void applyPostureSpec(MobilePostureLayout.Spec spec) {
+        if (spec != null) {
+            postureBottomInsetPx =
+                    Math.max(0, Math.max(spec.combinedSafeInsetsPx.bottom, spec.bottomDockPx));
+            int hPad = Math.max(activity.dp(12), spec.horizontalMarginPx);
+            title.setPadding(hPad, activity.dp(14), hPad, activity.dp(10));
+        } else {
+            postureBottomInsetPx = -1;
+        }
+        requestLayout();
+        if (panel != null && getWidth() > 0 && getHeight() > 0) {
+            panel.invalidateOutline();
+        }
+    }
+
+    void syncTitleText(String workTitle) {
+        String clean = workTitle == null ? "" : workTitle.trim();
+        title.setText(clean);
+        title.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        title.setContentDescription(clean);
+    }
+
     void open(View body) {
         entering = true;
         stop = HALF;
-        contentScroll.addView(body, new ScrollView.LayoutParams(-1, -2));
-        contentScroll.scrollTo(0, 0);
+        if (body.getParent() instanceof ViewGroup && body.getParent() != contentScroll) {
+            ((ViewGroup) body.getParent()).removeView(body);
+        }
+        if (body.getParent() != contentScroll) {
+            contentScroll.addView(body, new ScrollView.LayoutParams(-1, -2));
+            contentScroll.scrollTo(0, 0);
+        }
         setVisibility(VISIBLE);
         requestLayout();
     }
@@ -137,7 +176,8 @@ final class InlineDetailSheet extends ViewGroup {
 
     @Override
     protected void onMeasure(int widthSpec, int heightSpec) {
-        int w = MeasureSpec.getSize(widthSpec), h = MeasureSpec.getSize(heightSpec);
+        int w = Math.max(0, MeasureSpec.getSize(widthSpec));
+        int h = Math.max(0, MeasureSpec.getSize(heightSpec));
         setMeasuredDimension(w, h);
         int width = MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY);
         title.measure(
@@ -151,22 +191,32 @@ final class InlineDetailSheet extends ViewGroup {
 
     @Override
     protected void onLayout(boolean changed, int l, int t, int r, int b) {
-        int titleH = title.getMeasuredHeight();
-        panel.layout(0, 0, getWidth(), panel.getMeasuredHeight());
-        title.layout(0, 0, getWidth(), titleH);
-        dockClearance = activity.navigationBarHeight() + activity.dp(8);
-        int dock = Math.max(titleH, getHeight() - grip.getHeight() - dockClearance);
+        int w = getWidth();
+        int h = getHeight();
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+        int titleH = Math.max(0, Math.min(h, title.getMeasuredHeight()));
+        int panelH = Math.max(0, panel.getMeasuredHeight());
+        panel.layout(0, 0, w, panelH);
+        title.layout(0, 0, w, titleH);
+        int bottomSafe =
+                postureBottomInsetPx >= 0 ? postureBottomInsetPx : activity.navigationBarHeight();
+        dockClearance = Math.max(0, bottomSafe) + activity.dp(8);
+        int gripH = Math.max(activity.dp(48), grip.getHeight());
+        int dock = Math.max(titleH, h - gripH - dockClearance);
         boolean resized = stops[OPEN] != titleH || stops[DOCK] != dock;
         stops[OPEN] = titleH;
         stops[DOCK] = dock;
-        stops[HALF] = titleH + Math.round((dock - titleH) * 0.48f);
-        if (entering && getHeight() > 0) {
+        stops[HALF] = titleH + Math.round(Math.max(0, dock - titleH) * 0.48f);
+        if (entering) {
             entering = false;
             position(dock);
             settle(HALF, true);
         } else if (resized) {
             cancelMotion();
-            position(stops[stop]);
+            int safeStop = Math.max(OPEN, Math.min(DOCK, stop));
+            position(stops[safeStop]);
         } else {
             position(top);
         }

@@ -46,6 +46,20 @@ public final class DecoderAudioFallbackChecks {
     }
 
     public static void main(String[] args) {
+        check(
+                DecoderRenderersFactory.retryUhdAllocation(
+                                1100, true, MimeTypes.VIDEO_H265, 3840, 2160)
+                        && DecoderRenderersFactory.retryUhdAllocation(
+                                -12, true, MimeTypes.VIDEO_H265, 3840, 1608)
+                        && !DecoderRenderersFactory.retryUhdAllocation(
+                                1101, true, MimeTypes.VIDEO_H265, 3840, 2160)
+                        && !DecoderRenderersFactory.retryUhdAllocation(
+                                1100, false, MimeTypes.VIDEO_H265, 3840, 2160)
+                        && !DecoderRenderersFactory.retryUhdAllocation(
+                                1100, true, MimeTypes.VIDEO_H265, 1920, 1080)
+                        && !DecoderRenderersFactory.retryUhdAllocation(
+                                1100, true, MimeTypes.VIDEO_H264, 3840, 2160),
+                "only UHD HEVC hardware buffer allocation errors get a handoff retry");
         // 1. Cinema surround MIMEs recognized
         for (String mime :
                 new String[] {

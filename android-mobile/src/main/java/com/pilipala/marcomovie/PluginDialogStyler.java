@@ -606,7 +606,11 @@ final class PluginDialogStyler {
                             ? Math.round(screenHeight * 0.88f)
                             : MobileBottomSheet.computeSafeSheetMaxHeightPx(
                                     screenHeight, a.statusBarHeight(), a.navigationBarHeight());
-            if (maxHeight > 0 && wlp.height > maxHeight) {
+            if (maxHeight > 0
+                    && (wlp.height > maxHeight
+                            || (!tv
+                                    && wlp.height == ViewGroup.LayoutParams.WRAP_CONTENT
+                                    && decor.getHeight() > maxHeight))) {
                 wlp.height = maxHeight;
                 changed = true;
             }
@@ -704,7 +708,115 @@ final class PluginDialogStyler {
 
         styleSubtree(a, cardRoot, cardRoot, winH, 0);
         styleAlertButtonBar(a, cardRoot);
+        if (!tv) {
+            ensureMobileDialogScrollable(a, cardRoot, winH);
+        }
         cardRoot.requestLayout();
+    }
+
+    /**
+     * Issue #246: Ensures tall mobile plugin authorization dialogs (custom AlertDialog panels or
+     * direct LinearLayout cards) never clip controls off-screen by wrapping non-scrollable custom
+     * content inside a ScrollView while keeping title and action buttons reachable.
+     */
+    private static void ensureMobileDialogScrollable(MainActivity a, ViewGroup cardRoot, int winH) {
+        if (cardRoot == null) return;
+        int maxDialogH =
+                MobileBottomSheet.computeSafeSheetMaxHeightPx(
+                        winH, a.statusBarHeight(), a.navigationBarHeight());
+        View customHolder = cardRoot.findViewById(android.R.id.custom);
+        if (customHolder instanceof ViewGroup) {
+            ViewGroup custom = (ViewGroup) customHolder;
+            if (custom.getChildCount() == 1) {
+                View only = custom.getChildAt(0);
+                if (only != null
+                        && !"plugin-dialog-auto-scroll".equals(only.getTag())
+                        && !containsVerticalScrollContainer(only)) {
+                    custom.removeView(only);
+                    ScrollView sv = new ScrollView(a);
+                    sv.setTag("plugin-dialog-auto-scroll");
+                    sv.setFillViewport(false);
+                    sv.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+                    sv.addView(
+                            only,
+                            new FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT));
+                    custom.addView(
+                            sv,
+                            new FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT));
+                }
+            }
+            if (custom.getParent() instanceof ViewGroup) {
+                View customPanel = (View) custom.getParent();
+                ViewGroup.LayoutParams cplp = customPanel.getLayoutParams();
+                if (cplp instanceof LinearLayout.LayoutParams && maxDialogH > 0) {
+                    LinearLayout.LayoutParams llp = (LinearLayout.LayoutParams) cplp;
+                    if (llp.weight <= 0f) {
+                        llp.weight = 1f;
+                        customPanel.setLayoutParams(llp);
+                    }
+                }
+            }
+            return;
+        }
+        if (cardRoot instanceof LinearLayout
+                && ((LinearLayout) cardRoot).getOrientation() == LinearLayout.VERTICAL
+                && cardRoot.getChildCount() >= 2
+                && !containsVerticalScrollContainer(cardRoot)) {
+            View pinnedButtons = null;
+            List<View> scrollChildren = new ArrayList<>();
+            for (int i = 0; i < cardRoot.getChildCount(); i++) {
+                View ch = cardRoot.getChildAt(i);
+                if ("buttonPanel".equals(resourceEntryName(ch))) {
+                    pinnedButtons = ch;
+                } else {
+                    scrollChildren.add(ch);
+                }
+            }
+            if (!scrollChildren.isEmpty()) {
+                cardRoot.removeAllViews();
+                ScrollView sv = new ScrollView(a);
+                sv.setTag("plugin-dialog-auto-scroll");
+                sv.setFillViewport(false);
+                sv.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+                LinearLayout inner = new LinearLayout(a);
+                inner.setOrientation(LinearLayout.VERTICAL);
+                for (View ch : scrollChildren) {
+                    inner.addView(ch);
+                }
+                sv.addView(
+                        inner,
+                        new FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT));
+                LinearLayout.LayoutParams svLp =
+                        new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+                cardRoot.addView(sv, svLp);
+                if (pinnedButtons != null) {
+                    cardRoot.addView(pinnedButtons);
+                }
+            }
+        }
+    }
+
+    private static boolean containsVerticalScrollContainer(View v) {
+        if (v == null) return false;
+        if (v instanceof ScrollView
+                || v instanceof ListView
+                || v instanceof android.webkit.WebView
+                || "plugin-dialog-auto-scroll".equals(v.getTag())) {
+            return true;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                if (containsVerticalScrollContainer(vg.getChildAt(i))) return true;
+            }
+        }
+        return false;
     }
 
     private static void clearAncestorsUpToDecor(View start, View stop) {
@@ -1686,10 +1798,13 @@ final class PluginDialogStyler {
                 lp.height = maxQr;
                 if (lp instanceof LinearLayout.LayoutParams) {
                     ((LinearLayout.LayoutParams) lp).gravity = Gravity.CENTER_HORIZONTAL;
-                    ((LinearLayout.LayoutParams) lp).topMargin = a.dp(tv ? 6 : 10);
-                    ((LinearLayout.LayoutParams) lp).bottomMargin = a.dp(tv ? 6 : 10);
+                    ((LinearLayout.LayoutParams) lp).topMargin = a.dp(tv ? 8 : 10);
+                    ((LinearLayout.LayoutParams) lp).bottomMargin = a.dp(tv ? 10 : 14);
                 } else if (lp instanceof FrameLayout.LayoutParams) {
-                    ((FrameLayout.LayoutParams) lp).gravity = Gravity.CENTER_HORIZONTAL;
+                    FrameLayout.LayoutParams flp = (FrameLayout.LayoutParams) lp;
+                    flp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+                    flp.topMargin = Math.max(flp.topMargin, a.dp(tv ? 6 : 8));
+                    flp.bottomMargin = Math.max(flp.bottomMargin, a.dp(tv ? 10 : 14));
                 }
                 iv.setLayoutParams(lp);
             }
@@ -1698,8 +1813,35 @@ final class PluginDialogStyler {
             qrPad.setCornerRadius(a.dp(16));
             qrPad.setColor(Color.WHITE);
             iv.setBackground(qrPad);
-            iv.setPadding(a.dp(8), a.dp(8), a.dp(8), a.dp(8));
+            int qPad = a.dp(tv ? 10 : 12);
+            iv.setPadding(qPad, qPad, qPad, qPad);
             iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+
+            // Issue #224: If a spider places QR + tip TextView directly inside the same
+            // FrameLayout (causing text to overlap the QR scan area), separate the text below QR.
+            if (iv.getParent() instanceof FrameLayout) {
+                FrameLayout parentFl = (FrameLayout) iv.getParent();
+                if (parentFl.getChildCount() >= 2) {
+                    int qrTop =
+                            lp instanceof FrameLayout.LayoutParams
+                                    ? ((FrameLayout.LayoutParams) lp).topMargin
+                                    : 0;
+                    int safeTextTop = qrTop + maxQr + a.dp(14);
+                    for (int i = 0; i < parentFl.getChildCount(); i++) {
+                        View sibling = parentFl.getChildAt(i);
+                        if (sibling == iv || !(sibling instanceof TextView)) continue;
+                        ViewGroup.LayoutParams slp = sibling.getLayoutParams();
+                        if (slp instanceof FrameLayout.LayoutParams) {
+                            FrameLayout.LayoutParams sflp = (FrameLayout.LayoutParams) slp;
+                            sflp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+                            if (sflp.topMargin < safeTextTop) {
+                                sflp.topMargin = safeTextTop;
+                                sibling.setLayoutParams(sflp);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

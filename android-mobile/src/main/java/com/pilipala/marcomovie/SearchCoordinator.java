@@ -29,9 +29,9 @@ public final class SearchCoordinator implements AutoCloseable {
         void source(Cms.Site site, List<Cms.Video> videos, Outcome outcome);
     }
 
-    static final int HTTP_CONCURRENCY = 8;
-    private static int baseThreads = 6;
-    private static int maxPoolThreads = 16;
+    static final int HTTP_CONCURRENCY = 16;
+    private static int baseThreads = 8;
+    private static int maxPoolThreads = 20;
     private static int wedgedWorkers = 0;
     static volatile Runnable onLowMemoryHook;
     private static final ConcurrentHashMap<String, AtomicInteger> WEDGED_SITES =
@@ -81,9 +81,13 @@ public final class SearchCoordinator implements AutoCloseable {
     private final int resultLimit;
     private final int maxConcurrency;
     private volatile boolean closed;
+    private volatile boolean paused;
     private volatile boolean oomAborted;
     private ScheduledFuture<?> deadline;
     private ScheduledFuture<?> exhaustionGraceFuture;
+    private long sessionDeadlineBaseMs;
+    private long sessionRunningSinceNanos;
+    private long sessionElapsedActiveMs;
     private int nextHttpJob, nextPluginJob, inFlightHttp, inFlightPlugin;
 
     public SearchCoordinator(Runner runner, Listener listener) {
@@ -115,18 +119,18 @@ public final class SearchCoordinator implements AutoCloseable {
     }
 
     static synchronized void configureThreads(int count) {
-        baseThreads = Math.max(2, Math.min(6, count));
+        baseThreads = Math.max(2, Math.min(16, count));
         syncPoolCapacity();
     }
 
     static synchronized void configureMaxPoolThreads(int cap) {
-        maxPoolThreads = Math.max(4, Math.min(16, cap));
+        maxPoolThreads = Math.max(4, Math.min(24, cap));
         syncPoolCapacity();
     }
 
     static int computePoolCapacity(int base, int wedged, int maxCap) {
-        int safeBase = Math.max(2, Math.min(6, base));
-        int safeCap = Math.max(safeBase, Math.min(16, maxCap));
+        int safeBase = Math.max(2, Math.min(16, base));
+        int safeCap = Math.max(safeBase, Math.min(24, maxCap));
         return Math.max(2, Math.min(safeCap, safeBase + Math.max(0, wedged)));
     }
 
@@ -245,18 +249,69 @@ public final class SearchCoordinator implements AutoCloseable {
         if (closed || !jobs.isEmpty()) throw new IllegalStateException("Search already started");
         for (Cms.Site site : sites) jobs.add(new Job(site, query));
         ACTIVE_COORDINATORS.add(this);
+        sessionDeadlineBaseMs = sessionMs;
+        sessionElapsedActiveMs = 0L;
+        sessionRunningSinceNanos = System.nanoTime();
+        scheduleSessionDeadline(sessionMs);
+        pump();
+    }
+
+    private synchronized void scheduleSessionDeadline(long delayMs) {
+        if (deadline != null) {
+            deadline.cancel(false);
+            deadline = null;
+        }
+        if (closed || paused) return;
         deadline =
                 TIMER.schedule(
                         () -> {
+                            synchronized (SearchCoordinator.this) {
+                                if (closed || paused) return;
+                            }
                             for (Job job : jobs)
                                 job.finish(
                                         Collections.emptyList(),
                                         job.started ? Outcome.TIMEOUT : Outcome.BUSY);
                             unregisterCoordinator();
                         },
-                        sessionMs,
+                        Math.max(100L, delayMs),
                         TimeUnit.MILLISECONDS);
+    }
+
+    public synchronized boolean pause() {
+        if (closed || paused) return false;
+        paused = true;
+        if (sessionRunningSinceNanos > 0L) {
+            sessionElapsedActiveMs +=
+                    Math.max(
+                            0L,
+                            TimeUnit.NANOSECONDS.toMillis(
+                                    System.nanoTime() - sessionRunningSinceNanos));
+            sessionRunningSinceNanos = 0L;
+        }
+        if (deadline != null) {
+            deadline.cancel(false);
+            deadline = null;
+        }
+        if (exhaustionGraceFuture != null) {
+            exhaustionGraceFuture.cancel(false);
+            exhaustionGraceFuture = null;
+        }
+        return true;
+    }
+
+    public synchronized boolean resume() {
+        if (closed || !paused) return false;
+        paused = false;
+        long remaining = Math.max(5000L, sessionDeadlineBaseMs - sessionElapsedActiveMs);
+        sessionRunningSinceNanos = System.nanoTime();
+        scheduleSessionDeadline(remaining);
         pump();
+        return true;
+    }
+
+    public boolean isPaused() {
+        return paused && !closed;
     }
 
     private synchronized void unregisterCoordinator() {
@@ -312,7 +367,7 @@ public final class SearchCoordinator implements AutoCloseable {
     }
 
     private synchronized void pump() {
-        if (closed) return;
+        if (closed || paused) return;
         if (oomAborted) {
             for (Job remaining : jobs) {
                 if (!remaining.done.get()) {
@@ -433,10 +488,18 @@ public final class SearchCoordinator implements AutoCloseable {
             }
             runningThread = Thread.currentThread();
             started = true;
+            long effectiveRequestMs =
+                    (site.timeout > 0 && requestMs >= 1000L)
+                            ? Math.min(Math.max(3000L, site.timeout * 1000L), 30_000L)
+                            : requestMs;
+            RequestScope currentScope = RequestScope.current();
+            if (currentScope != null) {
+                currentScope.configureSearchBudget(effectiveRequestMs);
+            }
             timeout =
                     TIMER.schedule(
                             () -> finish(Collections.emptyList(), Outcome.TIMEOUT),
-                            requestMs,
+                            effectiveRequestMs,
                             TimeUnit.MILLISECONDS);
             try {
                 List<Cms.Video> raw = runner.search(site, query);
@@ -547,8 +610,12 @@ public final class SearchCoordinator implements AutoCloseable {
     public synchronized void close() {
         if (closed) return;
         closed = true;
+        paused = false;
         unregisterCoordinator();
-        if (deadline != null) deadline.cancel(false);
+        if (deadline != null) {
+            deadline.cancel(false);
+            deadline = null;
+        }
         for (Job job : jobs) job.cancel();
         NETWORK.purge();
         HTTP_NETWORK.purge();

@@ -147,6 +147,140 @@ final class M6IntegrationChecks {
         };
     }
 
+    private static void checkLegacyLogoMigration(Context ctx) throws Exception {
+        String oldUrl = "https://image.example.invalid/original.png";
+        String sourceKey = SeriesScrapeStore.primaryKey("first", "77");
+        String secondKey = SeriesScrapeStore.primaryKey("other", "88");
+        String screenedKey = SeriesScrapeStore.primaryKey("last-release", "77");
+        String reboundKey = SeriesScrapeStore.primaryKey("rebound", "77");
+        String oldEnglish = "https://image.example.invalid/076-en.png";
+        String newChinese = "https://image.example.invalid/077-cn.png";
+        org.json.JSONObject screened =
+                new org.json.JSONObject()
+                        .put("matchedTitle", "已核验作品")
+                        .put("year", "2026")
+                        .put("subjectId", "123")
+                        .put("screenedTitleLogoUrl", oldEnglish);
+        SharedPreferences prefs = ctx.getSharedPreferences("series_scrape_overrides", 0);
+        org.json.JSONObject old =
+                new org.json.JSONObject()
+                        .put("matchedTitle", "同名剧")
+                        .put("year", "2010")
+                        .put("metadataSource", "douban")
+                        .put("subjectId", "1234567")
+                        .put("logoUrl", oldUrl);
+        prefs.edit()
+                .putString(
+                        "records_v1",
+                        new org.json.JSONObject()
+                                .put(sourceKey, old)
+                                .put(secondKey, new org.json.JSONObject().put("logoUrl", oldUrl))
+                                .put(screenedKey, screened)
+                                .put(reboundKey, screened)
+                                .toString())
+                .apply();
+
+        SeriesScrapeStore.OverrideRecord first = SeriesScrapeStore.load(ctx, "first", "77", "同名剧");
+        check(
+                first.logoUrl.isEmpty()
+                        && oldUrl.equals(first.copy().toJson().optString("logoUrl")),
+                "A legacy logo is retained as an unverified candidate across record copies");
+        SeriesScrapeStore.saveArtworkOverride(
+                ctx, "unrelated", "12", "另一部剧", "https://img.example.invalid/bg", "");
+        org.json.JSONObject saved = new org.json.JSONObject(prefs.getString("records_v1", ""));
+        check(
+                oldUrl.equals(saved.getJSONObject(sourceKey).optString("logoUrl"))
+                        && oldUrl.equals(saved.getJSONObject(secondKey).optString("logoUrl"))
+                        && !saved.getJSONObject(secondKey).has("screenedTitleLogoUrl"),
+                "Saving an unrelated show preserves even a legacy record containing only a logo");
+
+        SeriesScrapeStore.confirmResolvedLogo(ctx, "", "77", "同名剧", "2010", oldUrl);
+        SeriesScrapeStore.confirmResolvedLogo(ctx, "other", "77", "同名剧", "2010", oldUrl);
+        SeriesScrapeStore.confirmResolvedLogo(ctx, "first", "77", "同名剧", "2010", oldUrl + "?other");
+        check(
+                SeriesScrapeStore.load(ctx, "first", "77", "同名剧").logoUrl.isEmpty(),
+                "An unrelated item, missing site or different selected URL cannot promote old artwork");
+        SeriesScrapeStore.confirmResolvedLogo(ctx, "first", "77", "同名剧", "2010", oldUrl);
+        first.hideSpecials = true;
+        SeriesScrapeStore.save(ctx, "first", "77", "同名剧", first);
+        saved = new org.json.JSONObject(prefs.getString("records_v1", ""));
+        check(
+                oldUrl.equals(saved.getJSONObject(sourceKey).optString("catalogTitleLogoUrl"))
+                        && !saved.getJSONObject(sourceKey).has("logoUrl")
+                        && !saved.getJSONObject(secondKey).has("screenedTitleLogoUrl"),
+                "A matching current selection promotes only its item and survives an older dialog save");
+
+        SeriesScrapeStore.OverrideRecord second = SeriesScrapeStore.load(ctx, "other", "88", "旧剧");
+        second.subjectId = "9999999";
+        second.matchedTitle = "另一个匹配";
+        SeriesScrapeStore.save(ctx, "other", "88", "旧剧", second);
+        SeriesScrapeStore.confirmResolvedLogo(ctx, "other", "88", "旧剧", "2010", oldUrl);
+        check(
+                SeriesScrapeStore.load(ctx, "other", "88", "旧剧").logoUrl.isEmpty(),
+                "Rebinding to a different work discards the previous unverified candidate");
+
+        SeriesScrapeStore.OverrideRecord remake = new SeriesScrapeStore.OverrideRecord();
+        remake.matchedTitle = "同名剧";
+        remake.year = "2020";
+        remake.backdropUrl = "https://image.example.invalid/remake.jpg";
+        SeriesScrapeStore.save(ctx, "remake", "77", "同名剧", remake);
+        check(
+                oldUrl.equals(SeriesScrapeStore.load(ctx, "newsite", "new", "同名剧", "2010").logoUrl)
+                        && SeriesScrapeStore.load(ctx, "newsite", "new", "同名剧", "2020")
+                                .logoUrl
+                                .isEmpty()
+                        && SeriesScrapeStore.load(ctx, "newsite", "new", "同名剧").logoUrl.isEmpty()
+                        && SeriesScrapeStore.load(ctx, "", "77", "同名剧").logoUrl.isEmpty(),
+                "Backdrop-only updates preserve another edition's screened logo and ambiguous item IDs do not share it");
+
+        SeriesScrapeStore.OverrideRecord migrated =
+                SeriesScrapeStore.load(ctx, "last-release", "77", "已核验作品", "2026");
+        check(
+                migrated.logoUrl.isEmpty()
+                        && oldEnglish.equals(
+                                SeriesScrapeStore.previousScreenedLogo(
+                                        ctx, "last-release", "77", "已核验作品", "2026"))
+                        && oldEnglish.equals(
+                                saved.getJSONObject(screenedKey).optString("screenedTitleLogoUrl"))
+                        && SeriesScrapeStore.previousScreenedLogo(
+                                        ctx, "last-release", "77", "已核验作品", "2010")
+                                .isEmpty()
+                        && SeriesScrapeStore.previousScreenedLogo(
+                                        ctx, "last-release", "77", "另一作品", "2026")
+                                .isEmpty()
+                        && SeriesScrapeStore.previousScreenedLogo(ctx, "", "77", "已核验作品", "2026")
+                                .isEmpty()
+                        && SeriesScrapeStore.previousScreenedLogo(ctx, "other", "88", "旧剧", "2010")
+                                .isEmpty(),
+                "Only the exact work and item may use a 0.7.6 screened logo as offline fallback");
+        SeriesScrapeStore.confirmResolvedLogo(
+                ctx, "last-release", "77", "已核验作品", "2026", newChinese);
+        migrated.hideSpecials = true;
+        SeriesScrapeStore.save(ctx, "last-release", "77", "已核验作品", migrated);
+        saved = new org.json.JSONObject(prefs.getString("records_v1", ""));
+        check(
+                newChinese.equals(saved.getJSONObject(screenedKey).getString("catalogTitleLogoUrl"))
+                        && !saved.getJSONObject(screenedKey).has("screenedTitleLogoUrl")
+                        && SeriesScrapeStore.previousScreenedLogo(
+                                        ctx, "last-release", "77", "已核验作品", "2026")
+                                .isEmpty(),
+                "The current Chinese pick replaces the previous English URL and survives an older dialog saving");
+        SeriesScrapeStore.OverrideRecord originalBinding =
+                SeriesScrapeStore.load(ctx, "rebound", "77", "已核验作品");
+        SeriesScrapeStore.OverrideRecord changedBinding = originalBinding.copy();
+        changedBinding.subjectId = "456";
+        SeriesScrapeStore.save(ctx, "rebound", "77", "已核验作品", changedBinding);
+        SeriesScrapeStore.confirmResolvedLogo(ctx, "rebound", "77", "已核验作品", "2026", oldEnglish);
+        SeriesScrapeStore.save(ctx, "rebound", "77", "已核验作品", originalBinding);
+        check(
+                "456".equals(SeriesScrapeStore.load(ctx, "rebound", "77", "已核验作品").subjectId)
+                        && SeriesScrapeStore.previousScreenedLogo(
+                                        ctx, "rebound", "77", "已核验作品", "2026")
+                                .isEmpty()
+                        && SeriesScrapeStore.load(ctx, "rebound", "77", "已核验作品").logoUrl.isEmpty(),
+                "Rebinding even a same-titled work drops the screened fallback and rejects a stale dialog");
+    }
+
     public static void main(String[] args) throws Exception {
         Path root = Paths.get(".").toAbsolutePath().normalize();
         String tvDir = "android-tv/src/main/java/com/pilipala/marcomovie/";
@@ -218,7 +352,8 @@ final class M6IntegrationChecks {
         check(
                 miniSrc.contains("TvArtisticTitleView titleView = new TvArtisticTitleView(a);")
                         && miniSrc.contains("titleView.setCompactMode(true);")
-                        && miniSrc.contains("TvInPlayerSourceSwitcher.buildMiniSwitchButton(a, controls)")
+                        && miniSrc.contains(
+                                "TvInPlayerSourceSwitcher.buildMiniSwitchButton(a, controls)")
                         && miniSrc.contains("switchSourceBtn.setNextFocusUpId(aboveActionId)"),
                 "MiniDetails mounts compact TvArtisticTitleView and wires TvInPlayerSourceSwitcher");
         check(
@@ -234,7 +369,8 @@ final class M6IntegrationChecks {
                         && homeSrc.contains("VideoFilterDialog.show("),
                 "HomeScreen wires HomeDock insets/revealTopBarFromUp, passes artwork to openCurated, and delegates filter dialog");
         check(
-                ctrlSrc.contains("TvInPlayerSourceSwitcher.chooseLineOrSource(a, this, onCancelBack);")
+                ctrlSrc.contains(
+                                "TvInPlayerSourceSwitcher.chooseLineOrSource(a, this, onCancelBack);")
                         && ctrlSrc.contains("if (a.controlsVisible) a.showControls(false);"),
                 "PlaybackControls delegates non-live chooseLine to TvInPlayerSourceSwitcher and hides controls before live drawer");
 
@@ -248,8 +384,10 @@ final class M6IntegrationChecks {
                 TvV17Theme.BACKGROUND == 0xff0d0f14,
                 "TvV17Theme.BACKGROUND canonical color is 0xff0d0f14");
 
-        // 7. M7 Remediation: SeriesScrapeStore <-> ImmersivePoster artwork override & cache invalidation seam
+        // 7. M7 Remediation: SeriesScrapeStore <-> ImmersivePoster artwork override & cache
+        // invalidation seam
         Context ctx = createInMemoryPrefsContext();
+        checkLegacyLogoMigration(ctx);
         ImmersivePoster.clearBundleCache();
 
         SeriesScrapeStore.saveArtworkOverride(
@@ -301,9 +439,7 @@ final class M6IntegrationChecks {
         // Removing override invalidates ARTWORK_BUNDLE_CACHE immediately
         SeriesScrapeStore.remove(ctx, "wogg", "vod_42", "庆余年");
         ImmersivePoster.ArtworkBundle b3 = ImmersivePoster.peekResolvedArtwork(ctx, probeItem);
-        check(
-                b3 == null,
-                "SeriesScrapeStore.remove invalidates ARTWORK_BUNDLE_CACHE immediately");
+        check(b3 == null, "SeriesScrapeStore.remove invalidates ARTWORK_BUNDLE_CACHE immediately");
 
         // TvSeriesScrapeDialog save + saveArtworkOverride(cand.title) sequence resolves cleanly
         SeriesScrapeStore.OverrideRecord dlgRec = new SeriesScrapeStore.OverrideRecord();
@@ -316,8 +452,7 @@ final class M6IntegrationChecks {
         Cms.Video santiItem = new Cms.Video();
         santiItem.id = "vod_55";
         santiItem.title = "三体";
-        ImmersivePoster.ArtworkBundle bSanti =
-                ImmersivePoster.peekResolvedArtwork(ctx, santiItem);
+        ImmersivePoster.ArtworkBundle bSanti = ImmersivePoster.peekResolvedArtwork(ctx, santiItem);
         check(
                 bSanti != null
                         && "https://santi.example.invalid/bg.jpg".equals(bSanti.backdropUrl)
@@ -343,7 +478,8 @@ final class M6IntegrationChecks {
                         && homeSrc.contains("removeOnGlobalFocusChangeListener(homeFocusListener)"),
                 "TvDetailHost refreshes artwork on scrape update & ViewTreeObserver listeners detach on exit");
 
-        // 8. M7 Real-Device Visual Fixes: TvV17DetailScreen scroll below topbar & SettingsScreen 110%/120% rail scroll
+        // 8. M7 Real-Device Visual Fixes: TvV17DetailScreen scroll below topbar & SettingsScreen
+        // 110%/120% rail scroll
         int detTop100 = TvV17DetailScreen.computeScrollTopMarginPx(132);
         int detTop110 = TvV17DetailScreen.computeScrollTopMarginPx(145);
         int detTop120 = TvV17DetailScreen.computeScrollTopMarginPx(158);
@@ -379,8 +515,10 @@ final class M6IntegrationChecks {
                 "SettingsScreen computes non-negative scrollable rail budget beneath pinned footer at 120% scale");
         check(
                 setSrc.contains("railScroll.setTag(\"tv-settings-left-rail-scroll\");")
-                        && setSrc.contains("navigation.addView(railScroll, new LinearLayout.LayoutParams(-1, 0, 1f));")
-                        && setSrc.contains("tvCategory(railList, spec.index, spec.title, spec.navTag);")
+                        && setSrc.contains(
+                                "navigation.addView(railScroll, new LinearLayout.LayoutParams(-1, 0, 1f));")
+                        && setSrc.contains(
+                                "tvCategory(railList, spec.index, spec.title, spec.navTag);")
                         && setSrc.contains("brandFoot.setTag(\"tv-settings-brand-foot\");")
                         && setSrc.indexOf("navigation.addView(railScroll,")
                                 < setSrc.indexOf("navigation.addView(brandFoot,"),

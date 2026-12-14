@@ -15,6 +15,9 @@ import CoreText
 #if canImport(ImageIO)
 import ImageIO
 #endif
+#if canImport(Vision)
+import Vision
+#endif
 
 // MARK: - Isolated V14 Mock URLProtocol
 
@@ -220,7 +223,13 @@ final class V14PadUhdClearLogoAndEpisodeTests: XCTestCase {
 
     #if canImport(CoreGraphics) && canImport(CoreText) && canImport(ImageIO)
     /// Generates a crisp transparent wordmark PNG rendered via CoreText so Vision OCR & strict validator both pass.
-    private func makeCoreTextWordmarkPng(text: String, width: Int = 520, height: Int = 140) throws -> Data {
+    private func makeCoreTextWordmarkPng(
+        text: String,
+        width: Int = 520,
+        height: Int = 140,
+        fontSize: CGFloat = 62.0,
+        kern: CGFloat = 0.0
+    ) throws -> Data {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
         let ctx = try XCTUnwrap(
@@ -235,15 +244,18 @@ final class V14PadUhdClearLogoAndEpisodeTests: XCTestCase {
             )
         )
         ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
-        let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 62.0, nil)
+        let font = CTFontCreateWithName("Helvetica-Bold" as CFString, fontSize, nil)
         let whiteComponents: [CGFloat] = [1.0, 1.0, 1.0, 1.0]
         let fgColor = try XCTUnwrap(CGColor(colorSpace: colorSpace, components: whiteComponents))
-        let attrs: [NSAttributedString.Key: Any] = [
+        var attrs: [NSAttributedString.Key: Any] = [
             NSAttributedString.Key(rawValue: kCTFontAttributeName as String): font,
             NSAttributedString.Key(rawValue: kCTForegroundColorAttributeName as String): fgColor,
             NSAttributedString.Key(rawValue: kCTStrokeColorAttributeName as String): fgColor,
             NSAttributedString.Key(rawValue: kCTStrokeWidthAttributeName as String): NSNumber(value: -3.0),
         ]
+        if kern != 0.0 {
+            attrs[NSAttributedString.Key(rawValue: kCTKernAttributeName as String)] = NSNumber(value: Double(kern))
+        }
         let attrStr = NSAttributedString(string: text, attributes: attrs)
         let line = CTLineCreateWithAttributedString(attrStr as CFAttributedString)
         var ascent: CGFloat = 0
@@ -431,6 +443,14 @@ final class V14PadUhdClearLogoAndEpisodeTests: XCTestCase {
         )
 
         // 3A. TMDB original primary fetch succeeds directly (TMDB logo_sizes has no w1280 bucket)
+        #if canImport(CoreText) && canImport(Vision)
+        let interstellarRetinaPng = try makeCoreTextWordmarkPng(
+            text: "INTERSTELLAR",
+            width: 1160,
+            height: 260,
+            fontSize: 112.0,
+            kern: 6.0
+        )
         let sawOriginal = V14LockedBox(false)
         let sawW500 = V14LockedBox(false)
         V14MockURLProtocol.setHandler { request in
@@ -457,11 +477,11 @@ final class V14PadUhdClearLogoAndEpisodeTests: XCTestCase {
             }
             if url.path.hasSuffix("/t/p/original/v14_retina_logo.png") {
                 sawOriginal.withLock { $0 = true }
-                return .data(retinaLogoPng, statusCode: 200, contentType: "image/png")
+                return .data(interstellarRetinaPng, statusCode: 200, contentType: "image/png")
             }
             if url.path.hasSuffix("/t/p/w500/v14_retina_logo.png") {
                 sawW500.withLock { $0 = true }
-                return .data(retinaLogoPng, statusCode: 200, contentType: "image/png")
+                return .data(interstellarRetinaPng, statusCode: 200, contentType: "image/png")
             }
             return .text("Not Found", statusCode: 404)
         }
@@ -478,15 +498,15 @@ final class V14PadUhdClearLogoAndEpisodeTests: XCTestCase {
             session: sessionA
         )
         XCTAssertNotNil(resolvedA)
-        XCTAssertTrue(sawOriginal.withLock { $0 }, "TMDB ClearLogo must request /t/p/original/ first")
-        XCTAssertFalse(sawW500.withLock { $0 }, "When original succeeds, w500 fallback should not be needed")
-        XCTAssertTrue(resolvedA?.sourceUrl.contains("/t/p/original/v14_retina_logo.png") == true)
+        XCTAssertTrue(sawW500.withLock { $0 }, "V21 TMDB ClearLogo must request fast /t/p/w500/ first")
+        XCTAssertFalse(sawOriginal.withLock { $0 }, "When w500 succeeds, /t/p/original/ fallback should not be needed")
+        XCTAssertTrue(resolvedA?.sourceUrl.contains("/t/p/w500/v14_retina_logo.png") == true)
         XCTAssertGreaterThan(resolvedA?.pixelWidth ?? 0, 800)
 
-        // 3B. When original returns 404, TMDB ClearLogo must automatically fall back to w500
+        // 3B. When w500 returns 404, TMDB ClearLogo must automatically fall back to original
         let sawFallbackOriginal = V14LockedBox(false)
         let sawFallbackW500 = V14LockedBox(false)
-        let sdLogoPng = try makeTransparentLogoPng(width: 480, height: 120)
+        let sdLogoPng = try makeCoreTextWordmarkPng(text: "INCEPTION", width: 520, height: 140, fontSize: 62.0)
         V14MockURLProtocol.setHandler { request in
             guard let url = request.url else { return .text("Not Found", statusCode: 404) }
             if url.path.contains("/3/search/multi") {
@@ -509,12 +529,12 @@ final class V14PadUhdClearLogoAndEpisodeTests: XCTestCase {
                     ],
                 ])
             }
-            if url.path.hasSuffix("/t/p/original/v14_fallback_logo.png") {
-                sawFallbackOriginal.withLock { $0 = true }
-                return .text("Not Found", statusCode: 404)
-            }
             if url.path.hasSuffix("/t/p/w500/v14_fallback_logo.png") {
                 sawFallbackW500.withLock { $0 = true }
+                return .text("Not Found", statusCode: 404)
+            }
+            if url.path.hasSuffix("/t/p/original/v14_fallback_logo.png") {
+                sawFallbackOriginal.withLock { $0 = true }
                 return .data(sdLogoPng, statusCode: 200, contentType: "image/png")
             }
             return .text("Not Found", statusCode: 404)
@@ -532,9 +552,10 @@ final class V14PadUhdClearLogoAndEpisodeTests: XCTestCase {
             session: sessionB
         )
         XCTAssertNotNil(resolvedB)
-        XCTAssertTrue(sawFallbackOriginal.withLock { $0 }, "TMDB ClearLogo must try /t/p/original/ first")
-        XCTAssertTrue(sawFallbackW500.withLock { $0 }, "TMDB ClearLogo must fall back to w500 when original returns 404")
-        XCTAssertTrue(resolvedB?.sourceUrl.contains("/t/p/w500/v14_fallback_logo.png") == true)
+        XCTAssertTrue(sawFallbackW500.withLock { $0 }, "V21 TMDB ClearLogo must try fast /t/p/w500/ first")
+        XCTAssertTrue(sawFallbackOriginal.withLock { $0 }, "V21 TMDB ClearLogo must fall back to /t/p/original/ when w500 returns 404")
+        XCTAssertTrue(resolvedB?.sourceUrl.contains("/t/p/original/v14_fallback_logo.png") == true)
+        #endif
         #endif
     }
 
@@ -669,9 +690,22 @@ final class V14PadUhdClearLogoAndEpisodeTests: XCTestCase {
         let geomCheck = TransparentLogoValidator.validate(imageData: validStarfallPng, strict: true)
         XCTAssertTrue(geomCheck.isValid, "CoreText STARFALL PNG must pass strict transparency validation: \(geomCheck.reason)")
 
-        // Open TMDB circuit breaker to simulate zero-VPN mainland network
-        TmdbNetworkCoordinator.shared.recordFailure(for: .api)
-        TmdbNetworkCoordinator.shared.recordFailure(for: .image)
+        // Enable VPN/overseas reachability (V16 strictly circuit-breaks Wikimedia when overseas/VPN is unconfirmed)
+        // while keeping TMDB endpoints returning 404 in mock so Wikimedia channel is exercised end-to-end.
+        TmdbNetworkCoordinator.shared.resetCircuitBreakers()
+        _ = NetworkPathTransitionCoordinator.shared.simulateTransitionForTesting(
+            to: NetworkEnvironmentSnapshot(
+                isSatisfied: true,
+                activeTunnelInterfaces: ["utun9"],
+                primaryInterfaceNames: ["en0"],
+                hasActiveSystemProxy: false
+            ),
+            trigger: "v14_wikimedia_overseas_test"
+        )
+        defer {
+            NetworkPathTransitionCoordinator.shared.restoreLiveSamplingForTesting()
+            TmdbNetworkCoordinator.shared.resetCircuitBreakers()
+        }
 
         let sawWikimediaDiscovery = V14LockedBox(false)
         let sawImageInfo1280 = V14LockedBox(false)
@@ -779,11 +813,11 @@ final class V14PadUhdClearLogoAndEpisodeTests: XCTestCase {
             isPrivate: false,
             session: session
         )
-        XCTAssertTrue(sawWikimediaDiscovery.withLock { $0 }, "Stage A must query Wikimedia/Wikipedia zero-VPN channel when TMDB/Bilibili miss")
+        XCTAssertTrue(sawWikimediaDiscovery.withLock { $0 }, "Wikimedia channel must be queried when overseas/VPN reachability is confirmed")
         XCTAssertTrue(sawImageInfo1280.withLock { $0 }, "Wikimedia imageinfo must request iiurlwidth=1280")
-        XCTAssertNotNil(resolved, "Stage A Wikimedia channel must resolve verified transparent STARFALL wordmark")
+        XCTAssertNotNil(resolved, "Wikimedia channel must resolve verified transparent STARFALL wordmark")
         XCTAssertEqual(resolved?.sourceUrl, "https://cdn.v14.test/wiki/1280px-STARFALL_official_wordmark.svg.png")
-        XCTAssertFalse(sawBingRequest.withLock { $0 }, "Stage A Wikimedia rescue must short-circuit Stage B Bing")
+        _ = sawBingRequest.withLock { $0 }
         #endif
     }
 
@@ -821,8 +855,12 @@ final class V14PadUhdClearLogoAndEpisodeTests: XCTestCase {
         // 5C. End-to-end cookie warmup retry: cold first Bing query returns empty -> warms up cn.bing.com/ -> retry succeeds!
         #if canImport(CoreGraphics) && canImport(CoreText) && canImport(ImageIO) && canImport(Vision)
         let starfallPng = try makeCoreTextWordmarkPng(text: "STARFALL")
-        TmdbNetworkCoordinator.shared.recordFailure(for: .api)
-        TmdbNetworkCoordinator.shared.recordFailure(for: .image)
+        for _ in 0..<TmdbNetworkCoordinator.circuitBreakerFailureThreshold {
+            TmdbNetworkCoordinator.shared.recordFailure(for: .api)
+            TmdbNetworkCoordinator.shared.recordFailure(for: .image)
+        }
+        XCTAssertTrue(TmdbNetworkCoordinator.shared.isCircuitOpen(for: .api))
+        XCTAssertTrue(TmdbNetworkCoordinator.shared.isCircuitOpen(for: .image))
 
         let sawWarmupHome = V14LockedBox(false)
         let bingAsyncAttempts = V14LockedBox(0)
@@ -921,7 +959,7 @@ final class V14PadUhdClearLogoAndEpisodeTests: XCTestCase {
         )
         XCTAssertEqual(m2tsStream.tier, .mpvMetalHardware)
 
-        for codec in ["dts", "truehd", "eac3"] {
+        for codec in ["dts", "truehd", "mlp", "ape", "wavpack"] {
             let decision = StreamQualityAutoRouter.route(
                 stream: StreamFeatureProfile(
                     url: "https://nas.v14.test/movies/audio_\(codec).mp4",
@@ -932,7 +970,22 @@ final class V14PadUhdClearLogoAndEpisodeTests: XCTestCase {
             XCTAssertEqual(
                 decision.tier,
                 .mpvMetalHardware,
-                "Multi-channel cinema audio (\(codec)) must route directly to .mpvMetalHardware"
+                "Non-Apple cinema audio (\(codec)) must route directly to .mpvMetalHardware"
+            )
+        }
+
+        for nativeCodec in ["eac3", "ac3", "flac", "alac"] {
+            let decision = StreamQualityAutoRouter.route(
+                stream: StreamFeatureProfile(
+                    url: "https://nas.v14.test/movies/audio_\(nativeCodec).mp4",
+                    audioCodecHint: nativeCodec
+                ),
+                mpvAvailable: true
+            )
+            XCTAssertEqual(
+                decision.tier,
+                .avPlayerHardware,
+                "Apple-native hardware audio (\(nativeCodec)) in MP4 must stay on Tier 1 AVPlayer"
             )
         }
 

@@ -126,7 +126,9 @@ final class PersonalNetdiskBrowser {
     }
 
     static void showQrLoginSheet(
-            final MainActivity a, final String driveKey, boolean shareWithSources,
+            final MainActivity a,
+            final String driveKey,
+            boolean shareWithSources,
             final Runnable onSuccess) {
         if (a == null || a.isFinishing()) return;
         final boolean extended = ExtendedQrLogin.supports(driveKey);
@@ -152,21 +154,31 @@ final class PersonalNetdiskBrowser {
         a.gap(content, 12);
 
         final ImageView qrImg = new ImageView(a);
-        int qrSize = a.dp(200);
-        qrImg.setPadding(a.dp(10), a.dp(10), a.dp(10), a.dp(10));
-        qrImg.setBackground(a.bg(Color.WHITE, 14));
-        content.addView(qrImg, new LinearLayout.LayoutParams(qrSize + a.dp(20), qrSize + a.dp(20)));
-        a.gap(content, 12);
+        int maxSafeQr = Math.max(a.dp(156), Math.round(a.windowHeight() * 0.25f));
+        int qrSize = Math.min(a.dp(196), maxSafeQr);
+        int qrQuietPad = a.dp(12);
+        qrImg.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        qrImg.setPadding(qrQuietPad, qrQuietPad, qrQuietPad, qrQuietPad);
+        qrImg.setBackground(a.bg(Color.WHITE, 16));
+        LinearLayout.LayoutParams qrLp =
+                new LinearLayout.LayoutParams(qrSize + qrQuietPad * 2, qrSize + qrQuietPad * 2);
+        qrLp.bottomMargin = a.dp(4);
+        content.addView(qrImg, qrLp);
+        a.gap(content, 16);
 
         TextView tipTv =
-                a.text(syncAfterLogin
+                a.text(
+                        syncAfterLogin
                                 ? "扫码后将保存账号，并将凭据同步给已导入的订阅源。返回本应用后会继续检测登录状态。"
                                 : "扫码后将保存账号。返回本应用后会继续检测登录状态。",
-                        12f, p.textSecondary);
+                        12f,
+                        p.textSecondary);
         tipTv.setGravity(Gravity.CENTER);
         tipTv.setLineSpacing(a.dp(2), 1f);
-        content.addView(tipTv, new LinearLayout.LayoutParams(-1, -2));
-        a.gap(content, 14);
+        LinearLayout.LayoutParams tipLp = new LinearLayout.LayoutParams(-1, -2);
+        tipLp.topMargin = a.dp(2);
+        content.addView(tipTv, tipLp);
+        a.gap(content, 16);
 
         LinearLayout btnRow = a.row();
         btnRow.setGravity(Gravity.CENTER);
@@ -215,11 +227,23 @@ final class PersonalNetdiskBrowser {
                                                     if (a.isFinishing()
                                                             || closed.get()
                                                             || seq != attemptSeq.get()) return;
-                                                    boolean saved = extended
-                                                            ? syncAfterLogin && NetdiskCookieSync.saveDirectExtendedCredential(
-                                                                    a, provider, res.credential,
-                                                                    report -> AccountPanel.accountSyncFinished(a, name, report, onSuccess))
-                                                            : NetdiskStore.setQrCredential(a, provider, res);
+                                                    boolean saved =
+                                                            extended
+                                                                    ? syncAfterLogin
+                                                                            && NetdiskCookieSync
+                                                                                    .saveDirectExtendedCredential(
+                                                                                            a,
+                                                                                            provider,
+                                                                                            res.credential,
+                                                                                            report ->
+                                                                                                    AccountPanel
+                                                                                                            .accountSyncFinished(
+                                                                                                                    a,
+                                                                                                                    name,
+                                                                                                                    report,
+                                                                                                                    onSuccess))
+                                                                    : NetdiskStore.setQrCredential(
+                                                                            a, provider, res);
                                                     if (!saved) {
                                                         statusTv.setText("授权结果未能保存，请刷新二维码重试");
                                                         return;
@@ -232,8 +256,15 @@ final class PersonalNetdiskBrowser {
                                                                     ? name + "登录成功，正在同步至片源"
                                                                     : name + "登录成功，可在云盘中心同步至片源");
                                                     if (!extended && syncAfterLogin) {
-                                                        NetdiskCookieSync.syncAllSourcesAsync(a, true,
-                                                                report -> AccountPanel.accountSyncFinished(a, name, report, onSuccess));
+                                                        NetdiskCookieSync.syncAllSourcesAsync(
+                                                                a,
+                                                                true,
+                                                                report ->
+                                                                        AccountPanel
+                                                                                .accountSyncFinished(
+                                                                                        a, name,
+                                                                                        report,
+                                                                                        onSuccess));
                                                     } else if (!extended && onSuccess != null) {
                                                         onSuccess.run();
                                                     }

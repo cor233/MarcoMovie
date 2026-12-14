@@ -374,8 +374,7 @@ final class TvCacheManager {
             total += Math.max(0L, f.length());
         }
         if (total <= limitBytes) {
-            return new CleanOutcome(
-                    0, 0L, total, "当前缓存 " + formatBytes(total) + "，未超过上限");
+            return new CleanOutcome(0, 0L, total, "当前缓存 " + formatBytes(total) + "，未超过上限");
         }
         long targetBytes = (long) Math.floor(limitBytes * LRU_TRIM_TARGET_RATIO);
         Collections.sort(
@@ -530,13 +529,7 @@ final class TvCacheManager {
         else if (CATEGORY_MEDIA_TEMP.equals(cat)) scopeLabel = "播放与临时缓存";
         else scopeLabel = "全部缓存";
         String msg =
-                "已清理"
-                        + scopeLabel
-                        + " "
-                        + formatBytes(freed)
-                        + "（共 "
-                        + deleted
-                        + " 个文件，内存缓存已释放）";
+                "已清理" + scopeLabel + " " + formatBytes(freed) + "（共 " + deleted + " 个文件，内存缓存已释放）";
         return new CleanOutcome(deleted, freed, after.totalBytes, msg);
     }
 
@@ -713,9 +706,7 @@ final class TvCacheManager {
         quickRow.setClipToPadding(false);
 
         final Runnable runManualAll =
-                () ->
-                        runManualCleanWithRefresh(
-                                a, CATEGORY_ALL, refreshHolder, onChanged);
+                () -> runManualCleanWithRefresh(a, CATEGORY_ALL, refreshHolder, onChanged);
 
         Button btnAll = a.button("一键清理全部缓存", "cache-clean-all", runManualAll);
         Button btnImg =

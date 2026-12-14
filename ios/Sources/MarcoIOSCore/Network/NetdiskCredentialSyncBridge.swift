@@ -197,6 +197,10 @@ public enum NetdiskCredentialSyncBridge {
         "uctoken": "uc",
         "uc_ut": "uc",
         "ucut": "uc",
+        "wex_ucpan_token": "uc",
+        "wex_ucpan_device_id": "uc",
+        "uc_refresh_token": "uc",
+        "uc_tv_token": "uc",
         // Baidu
         "baidu_cookie": "baidu",
         "baiducookie": "baidu",
@@ -361,6 +365,10 @@ public enum NetdiskCredentialSyncBridge {
         "uccookie": "uc",
         "uc_token": "uc",
         "uc_ut": "uc",
+        "wex_ucpan_token": "uc",
+        "wex_ucpan_device_id": "uc",
+        "uc_refresh_token": "uc",
+        "uc_tv_token": "uc",
         "uc": "uc",
         "baidu_cookie": "baidu",
         "baiducookie": "baidu",
@@ -548,6 +556,184 @@ public enum NetdiskCredentialSyncBridge {
         activeCredentialMap(isPrivate: storage.isPrivateSpaceActive, storage: storage)
     }
 
+    /// Extracts structured UC netdisk credential fields (`cookie`, `token`, `refreshToken`, `ut`)
+    /// from JSON wrappers or `k=v` cookie/field strings, falling back cleanly to `cookie` or `""`.
+    public static func extractUcCredentialFields(
+        _ raw: String
+    ) -> (cookie: String, token: String, refreshToken: String, ut: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", "", "", "") }
+
+        func cleanScalar(_ val: String?) -> String {
+            let s = (val ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.isEmpty || (s.hasPrefix("{") && s.hasSuffix("}")) {
+                return ""
+            }
+            return s
+        }
+
+        func parseKvFields(from text: String) -> (token: String, refreshToken: String, ut: String) {
+            var cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleaned.lowercased().hasPrefix("cookie:") {
+                cleaned = String(cleaned.dropFirst("cookie:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let separators: CharacterSet = (cleaned.contains(";") || cleaned.contains("\n") || cleaned.contains("\r"))
+                ? CharacterSet(charactersIn: ";\r\n")
+                : CharacterSet(charactersIn: "&;\r\n")
+            var tok = ""
+            var rt = ""
+            var ut = ""
+            for part in cleaned.components(separatedBy: separators) {
+                let seg = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let eq = seg.firstIndex(of: "=") else { continue }
+                let k = String(seg[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let v = cleanScalar(String(seg[seg.index(after: eq)...]))
+                guard !v.isEmpty else { continue }
+                switch k {
+                case "token", "uc_token", "uctoken", "access_token", "accesstoken":
+                    if tok.isEmpty { tok = v }
+                case "refreshtoken", "refresh_token", "uc_refresh_token":
+                    if rt.isEmpty { rt = v }
+                case "ut", "uc_ut", "ucut":
+                    if ut.isEmpty { ut = v }
+                default:
+                    break
+                }
+            }
+            return (tok, rt, ut)
+        }
+
+        if trimmed.hasPrefix("{"),
+           let data = trimmed.data(using: .utf8),
+           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        {
+            func jsonStr(_ keys: [String]) -> String {
+                for key in keys {
+                    if let s = json[key] as? String {
+                        let cleaned = cleanScalar(s)
+                        if !cleaned.isEmpty { return cleaned }
+                    }
+                }
+                for key in keys {
+                    let lk = key.lowercased()
+                    for (jk, jv) in json where jk.lowercased() == lk {
+                        if let s = jv as? String {
+                            let cleaned = cleanScalar(s)
+                            if !cleaned.isEmpty { return cleaned }
+                        }
+                    }
+                }
+                return ""
+            }
+
+            var cookie = jsonStr(["cookie", "uc_cookie", "ucCookie"])
+            var token = jsonStr(["token", "uc_token", "ucToken", "access_token", "accessToken"])
+            var refreshToken = jsonStr(["refreshToken", "refresh_token", "uc_refresh_token"])
+            var ut = jsonStr(["ut", "uc_ut", "ucUt"])
+            if !cookie.isEmpty {
+                cookie = NetdiskSessionValidator.extractCleanCredential(driveKey: "uc", credential: cookie)
+                let kv = parseKvFields(from: cookie)
+                if token.isEmpty { token = kv.token }
+                if refreshToken.isEmpty { refreshToken = kv.refreshToken }
+                if ut.isEmpty { ut = kv.ut }
+            }
+            if cookie.isEmpty {
+                cookie = !token.isEmpty ? token : (!refreshToken.isEmpty ? refreshToken : ut)
+            }
+            if token.isEmpty {
+                token = cookie
+            }
+            return (cookie, token, refreshToken, ut)
+        }
+
+        var cookie = NetdiskSessionValidator.extractCleanCredential(driveKey: "uc", credential: trimmed)
+        if cookie.hasPrefix("{") && cookie.hasSuffix("}") {
+            cookie = ""
+        }
+        let kv = parseKvFields(from: cookie.isEmpty ? trimmed : cookie)
+        let token = kv.token.isEmpty ? cookie : kv.token
+        return (cookie, token, kv.refreshToken, kv.ut)
+    }
+
+    /// Extracts full UC dual-credential sync fields (`cookie`, `token`, `refreshToken`, `accessToken`,
+    /// `deviceId`, `rawTvToken`, `ut`) delegating directly to `NetdiskService.parseUcDualCredential`.
+    public static func extractUcDualSyncFields(
+        _ raw: String
+    ) -> (cookie: String, token: String, refreshToken: String, accessToken: String, deviceId: String, rawTvToken: String, ut: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", "", "", "", "", "", "") }
+
+        let dual = NetdiskService.parseUcDualCredential(trimmed)
+        let legacy = extractUcCredentialFields(trimmed)
+
+        let pcCookie: String = {
+            if dual.hasPcCookie { return dual.pcCookie }
+            if !dual.hasTvToken && !legacy.cookie.isEmpty && legacy.cookie.contains("=") {
+                return legacy.cookie
+            }
+            return ""
+        }()
+        let accessToken = dual.tvAccessToken
+        let refreshToken = !dual.tvRefreshToken.isEmpty ? dual.tvRefreshToken : legacy.refreshToken
+        let deviceId = dual.tvDeviceId
+        let rawTvToken = dual.tvRawTokenJson
+        let ut = legacy.ut
+
+        let explicitLegacyToken: String = {
+            guard trimmed.hasPrefix("{"), trimmed.hasSuffix("}"),
+                  let data = trimmed.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            else { return "" }
+            for key in ["token", "uc_token", "ucToken"] {
+                if let val = obj[key] as? String {
+                    let clean = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty { return clean }
+                }
+            }
+            return ""
+        }()
+
+        let token: String = {
+            if !explicitLegacyToken.isEmpty && explicitLegacyToken != pcCookie { return explicitLegacyToken }
+            if !refreshToken.isEmpty { return refreshToken }
+            if !accessToken.isEmpty { return accessToken }
+            if !legacy.token.isEmpty && legacy.token != legacy.cookie { return legacy.token }
+            return pcCookie
+        }()
+
+        return (pcCookie, token, refreshToken, accessToken, deviceId, rawTvToken, ut)
+    }
+
+    private static func ucWexPanToken(
+        from ucDual: (cookie: String, token: String, refreshToken: String, accessToken: String, deviceId: String, rawTvToken: String, ut: String)
+    ) -> String {
+        if !ucDual.rawTvToken.isEmpty { return ucDual.rawTvToken }
+        if !ucDual.refreshToken.isEmpty { return ucDual.refreshToken }
+        return ucDual.accessToken
+    }
+
+    private static func ucFieldValue(
+        forLowerKey lowerKey: String,
+        ucDual: (cookie: String, token: String, refreshToken: String, accessToken: String, deviceId: String, rawTvToken: String, ut: String)
+    ) -> String {
+        switch lowerKey {
+        case "wex_ucpan_device_id":
+            return ucDual.deviceId
+        case "wex_ucpan_token", "uc_tv_token":
+            return ucWexPanToken(from: ucDual)
+        case "uc_refresh_token":
+            return ucDual.refreshToken
+        case "uc_token", "uctoken":
+            return ucDual.token
+        case "uc_ut", "ucut":
+            return ucDual.ut.isEmpty ? ucDual.cookie : ucDual.ut
+        case "uc_cookie", "uccookie":
+            return ucDual.cookie
+        default:
+            return !ucDual.cookie.isEmpty ? ucDual.cookie : ucDual.token
+        }
+    }
+
     public static func buildCombinedConfigObject(storage: IOSStorageManager = .shared) -> [String: Any] {
         buildCombinedConfigObject(isPrivate: storage.isPrivateSpaceActive, storage: storage)
     }
@@ -569,6 +755,16 @@ public enum NetdiskCredentialSyncBridge {
         let pan123 = creds["pan123"] ?? ""
         let pikpak = creds["pikpak"] ?? ""
 
+        let rawUcStored = storage.netdiskCredential(for: "uc", isPrivate: isPrivate)
+        let ucDual = extractUcDualSyncFields(rawUcStored.isEmpty ? uc : rawUcStored)
+        let ucCookie = ucDual.cookie
+        let ucToken = ucDual.token.isEmpty ? ucCookie : ucDual.token
+        let ucRefreshToken = ucDual.refreshToken
+        let ucAccessToken = ucDual.accessToken
+        let ucDeviceId = ucDual.deviceId
+        let ucWexToken = ucWexPanToken(from: ucDual)
+        let ucUt = ucDual.ut
+
         let order = normalizedDriveOrder(isPrivate: isPrivate, storage: storage)
 
         var panDict: [String: [String: String]] = [:]
@@ -579,6 +775,25 @@ public enum NetdiskCredentialSyncBridge {
                 "token": val,
             ]
         }
+        // Full 9-key CatVodSpiderios `pan.*` schema alongside existing canonical and alias keys
+        panDict["quark"] = ["cookie": quark, "token": quark]
+        panDict["uc"] = [
+            "cookie": ucCookie,
+            "token": ucToken,
+            "refreshToken": ucRefreshToken,
+            "accessToken": ucAccessToken,
+            "deviceId": ucDeviceId,
+            "ut": ucUt,
+        ]
+        panDict["baidu"] = ["cookie": baidu, "token": baidu]
+        panDict["115"] = ["cookie": d115, "token": d115]
+        panDict["pan115"] = ["cookie": d115, "token": d115]
+        panDict["pan123"] = ["cookie": pan123, "token": pan123, "auth": pan123]
+        panDict["pan189"] = ["cookie": tianyi, "token": tianyi]
+        panDict["new139"] = ["cookie": yidong, "token": yidong, "session": yidong]
+        panDict["guangya"] = ["cookie": guangya, "token": guangya]
+        panDict["thunder"] = ["cookie": xunlei, "token": xunlei, "config": xunlei]
+
         if !ali.isEmpty {
             panDict["aliyun"] = ["cookie": ali, "token": ali]
             panDict["alipan"] = ["cookie": ali, "token": ali]
@@ -611,10 +826,12 @@ public enum NetdiskCredentialSyncBridge {
         obj["quark_token"] = quark
         obj["qk_cookie"] = quark
         // UC
-        obj["uc_cookie"] = uc
-        obj["ucCookie"] = uc
-        obj["uc_token"] = uc
-        obj["uc_ut"] = uc
+        obj["uc_cookie"] = ucCookie
+        obj["ucCookie"] = ucCookie
+        obj["uc_token"] = ucToken
+        obj["Wex_ucpan_token"] = ucWexToken
+        obj["Wex_ucpan_device_id"] = ucDeviceId
+        obj["uc_ut"] = ucUt.isEmpty ? ucCookie : ucUt
         // Baidu
         obj["baidu_cookie"] = baidu
         obj["baiduCookie"] = baidu
@@ -722,7 +939,19 @@ public enum NetdiskCredentialSyncBridge {
 
         if let driveKey = singleDriveFileMap[fileName] {
             let creds = activeCredentialMap(isPrivate: isPrivActive, storage: storage)
-            let value = creds[driveKey] ?? ""
+            var value = creds[driveKey] ?? ""
+            if driveKey == "uc" {
+                let rawUcStored = storage.netdiskCredential(for: "uc", isPrivate: isPrivActive)
+                let ucDual = extractUcDualSyncFields(rawUcStored.isEmpty ? value : rawUcStored)
+                if fileName == "uc_token.txt" {
+                    let tvTok = ucWexPanToken(from: ucDual)
+                    value = !tvTok.isEmpty ? tvTok : ucDual.cookie
+                } else if fileName == "uc_ut.txt" {
+                    value = ucDual.ut.isEmpty ? ucDual.cookie : ucDual.ut
+                } else {
+                    value = ucDual.cookie
+                }
+            }
             return VirtualLocalConfigPayload(
                 data: Data(value.utf8),
                 contentType: "text/plain; charset=utf-8",
@@ -792,7 +1021,7 @@ public enum NetdiskCredentialSyncBridge {
         }
 
         // 3. Template placeholders (`{{...}}`) and pipe-delimited / virtual local config URLs (`token|domain`)
-        var working = replaceTemplatePlaceholders(in: rawExt, creds: creds)
+        var working = replaceTemplatePlaceholders(in: rawExt, creds: creds, isPrivate: isPrivate, storage: storage)
 
         if working.contains("|") {
             let parts = working.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
@@ -1216,10 +1445,29 @@ public enum NetdiskCredentialSyncBridge {
     ) -> String? {
         let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isVirtualLocalConfigUrl(trimmed) else { return nil }
-        if let driveKey = singleDriveTarget(forVirtualUrl: trimmed),
-           let value = creds[driveKey], !value.isEmpty
-        {
-            return value
+        if let driveKey = singleDriveTarget(forVirtualUrl: trimmed) {
+            if driveKey == "uc", let virtualPath = extractVirtualPath(from: trimmed) {
+                let fileName = (virtualPath as NSString).lastPathComponent
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                let rawUcStored = storage.netdiskCredential(for: "uc", isPrivate: isPrivate)
+                let ucDual = extractUcDualSyncFields(rawUcStored.isEmpty ? (creds["uc"] ?? "") : rawUcStored)
+                let resolved: String
+                if fileName == "uc_token.txt" {
+                    let tvTok = ucWexPanToken(from: ucDual)
+                    resolved = !tvTok.isEmpty ? tvTok : ucDual.cookie
+                } else if fileName == "uc_ut.txt" {
+                    resolved = ucDual.ut.isEmpty ? ucDual.cookie : ucDual.ut
+                } else {
+                    resolved = ucDual.cookie
+                }
+                if !resolved.isEmpty {
+                    return resolved
+                }
+            }
+            if let value = creds[driveKey], !value.isEmpty {
+                return value
+            }
         }
         if isOrderVirtualUrl(trimmed) {
             return normalizedDriveOrder(isPrivate: isPrivate, storage: storage).joined(separator: ",")
@@ -1227,11 +1475,19 @@ public enum NetdiskCredentialSyncBridge {
         return nil
     }
 
-    private static func replaceTemplatePlaceholders(in text: String, creds: [String: String]) -> String {
+    private static func replaceTemplatePlaceholders(
+        in text: String,
+        creds: [String: String],
+        isPrivate: Bool = false,
+        storage: IOSStorageManager = .shared
+    ) -> String {
         guard text.contains("{{") else { return text }
         let nsText = text as NSString
         let matches = templatePlaceholderRegex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
         guard !matches.isEmpty else { return text }
+
+        let rawUcStored = storage.netdiskCredential(for: "uc", isPrivate: isPrivate)
+        let ucDual = extractUcDualSyncFields(rawUcStored.isEmpty ? (creds["uc"] ?? "") : rawUcStored)
 
         var result = text
         for match in matches.reversed() {
@@ -1239,10 +1495,13 @@ public enum NetdiskCredentialSyncBridge {
                   let keyRange = Range(match.range(at: 1), in: result)
             else { continue }
             let tokenName = String(result[keyRange]).lowercased()
-            if let driveKey = placeholderTokenToDrive[tokenName],
-               let value = creds[driveKey], !value.isEmpty
-            {
-                result.replaceSubrange(fullRange, with: value)
+            if let driveKey = placeholderTokenToDrive[tokenName] {
+                let value = (driveKey == "uc")
+                    ? ucFieldValue(forLowerKey: tokenName, ucDual: ucDual)
+                    : (creds[driveKey] ?? "")
+                if !value.isEmpty {
+                    result.replaceSubrange(fullRange, with: value)
+                }
             }
         }
         return result
@@ -1346,10 +1605,13 @@ public enum NetdiskCredentialSyncBridge {
             changed = true
         }
 
+        let rawUcStored = storage.netdiskCredential(for: "uc", isPrivate: isPrivate)
+        let ucDual = extractUcDualSyncFields(rawUcStored.isEmpty ? (creds["uc"] ?? "") : rawUcStored)
+        let ucWexToken = ucWexPanToken(from: ucDual)
+
         let siblingKeysByDrive: [(drive: String, keys: [String])] = [
             ("ali", ["ali_token", "aliToken", "ali_refresh_token", "open_token"]),
             ("quark", ["quark_cookie", "quarkCookie"]),
-            ("uc", ["uc_cookie", "ucCookie"]),
             ("baidu", ["baidu_cookie", "baiduCookie"]),
             ("115", ["115_cookie", "cookie115"]),
             ("xunlei", ["xunlei_cookie", "xunlei_token"]),
@@ -1365,6 +1627,14 @@ public enum NetdiskCredentialSyncBridge {
             for key in entry.keys {
                 setIfSafe(key, value: activeCred)
             }
+        }
+        if !ucDual.cookie.isEmpty || !ucDual.token.isEmpty || !ucWexToken.isEmpty || !ucDual.deviceId.isEmpty {
+            setIfSafe("uc_cookie", value: ucDual.cookie)
+            setIfSafe("ucCookie", value: ucDual.cookie)
+            setIfSafe("uc_token", value: ucDual.token)
+            setIfSafe("Wex_ucpan_token", value: ucWexToken)
+            setIfSafe("Wex_ucpan_device_id", value: ucDual.deviceId)
+            setIfSafe("uc_ut", value: ucDual.ut.isEmpty ? ucDual.cookie : ucDual.ut)
         }
 
         if includeGenericFallbacks {
@@ -1396,46 +1666,77 @@ public enum NetdiskCredentialSyncBridge {
 
         var panDict = (result["pan"] as? [String: Any]) ?? [:]
         var panChanged = false
+
+        func buildPanEntry(alias: String, drive: String, activeCred: String) -> [String: String] {
+            switch alias.lowercased() {
+            case "uc":
+                let tok = ucDual.token.isEmpty ? ucDual.cookie : ucDual.token
+                return [
+                    "cookie": ucDual.cookie,
+                    "token": tok,
+                    "refreshToken": ucDual.refreshToken,
+                    "accessToken": ucDual.accessToken,
+                    "deviceId": ucDual.deviceId,
+                    "ut": ucDual.ut,
+                ]
+            case "pan123":
+                return ["cookie": activeCred, "token": activeCred, "auth": activeCred]
+            case "new139":
+                return ["cookie": activeCred, "token": activeCred, "session": activeCred]
+            case "thunder":
+                return ["cookie": activeCred, "token": activeCred, "config": activeCred]
+            default:
+                return ["cookie": activeCred, "token": activeCred]
+            }
+        }
+
         for provider in NetdiskProvider.defaultOrder {
             guard let activeCred = creds[provider.rawValue], !activeCred.isEmpty else { continue }
+            let desired = buildPanEntry(alias: provider.rawValue, drive: provider.rawValue, activeCred: activeCred)
             if var subDict = panDict[provider.rawValue] as? [String: Any] {
-                if (subDict["cookie"] as? String) != activeCred {
-                    subDict["cookie"] = activeCred
-                    panChanged = true
-                }
-                if (subDict["token"] as? String) != activeCred {
-                    subDict["token"] = activeCred
-                    panChanged = true
+                for (dk, dv) in desired {
+                    if (subDict[dk] as? String) != dv {
+                        subDict[dk] = dv
+                        panChanged = true
+                    }
                 }
                 panDict[provider.rawValue] = subDict
             } else if let strVal = panDict[provider.rawValue] as? String {
                 let trimmed = strVal.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !isCompoundConfigReferenceUrl(trimmed) && !isRemoteOrRelativeJsonUrl(trimmed) && strVal != activeCred {
-                    panDict[provider.rawValue] = activeCred
+                let targetVal = (provider == .uc) ? (!ucDual.cookie.isEmpty ? ucDual.cookie : ucDual.token) : activeCred
+                if !isCompoundConfigReferenceUrl(trimmed) && !isRemoteOrRelativeJsonUrl(trimmed) && !targetVal.isEmpty && strVal != targetVal {
+                    panDict[provider.rawValue] = targetVal
                     panChanged = true
                 }
             } else {
-                panDict[provider.rawValue] = [
-                    "cookie": activeCred,
-                    "token": activeCred,
-                ]
+                panDict[provider.rawValue] = desired
                 panChanged = true
             }
         }
         let panAliases: [(alias: String, drive: String)] = [
             ("aliyun", "ali"),
             ("alipan", "ali"),
+            ("pan115", "115"),
             ("189", "tianyi"),
+            ("pan189", "tianyi"),
             ("139", "yidong"),
+            ("new139", "yidong"),
             ("123", "pan123"),
+            ("thunder", "xunlei"),
         ]
         for pair in panAliases {
             guard let activeCred = creds[pair.drive], !activeCred.isEmpty else { continue }
-            if panDict[pair.alias] == nil {
-                panDict[pair.alias] = [
-                    "cookie": activeCred,
-                    "token": activeCred,
-                ]
+            let desired = buildPanEntry(alias: pair.alias, drive: pair.drive, activeCred: activeCred)
+            if var existingSub = panDict[pair.alias] as? [String: Any] {
+                for (dk, dv) in desired {
+                    if (existingSub[dk] as? String) != dv {
+                        existingSub[dk] = dv
+                        panChanged = true
+                    }
+                }
+                panDict[pair.alias] = existingSub
+            } else if panDict[pair.alias] == nil {
+                panDict[pair.alias] = desired
                 panChanged = true
             }
         }
@@ -1461,43 +1762,66 @@ public enum NetdiskCredentialSyncBridge {
         var result = dict
         var changed = false
         var sawCompoundConfigRef = false
+        let rawUcStored = storage.netdiskCredential(for: "uc", isPrivate: isPrivate)
+        let ucDual = extractUcDualSyncFields(rawUcStored.isEmpty ? (creds["uc"] ?? "") : rawUcStored)
 
         for (rawKey, rawVal) in dict {
             let lk = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
-            // Handle nested `pan` dictionary cleanly for all 11 drives
+            // Handle nested `pan` dictionary cleanly for all 11 drives + CatVodSpiderios aliases
             if lk == "pan", var panDict = rawVal as? [String: Any] {
                 var panChanged = false
                 for (panKey, panVal) in panDict {
-                    guard let provider = NetdiskProvider.fromKey(panKey),
-                          let activeCred = creds[provider.rawValue], !activeCred.isEmpty
-                    else { continue }
+                    let driveKey: String
+                    if let provider = NetdiskProvider.fromKey(panKey) {
+                        driveKey = provider.rawValue
+                    } else if panKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "new139" {
+                        driveKey = "yidong"
+                    } else {
+                        continue
+                    }
+                    guard let activeCred = creds[driveKey], !activeCred.isEmpty else { continue }
                     if var subDict = panVal as? [String: Any] {
-                        if let existingCookie = subDict["cookie"] as? String {
-                            let trimmed = existingCookie.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !isCompoundConfigReferenceUrl(trimmed) && !isRemoteOrRelativeJsonUrl(trimmed) && existingCookie != activeCred {
-                                subDict["cookie"] = activeCred
-                                panChanged = true
-                            }
-                        } else {
-                            subDict["cookie"] = activeCred
-                            panChanged = true
+                        let lowerPanKey = panKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        let fieldsToSet: [(String, String)]
+                        switch lowerPanKey {
+                        case "uc":
+                            let tok = ucDual.token.isEmpty ? ucDual.cookie : ucDual.token
+                            fieldsToSet = [
+                                ("cookie", ucDual.cookie),
+                                ("token", tok),
+                                ("refreshToken", ucDual.refreshToken),
+                                ("accessToken", ucDual.accessToken),
+                                ("deviceId", ucDual.deviceId),
+                                ("ut", ucDual.ut),
+                            ]
+                        case "pan123":
+                            fieldsToSet = [("cookie", activeCred), ("token", activeCred), ("auth", activeCred)]
+                        case "new139":
+                            fieldsToSet = [("cookie", activeCred), ("token", activeCred), ("session", activeCred)]
+                        case "thunder":
+                            fieldsToSet = [("cookie", activeCred), ("token", activeCred), ("config", activeCred)]
+                        default:
+                            fieldsToSet = [("cookie", activeCred), ("token", activeCred)]
                         }
-                        if let existingToken = subDict["token"] as? String {
-                            let trimmed = existingToken.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !isCompoundConfigReferenceUrl(trimmed) && !isRemoteOrRelativeJsonUrl(trimmed) && existingToken != activeCred {
-                                subDict["token"] = activeCred
+                        for (fieldName, fieldVal) in fieldsToSet {
+                            if let existing = subDict[fieldName] as? String {
+                                let trimmed = existing.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !isCompoundConfigReferenceUrl(trimmed) && !isRemoteOrRelativeJsonUrl(trimmed) && existing != fieldVal {
+                                    subDict[fieldName] = fieldVal
+                                    panChanged = true
+                                }
+                            } else {
+                                subDict[fieldName] = fieldVal
                                 panChanged = true
                             }
-                        } else {
-                            subDict["token"] = activeCred
-                            panChanged = true
                         }
                         panDict[panKey] = subDict
                     } else if let strVal = panVal as? String {
                         let trimmed = strVal.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !isCompoundConfigReferenceUrl(trimmed) && !isRemoteOrRelativeJsonUrl(trimmed) && strVal != activeCred {
-                            panDict[panKey] = activeCred
+                        let targetVal = (driveKey == "uc") ? (!ucDual.cookie.isEmpty ? ucDual.cookie : ucDual.token) : activeCred
+                        if !isCompoundConfigReferenceUrl(trimmed) && !isRemoteOrRelativeJsonUrl(trimmed) && !targetVal.isEmpty && strVal != targetVal {
+                            panDict[panKey] = targetVal
                             panChanged = true
                         }
                     }
@@ -1505,10 +1829,28 @@ public enum NetdiskCredentialSyncBridge {
                 for provider in NetdiskProvider.defaultOrder {
                     guard let activeCred = creds[provider.rawValue], !activeCred.isEmpty else { continue }
                     if panDict[provider.rawValue] == nil {
-                        panDict[provider.rawValue] = [
-                            "cookie": activeCred,
-                            "token": activeCred,
-                        ]
+                        if provider == .uc {
+                            let tok = ucDual.token.isEmpty ? ucDual.cookie : ucDual.token
+                            panDict[provider.rawValue] = [
+                                "cookie": ucDual.cookie,
+                                "token": tok,
+                                "refreshToken": ucDual.refreshToken,
+                                "accessToken": ucDual.accessToken,
+                                "deviceId": ucDual.deviceId,
+                                "ut": ucDual.ut,
+                            ]
+                        } else if provider == .pan123 {
+                            panDict[provider.rawValue] = [
+                                "cookie": activeCred,
+                                "token": activeCred,
+                                "auth": activeCred,
+                            ]
+                        } else {
+                            panDict[provider.rawValue] = [
+                                "cookie": activeCred,
+                                "token": activeCred,
+                            ]
+                        }
                         panChanged = true
                     }
                 }
@@ -1535,11 +1877,14 @@ public enum NetdiskCredentialSyncBridge {
             }
 
             if rawVal is NSNull {
-                if let driveKey = explicitJsonKeyToDrive[lk] ?? genericJsonKeyToDrive[lk],
-                   let activeCred = creds[driveKey], !activeCred.isEmpty
-                {
-                    result[rawKey] = activeCred
-                    changed = true
+                if let driveKey = explicitJsonKeyToDrive[lk] ?? genericJsonKeyToDrive[lk] {
+                    let targetVal = (driveKey == "uc")
+                        ? ucFieldValue(forLowerKey: lk, ucDual: ucDual)
+                        : (creds[driveKey] ?? "")
+                    if !targetVal.isEmpty {
+                        result[rawKey] = targetVal
+                        changed = true
+                    }
                 }
                 continue
             }
@@ -1548,11 +1893,14 @@ public enum NetdiskCredentialSyncBridge {
             let trimmedVal = strVal.trimmingCharacters(in: .whitespacesAndNewlines)
 
             // 1) Explicit single-drive virtual URL takes precedence regardless of field name
-            if let targetDrive = singleDriveTarget(forVirtualUrl: trimmedVal),
-               let activeCred = creds[targetDrive], !activeCred.isEmpty
-            {
-                if strVal != activeCred {
-                    result[rawKey] = activeCred
+            if let resolvedVirtual = resolveSingleSegmentVirtualUrl(
+                trimmedVal,
+                creds: creds,
+                isPrivate: isPrivate,
+                storage: storage
+            ), !isOrderVirtualUrl(trimmedVal) {
+                if strVal != resolvedVirtual {
+                    result[rawKey] = resolvedVirtual
                     changed = true
                 }
                 continue
@@ -1577,7 +1925,7 @@ public enum NetdiskCredentialSyncBridge {
             }
 
             // 4) Template placeholders inside string value (`{{quark_cookie}}`, etc.)
-            let templateResolved = replaceTemplatePlaceholders(in: strVal, creds: creds)
+            let templateResolved = replaceTemplatePlaceholders(in: strVal, creds: creds, isPrivate: isPrivate, storage: storage)
             if templateResolved != strVal {
                 result[rawKey] = templateResolved
                 changed = true
@@ -1586,34 +1934,40 @@ public enum NetdiskCredentialSyncBridge {
 
             // 5) Explicit drive-specific credential key (always update when logged in,
             //    unless holding a remote/relative `.json` config reference URL)
-            if let driveKey = explicitJsonKeyToDrive[lk],
-               let activeCred = creds[driveKey], !activeCred.isEmpty
-            {
-                if isRemoteOrRelativeJsonUrl(trimmedVal) {
+            if let driveKey = explicitJsonKeyToDrive[lk] {
+                let targetVal = (driveKey == "uc")
+                    ? ucFieldValue(forLowerKey: lk, ucDual: ucDual)
+                    : (creds[driveKey] ?? "")
+                if !targetVal.isEmpty {
+                    if isRemoteOrRelativeJsonUrl(trimmedVal) {
+                        continue
+                    }
+                    if strVal != targetVal {
+                        result[rawKey] = targetVal
+                        changed = true
+                    }
                     continue
                 }
-                if strVal != activeCred {
-                    result[rawKey] = activeCred
-                    changed = true
-                }
-                continue
             }
 
             // 6) Generic credential key (`token`, `cookie`, or drive short name) — update if empty/placeholder/virtual-url
             //    or already holding a recognizable credential for that drive (without clobbering URLs or unrelated values).
-            if let driveKey = genericJsonKeyToDrive[lk],
-               let activeCred = creds[driveKey], !activeCred.isEmpty
-            {
-                if isRemoteOrRelativeJsonUrl(trimmedVal) {
+            if let driveKey = genericJsonKeyToDrive[lk] {
+                let targetVal = (driveKey == "uc")
+                    ? ucFieldValue(forLowerKey: lk, ucDual: ucDual)
+                    : (creds[driveKey] ?? "")
+                if !targetVal.isEmpty {
+                    if isRemoteOrRelativeJsonUrl(trimmedVal) {
+                        continue
+                    }
+                    let shouldReplace = isPlaceholderOrVirtualString(trimmedVal)
+                        || NetdiskSessionValidator.isUsable(driveKey: driveKey, credential: trimmedVal)
+                    if shouldReplace && strVal != targetVal {
+                        result[rawKey] = targetVal
+                        changed = true
+                    }
                     continue
                 }
-                let shouldReplace = isPlaceholderOrVirtualString(trimmedVal)
-                    || NetdiskSessionValidator.isUsable(driveKey: driveKey, credential: trimmedVal)
-                if shouldReplace && strVal != activeCred {
-                    result[rawKey] = activeCred
-                    changed = true
-                }
-                continue
             }
 
             // 7) Order keys

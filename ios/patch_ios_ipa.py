@@ -19,7 +19,8 @@ FAT_MAGIC_64 = bytes.fromhex("cafebabf")
 FAT_MAGICS = (FAT_MAGIC_32, FAT_MAGIC_64)
 
 CPU_TYPE_ARM64 = 0x0100000C
-ALLOWED_FILETYPES = (2, 6, 8)  # MH_EXECUTE, MH_DYLIB, MH_BUNDLE
+MH_EXECUTE = 2
+ALLOWED_FILETYPES = (MH_EXECUTE, 6, 8)  # MH_EXECUTE, MH_DYLIB, MH_BUNDLE
 
 LC_VERSION_MIN_MACOSX = 0x24
 LC_VERSION_MIN_IPHONEOS = 0x25
@@ -31,6 +32,7 @@ DISALLOWED_PLATFORM_CMDS = (LC_VERSION_MIN_MACOSX, LC_VERSION_MIN_TVOS, LC_VERSI
 PLATFORM_IOS = 2
 DEFAULT_BUNDLE_ID = "com.pilipala.marcoMovie"
 DEFAULT_MIN_IOS = "15.0"
+DUO_MIN_SDK = "27.2"
 
 
 def parse_min_ios(min_ios: str) -> tuple[tuple[int, int, int], int]:
@@ -93,16 +95,32 @@ def thin_fat_to_arm64(binary_path: Path) -> None:
     )
 
 
-def verify_macho_ios_arm64(binary_path: Path, max_min_ios: str = DEFAULT_MIN_IOS) -> None:
-    """Strictly verify a single 64-bit arm64 iOS Mach-O binary without rewriting minos."""
-    _, max_packed = parse_min_ios(max_min_ios)
+def verify_macho_ios_arm64(
+    binary_path: Path,
+    max_min_ios: str = DEFAULT_MIN_IOS,
+    *,
+    min_sdk: str | None = None,
+) -> None:
+    """Verify an arm64 iOS binary, with an optional linked SDK floor for the app executable."""
     with binary_path.open("rb") as stream:
         magic = stream.read(4)
 
     if magic in FAT_MAGICS:
         thin_fat_to_arm64(binary_path)
 
-    data = binary_path.read_bytes()
+    verify_macho_ios_arm64_data(binary_path.read_bytes(), str(binary_path), max_min_ios, min_sdk=min_sdk)
+
+
+def verify_macho_ios_arm64_data(
+    data: bytes,
+    binary_path: str,
+    max_min_ios: str = DEFAULT_MIN_IOS,
+    *,
+    min_sdk: str | None = None,
+) -> None:
+    """Verify thin arm64 iOS Mach-O data without rewriting any load commands."""
+    _, max_packed = parse_min_ios(max_min_ios)
+    min_sdk_packed = parse_min_ios(min_sdk)[1] if min_sdk is not None else None
     if len(data) < 32 or data[:4] != MH_MAGIC_64:
         raise ValueError(f"{binary_path}: truncated or unsupported Mach-O (expected 64-bit LE 0xFEEDFACF)")
 
@@ -111,15 +129,21 @@ def verify_macho_ios_arm64(binary_path: Path, max_min_ios: str = DEFAULT_MIN_IOS
         raise ValueError(f"{binary_path}: expected arm64 iOS device binary (0x0100000c), got {cpu:#x}")
     if filetype not in ALLOWED_FILETYPES:
         raise ValueError(f"{binary_path}: unsupported Mach-O filetype {filetype} (expected one of {ALLOWED_FILETYPES})")
+    if min_sdk_packed is not None and filetype != MH_EXECUTE:
+        raise ValueError(f"{binary_path}: expected Mach-O main executable (MH_EXECUTE), got filetype {filetype}")
     if sizeofcmds > len(data) - 32 or ncmds > sizeofcmds // 8:
         raise ValueError(f"{binary_path}: invalid Mach-O load-command bounds")
 
     pos = 32
     has_ios_target = False
     for _ in range(ncmds):
+        if pos + 8 > 32 + sizeofcmds:
+            raise ValueError(f"{binary_path}: truncated Mach-O load command header")
         cmd, cmdsize = struct.unpack_from("<II", data, pos)
         if cmdsize < 8 or pos + cmdsize > 32 + sizeofcmds:
             raise ValueError(f"{binary_path}: malformed Mach-O load command")
+        command_offset = pos
+        pos += cmdsize
 
         if cmd in DISALLOWED_PLATFORM_CMDS:
             raise ValueError(f"{binary_path}: non-iOS device deployment load command {cmd:#x}")
@@ -127,27 +151,28 @@ def verify_macho_ios_arm64(binary_path: Path, max_min_ios: str = DEFAULT_MIN_IOS
         if cmd == LC_BUILD_VERSION:
             if cmdsize < 24:
                 raise ValueError(f"{binary_path}: truncated LC_BUILD_VERSION")
-            platform, minos, _sdk, _ntools = struct.unpack_from("<IIII", data, pos + 8)
+            platform, minos, sdk, _ntools = struct.unpack_from("<IIII", data, command_offset + 8)
             if platform != PLATFORM_IOS:
                 raise ValueError(
                     f"{binary_path}: expected PLATFORM_IOS (2), got platform={platform} (simulator/non-iOS rejected)"
                 )
-            if minos > max_packed:
-                raise ValueError(
-                    f"{binary_path}: LC_BUILD_VERSION minos={minos:#x} exceeds allowed iOS {max_min_ios} ({max_packed:#x})"
-                )
-            has_ios_target = True
+            command = "LC_BUILD_VERSION"
         elif cmd == LC_VERSION_MIN_IPHONEOS:
             if cmdsize < 16:
                 raise ValueError(f"{binary_path}: truncated LC_VERSION_MIN_IPHONEOS")
-            minos, _sdk = struct.unpack_from("<II", data, pos + 8)
-            if minos > max_packed:
-                raise ValueError(
-                    f"{binary_path}: LC_VERSION_MIN_IPHONEOS minos={minos:#x} exceeds allowed iOS {max_min_ios} ({max_packed:#x})"
-                )
-            has_ios_target = True
+            minos, sdk = struct.unpack_from("<II", data, command_offset + 8)
+            command = "LC_VERSION_MIN_IPHONEOS"
+        else:
+            continue
 
-        pos += cmdsize
+        if minos > max_packed:
+            raise ValueError(
+                f"{binary_path}: {command} minos={minos:#x} exceeds allowed iOS {max_min_ios} ({max_packed:#x})"
+            )
+        if min_sdk_packed is not None and sdk < min_sdk_packed:
+            sdk_version = f"{sdk >> 16}.{(sdk >> 8) & 0xff}.{sdk & 0xff}"
+            raise ValueError(f"{binary_path}: {command} linked iOS SDK {sdk_version} is below required {min_sdk}")
+        has_ios_target = True
 
     if pos != 32 + sizeofcmds or not has_ios_target:
         raise ValueError(f"{binary_path}: missing iOS deployment target load command or invalid command size")
@@ -276,6 +301,7 @@ def validate_app(
     expected_version: str | None = None,
     expected_build: str | None = None,
     expected_bundle_id: str = DEFAULT_BUNDLE_ID,
+    min_sdk: str | None = None,
 ) -> dict[str, object]:
     """Strictly verify Info.plist and every Mach-O binary inside .app without forging minos."""
     target_min_ios = (max_min_ios or os.environ.get("MARCOMOVIE_IOS_MIN_TARGET") or DEFAULT_MIN_IOS).strip()
@@ -286,6 +312,11 @@ def validate_app(
         expected_build=expected_build,
         expected_bundle_id=expected_bundle_id,
     )
+    main_executable = meta.get("CFBundleExecutable")
+    if min_sdk is not None and (
+        not isinstance(main_executable, str) or not main_executable or Path(main_executable).name != main_executable
+    ):
+        raise ValueError(f"{app_dir}: invalid CFBundleExecutable for linked SDK verification: {main_executable!r}")
 
     verified_binaries: list[str] = []
     for path in sorted(app_dir.rglob("*")):
@@ -295,9 +326,16 @@ def validate_app(
             magic = stream.read(4)
         if magic not in FAT_MAGICS and magic != MH_MAGIC_64:
             continue
-        verify_macho_ios_arm64(path, max_min_ios=target_min_ios)
-        verified_binaries.append(path.relative_to(app_dir).as_posix())
+        relative_path = path.relative_to(app_dir).as_posix()
+        verify_macho_ios_arm64(
+            path,
+            max_min_ios=target_min_ios,
+            min_sdk=min_sdk if relative_path == main_executable else None,
+        )
+        verified_binaries.append(relative_path)
 
+    if min_sdk is not None and main_executable not in verified_binaries:
+        raise ValueError(f"{app_dir}: missing Mach-O main executable {main_executable!r} for linked SDK verification")
     if not verified_binaries:
         raise ValueError(f"No arm64 iOS Mach-O binaries found inside {app_dir}")
 
@@ -438,6 +476,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--expected-version", default=None, help="Expected CFBundleShortVersionString")
     parser.add_argument("--expected-build", default=None, help="Expected CFBundleVersion")
+    parser.add_argument("--min-sdk", help="Minimum linked iOS SDK required by the app's main Mach-O executable")
     parser.add_argument("--ipa", type=Path, default=None, help="Optional output .ipa path")
     parser.add_argument("--skip-codesign", action="store_true", help="Skip macOS codesign step")
     args = parser.parse_args(argv)
@@ -449,6 +488,7 @@ def main(argv: list[str] | None = None) -> None:
         max_min_ios=args.min_ios,
         expected_version=args.expected_version,
         expected_build=args.expected_build,
+        min_sdk=args.min_sdk,
     )
 
     if not args.skip_codesign:

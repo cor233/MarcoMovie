@@ -26,8 +26,60 @@ final class VideoOutput extends FrameLayout
         void destroyed();
     }
 
+    static final class RetainedSurface {
+        final SurfaceTexture surfaceTexture;
+        final Surface surface;
+        private boolean detachedFromHost;
+        private boolean consumed;
+        private boolean released;
+
+        RetainedSurface(SurfaceTexture surfaceTexture, Surface surface) {
+            this.surfaceTexture = surfaceTexture;
+            this.surface = surface;
+        }
+
+        void markDetachedFromHost() {
+            this.detachedFromHost = true;
+        }
+
+        boolean isReadyForAdoption() {
+            if (released
+                    || consumed
+                    || !detachedFromHost
+                    || surfaceTexture == null
+                    || surface == null) {
+                return false;
+            }
+            if (!surface.isValid()) return false;
+            if (Build.VERSION.SDK_INT >= 26 && surfaceTexture.isReleased()) return false;
+            return true;
+        }
+
+        void markConsumed() {
+            this.consumed = true;
+        }
+
+        void releaseIfUnconsumed() {
+            if (consumed || released) return;
+            released = true;
+            try {
+                if (surface != null) surface.release();
+            } catch (Throwable ignored) {
+            }
+            try {
+                if (surfaceTexture != null) {
+                    if (Build.VERSION.SDK_INT < 26 || !surfaceTexture.isReleased()) {
+                        surfaceTexture.release();
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private Listener listener;
     private Surface current;
+    private RetainedSurface outgoingHandoff;
     private final TextureView texture;
     private SurfaceView surfaceView;
     private final boolean tvDevice;
@@ -127,17 +179,29 @@ final class VideoOutput extends FrameLayout
     }
 
     VideoOutput(Context context, boolean compatible) {
+        this(context, compatible, null);
+    }
+
+    VideoOutput(Context context, boolean compatible, RetainedSurface adopted) {
         super(context);
         this.tvDevice = detectTvContext(context);
         setTag("video-output");
         setFocusable(false);
-        if (compatible || Build.VERSION.SDK_INT < 24) {
+        boolean useTexture =
+                compatible
+                        || Build.VERSION.SDK_INT < 24
+                        || (adopted != null && adopted.isReadyForAdoption());
+        if (useTexture) {
             texture = new TextureView(context);
             addView(texture, new LayoutParams(-1, -1));
             texture.setSurfaceTextureListener(
                     new TextureView.SurfaceTextureListener() {
                         public void onSurfaceTextureAvailable(SurfaceTexture value, int w, int h) {
-                            ready(new Surface(value));
+                            if (current == null) {
+                                ready(new Surface(value));
+                            } else if (listener != null && w > 0 && h > 0) {
+                                listener.resized(w, h);
+                            }
                         }
 
                         public void onSurfaceTextureSizeChanged(
@@ -146,13 +210,36 @@ final class VideoOutput extends FrameLayout
                         }
 
                         public boolean onSurfaceTextureDestroyed(SurfaceTexture value) {
+                            RetainedSurface handoff = outgoingHandoff;
+                            if (handoff != null && handoff.surfaceTexture == value) {
+                                outgoingHandoff = null;
+                                handoff.markDetachedFromHost();
+                                current = null;
+                                return false;
+                            }
                             gone();
                             return true;
                         }
 
                         public void onSurfaceTextureUpdated(SurfaceTexture value) {}
                     });
+            if (adopted != null && adopted.isReadyForAdoption()) {
+                try {
+                    texture.setSurfaceTexture(adopted.surfaceTexture);
+                    adopted.markConsumed();
+                    current = adopted.surface;
+                } catch (Throwable error) {
+                    AppLog.w(
+                            "VideoOutput",
+                            "Failed to adopt retained SurfaceTexture; using fresh surface",
+                            error);
+                    adopted.releaseIfUnconsumed();
+                }
+            }
         } else {
+            if (adopted != null) {
+                adopted.releaseIfUnconsumed();
+            }
             texture = null;
             SurfaceView surface = new SurfaceView(context);
             surfaceView = surface;
@@ -176,9 +263,52 @@ final class VideoOutput extends FrameLayout
         }
     }
 
+    /**
+     * Detaches this TextureView from its parent while keeping the underlying {@link
+     * SurfaceTexture} and {@link Surface} alive so a receiving {@link VideoOutput} can adopt it
+     * via {@link TextureView#setSurfaceTexture(SurfaceTexture)} without triggering {@code
+     * MpvPlayer.setSurface(null)} / {@code vo="null"} decoder re-initialization.
+     */
+    RetainedSurface detachTextureForHandoff() {
+        if (texture == null || current == null || !current.isValid()) return null;
+        SurfaceTexture st = texture.getSurfaceTexture();
+        if (st == null) return null;
+        if (Build.VERSION.SDK_INT >= 26 && st.isReleased()) return null;
+        RetainedSurface retained = new RetainedSurface(st, current);
+        outgoingHandoff = retained;
+        listener = null;
+        ViewParent parent = getParent();
+        if (parent instanceof ViewGroup) {
+            ((ViewGroup) parent).removeView(this);
+        }
+        if (!retained.isReadyForAdoption()) {
+            outgoingHandoff = null;
+            return null;
+        }
+        return retained;
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        if (texture != null
+                && current != null
+                && current.isValid()
+                && w > 0
+                && h > 0
+                && listener != null) {
+            listener.resized(w, h);
+        }
+    }
+
     void listen(Listener value) {
         listener = value;
-        if (current != null && current.isValid()) listener.available(current);
+        if (listener != null && current != null && current.isValid()) {
+            listener.available(current);
+            if (getWidth() > 0 && getHeight() > 0) {
+                listener.resized(getWidth(), getHeight());
+            }
+        }
     }
 
     private void ready(Surface value) {
@@ -224,22 +354,41 @@ final class VideoOutput extends FrameLayout
     void setFrameAdvancing(boolean value) {
         if (advancing == value) return;
         advancing = value;
-        if (!(surfaceView != null && (tvDevice || hdrContent))) {
+        if (!(tvDevice || hdrContent)) {
             com.pilipala.glass.GlassworkSurface.invalidateBackdrop(this);
         }
     }
 
     public boolean glassFrameAdvancing() {
-        if (surfaceView != null && (tvDevice || hdrContent)) {
+        if (tvDevice || hdrContent) {
             return false;
         }
         return advancing && current != null;
     }
 
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    private void replaceGlassFrame(Bitmap next) {
+        Bitmap prev = glassFrame;
+        glassFrame = next;
+        if (prev != null && prev != next && !prev.isRecycled()) {
+            prev.recycle();
+        }
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        frameGeneration++;
+        framePending = false;
+        replaceGlassFrame(null);
+        finishGlassFrame();
+        super.onDetachedFromWindow();
+    }
+
     /** All visible controls share one bounded readback per 100 ms. */
     public void prepareGlassFrame(Runnable ready) {
-        if (surfaceView != null && (tvDevice || hdrContent)) {
-            glassFrame = null;
+        if (tvDevice || hdrContent) {
+            replaceGlassFrame(null);
             ready.run();
             return;
         }
@@ -262,18 +411,25 @@ final class VideoOutput extends FrameLayout
                         Math.min(
                                 320.0 / Math.max(getWidth(), getHeight()),
                                 Math.sqrt(57600.0 / ((double) getWidth() * getHeight()))));
-        final Bitmap frame =
-                Bitmap.createBitmap(
-                        Math.max(1, (int) (getWidth() * scale)),
-                        Math.max(1, (int) (getHeight() * scale)),
-                        Bitmap.Config.ARGB_8888);
+        final int targetW = Math.max(1, (int) (getWidth() * scale));
+        final int targetH = Math.max(1, (int) (getHeight() * scale));
+        final Bitmap frame;
+        try {
+            frame = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888);
+        } catch (OutOfMemoryError oom) {
+            replaceGlassFrame(null);
+            frameAt = now;
+            framePending = false;
+            finishGlassFrame();
+            return;
+        }
         if (texture != null) {
             try {
-                glassFrame = texture.getBitmap(frame);
+                replaceGlassFrame(texture.getBitmap(frame));
                 frameAt = now;
             } catch (RuntimeException unavailable) {
                 frame.recycle();
-                glassFrame = null;
+                replaceGlassFrame(null);
             }
             frameAt = now;
             framePending = false;
@@ -288,16 +444,20 @@ final class VideoOutput extends FrameLayout
                                 frame.recycle();
                                 return;
                             }
-                            glassFrame = result == PixelCopy.SUCCESS ? frame : null;
-                            if (glassFrame == null) frame.recycle();
+                            if (result == PixelCopy.SUCCESS) {
+                                replaceGlassFrame(frame);
+                            } else {
+                                frame.recycle();
+                                replaceGlassFrame(null);
+                            }
                             frameAt = android.os.SystemClock.uptimeMillis();
                             framePending = false;
                             finishGlassFrame();
                         },
-                        new Handler(Looper.getMainLooper()));
+                        mainHandler);
             } catch (RuntimeException unavailable) {
                 frame.recycle();
-                glassFrame = null;
+                replaceGlassFrame(null);
                 frameAt = now;
                 framePending = false;
                 finishGlassFrame();

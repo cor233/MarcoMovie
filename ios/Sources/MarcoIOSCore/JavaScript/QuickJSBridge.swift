@@ -193,6 +193,73 @@ private final class QuickJsSessionDelegate: NSObject, URLSessionTaskDelegate, @u
     }
 }
 
+private final class QuickJsStrictSessionPool: @unchecked Sendable {
+    private let lock = NSLock()
+    private var defaultSession: URLSession
+    private var noRedirectSession: URLSession
+    private var invalidated = false
+
+    init() {
+        self.defaultSession = Self.makeDefaultSession()
+        self.noRedirectSession = Self.makeNoRedirectSession()
+    }
+
+    private static func makeDefaultSession() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false
+        return URLSession(configuration: cfg)
+    }
+
+    private static func makeNoRedirectSession() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false
+        let delegate = QuickJsSessionDelegate(allowRedirects: false, allowUntrustedTls: false)
+        return URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+    }
+
+    func session(followRedirects: Bool) -> URLSession? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !invalidated else { return nil }
+        return followRedirects ? defaultSession : noRedirectSession
+    }
+
+    var defaultSessionIdentity: ObjectIdentifier {
+        lock.lock()
+        defer { lock.unlock() }
+        return ObjectIdentifier(defaultSession)
+    }
+
+    func rotate() {
+        lock.lock()
+        guard !invalidated else {
+            lock.unlock()
+            return
+        }
+        let oldDefault = defaultSession
+        let oldNoRedirect = noRedirectSession
+        defaultSession = Self.makeDefaultSession()
+        noRedirectSession = Self.makeNoRedirectSession()
+        lock.unlock()
+        oldDefault.marcoCancelTasksAndGracefullyInvalidate()
+        oldNoRedirect.marcoCancelTasksAndGracefullyInvalidate()
+    }
+
+    func invalidateGracefully() {
+        lock.lock()
+        guard !invalidated else {
+            lock.unlock()
+            return
+        }
+        invalidated = true
+        let s1 = defaultSession
+        let s2 = noRedirectSession
+        lock.unlock()
+        s1.marcoCancelTasksAndGracefullyInvalidate()
+        s2.marcoCancelTasksAndGracefullyInvalidate()
+    }
+}
+
 private final class QuickJsRelaxedSessionPool: @unchecked Sendable {
     private let lock = NSLock()
     private var relaxedDefaultSession: URLSession?
@@ -230,6 +297,21 @@ private final class QuickJsRelaxedSessionPool: @unchecked Sendable {
         }
     }
 
+    func rotate() {
+        lock.lock()
+        guard !invalidated else {
+            lock.unlock()
+            return
+        }
+        let s1 = relaxedDefaultSession
+        let s2 = relaxedNoRedirectSession
+        relaxedDefaultSession = nil
+        relaxedNoRedirectSession = nil
+        lock.unlock()
+        s1?.marcoCancelTasksAndGracefullyInvalidate()
+        s2?.marcoCancelTasksAndGracefullyInvalidate()
+    }
+
     func invalidateAndCancel() {
         lock.lock()
         invalidated = true
@@ -238,8 +320,8 @@ private final class QuickJsRelaxedSessionPool: @unchecked Sendable {
         relaxedDefaultSession = nil
         relaxedNoRedirectSession = nil
         lock.unlock()
-        s1?.invalidateAndCancel()
-        s2?.invalidateAndCancel()
+        s1?.marcoCancelTasksAndGracefullyInvalidate()
+        s2?.marcoCancelTasksAndGracefullyInvalidate()
     }
 }
 
@@ -356,6 +438,22 @@ private final class QuickJsInterruptState: @unchecked Sendable {
         unlockState()
     }
 
+    func cancelActiveOperations() {
+        lockState()
+        if activeOpId != 0 {
+            if cancelledOpIds.count >= 512 {
+                let sorted = cancelledOpIds.sorted()
+                for stale in sorted.prefix(sorted.count - 256) {
+                    cancelledOpIds.remove(stale)
+                }
+            }
+            cancelledOpIds.insert(activeOpId)
+            currentOpCancelled = true
+            deadlineNs = 1
+        }
+        unlockState()
+    }
+
     func currentActiveOpId() -> UInt64 {
         lockState()
         let val = activeOpId
@@ -455,7 +553,7 @@ private final class QuickJsAbortCoordinator: @unchecked Sendable {
         }
         lock.unlock()
         if alreadyAborted {
-            session.invalidateAndCancel()
+            session.marcoCancelTasksAndGracefullyInvalidate()
         }
     }
 
@@ -524,6 +622,24 @@ private final class QuickJsAbortCoordinator: @unchecked Sendable {
         }
     }
 
+    /// Cancels all currently in-flight HTTP tasks and wakes all waiters without permanently
+    /// poisoning the coordinator so the QuickJS VM can continue handling requests after VPN switch.
+    func cancelAllActiveOperations() {
+        lock.lock()
+        let tasks = activeTasks.values.map(\.task)
+        activeTasks.removeAll()
+        let waiters = activeWaiters.values.map(\.waiter)
+        activeWaiters.removeAll()
+        lock.unlock()
+
+        for task in tasks {
+            task.cancel()
+        }
+        for waiter in waiters {
+            waiter.signalOnce()
+        }
+    }
+
     func abortAll() {
         lock.lock()
         aborted = true
@@ -539,7 +655,7 @@ private final class QuickJsAbortCoordinator: @unchecked Sendable {
             task.cancel()
         }
         for session in sessions {
-            session.invalidateAndCancel()
+            session.marcoCancelTasksAndGracefullyInvalidate()
         }
         for waiter in waiters {
             waiter.signalOnce()
@@ -605,6 +721,7 @@ public final class QuickJSBridge: @unchecked Sendable {
 
     public let isPrivate: Bool
 
+    private static let queueKey = DispatchSpecificKey<UInt8>()
     private let queue = DispatchQueue(label: "com.pilipala.marcoMovie.ios.quickjs")
     private let httpQueue = DispatchQueue(label: "com.pilipala.marcoMovie.ios.quickjs.http", attributes: .concurrent)
     private var runtime: OpaquePointer?
@@ -616,8 +733,7 @@ public final class QuickJSBridge: @unchecked Sendable {
     private var kvStorage: [String: Any] = [:]
     private let storageFileUrl: URL?
     private let internalHttpTransport: InternalJsHttpTransport
-    private var ownedDefaultSession: URLSession?
-    private var ownedNoRedirectSession: URLSession?
+    private var strictSessionPool: QuickJsStrictSessionPool?
     private let relaxedSessionPool = QuickJsRelaxedSessionPool()
     private var moduleRegistry: [String: String] = [:]
     private var originUrlString: String = ""
@@ -638,6 +754,7 @@ public final class QuickJSBridge: @unchecked Sendable {
     ) throws {
         self.isPrivate = isPrivate
         self.storageFileUrl = storageFileUrl
+        self.queue.setSpecific(key: Self.queueKey, value: 1)
 
         if let storageFileUrl = storageFileUrl,
            let raw = try? Data(contentsOf: storageFileUrl),
@@ -651,21 +768,8 @@ public final class QuickJSBridge: @unchecked Sendable {
                 try customTransport(url, method, headers, body, timeoutSec)
             }
         } else {
-            let sessionConfig = URLSessionConfiguration.ephemeral
-            sessionConfig.httpShouldSetCookies = false
-            let defaultSession = URLSession(configuration: sessionConfig)
-            let noRedirectConfig = URLSessionConfiguration.ephemeral
-            noRedirectConfig.httpShouldSetCookies = false
-            let noRedirectDelegate = QuickJsSessionDelegate(allowRedirects: false, allowUntrustedTls: false)
-            let noRedirectSession = URLSession(
-                configuration: noRedirectConfig,
-                delegate: noRedirectDelegate,
-                delegateQueue: nil
-            )
-            self.ownedDefaultSession = defaultSession
-            self.ownedNoRedirectSession = noRedirectSession
-            self.abortCoordinator.registerSession(defaultSession)
-            self.abortCoordinator.registerSession(noRedirectSession)
+            let strictPool = QuickJsStrictSessionPool()
+            self.strictSessionPool = strictPool
 
             let isPrivateSite = isPrivate
             let interruptRef = self.interruptState
@@ -777,7 +881,9 @@ public final class QuickJSBridge: @unchecked Sendable {
                     return try box.load()
                 }
 
-                let strictSession = followRedirects ? defaultSession : noRedirectSession
+                guard let strictSession = strictPool.session(followRedirects: followRedirects) else {
+                    throw MarcoError.cancelled
+                }
                 do {
                     return try executeAttempt(on: strictSession)
                 } catch {
@@ -825,6 +931,10 @@ public final class QuickJSBridge: @unchecked Sendable {
         close()
     }
 
+    public var defaultSessionIdentityForTesting: ObjectIdentifier? {
+        strictSessionPool?.defaultSessionIdentity
+    }
+
     /// Allocates a monotonically increasing non-zero operation identifier for per-operation cancellation.
     public func allocateOperationId() -> UInt64 {
         opIdLock.lock()
@@ -845,6 +955,15 @@ public final class QuickJSBridge: @unchecked Sendable {
         abortCoordinator.cancelOperation(opId)
     }
 
+    /// Cancels currently in-flight operations and rotates strict + relaxed `URLSession` pools
+    /// on VPN transitions while keeping the QuickJS runtime alive and immediately reusable.
+    public func cancelInFlightOperationsAndRotateSessions() {
+        interruptState.cancelActiveOperations()
+        abortCoordinator.cancelAllActiveOperations()
+        strictSessionPool?.rotate()
+        relaxedSessionPool.rotate()
+    }
+
     /// Lock-free immediate abort signal: interrupts JS execution, cancels active URLSession tasks & sessions,
     /// and wakes all waiting `.httpReq` semaphores without acquiring `queue`.
     public func signalImmediateAbort() {
@@ -854,29 +973,42 @@ public final class QuickJSBridge: @unchecked Sendable {
 
     public func close() {
         signalImmediateAbort()
-        queue.sync {
-            guard !disposed else { return }
-            disposed = true
-            assetReader = nil
-            artifactBytes = nil
-            moduleRegistry.removeAll()
-            ownedDefaultSession?.invalidateAndCancel()
-            ownedDefaultSession = nil
-            ownedNoRedirectSession?.invalidateAndCancel()
-            ownedNoRedirectSession = nil
-            relaxedSessionPool.invalidateAndCancel()
-            if let rt = runtime {
+        let performClose = {
+            guard !self.disposed else { return }
+            self.disposed = true
+            if let rt = self.runtime {
                 JS_SetInterruptHandler(rt, nil, nil)
                 JS_SetModuleLoaderFunc(rt, nil, nil, nil)
             }
-            if let ctx = context {
+            if let ctx = self.context {
+                self.clearAllTimers(ctx: ctx)
+                let leftover = JS_GetException(ctx)
+                JS_FreeValue(ctx, leftover)
+                self.clearHostGlobalCallbacks(ctx: ctx)
+            }
+            self.assetReader = nil
+            self.artifactBytes = nil
+            self.moduleRegistry.removeAll()
+            self.localModules.removeAll()
+            self.strictSessionPool?.invalidateGracefully()
+            self.strictSessionPool = nil
+            self.relaxedSessionPool.invalidateAndCancel()
+            if let rt = self.runtime {
+                JS_RunGC(rt)
+            }
+            if let ctx = self.context {
                 JS_FreeContext(ctx)
-                context = nil
+                self.context = nil
             }
-            if let rt = runtime {
+            if let rt = self.runtime {
                 JS_FreeRuntime(rt)
-                runtime = nil
+                self.runtime = nil
             }
+        }
+        if DispatchQueue.getSpecific(key: Self.queueKey) != nil {
+            performClose()
+        } else {
+            queue.sync(execute: performClose)
         }
     }
 
@@ -1167,8 +1299,15 @@ public final class QuickJSBridge: @unchecked Sendable {
         operationRequestCount = 0
         defer {
             interruptState.endOperation(0)
-            if !disposed && !interruptState.isAborted() {
+            if !disposed {
+                JS_SetInterruptHandler(rt, nil, nil)
                 clearAllTimers(ctx: ctx)
+                let leftover = JS_GetException(ctx)
+                JS_FreeValue(ctx, leftover)
+                if !disposed && !interruptState.isAborted() {
+                    let interruptOpaque = Unmanaged.passUnretained(interruptState).toOpaque()
+                    JS_SetInterruptHandler(rt, quickJsInterruptCallback, interruptOpaque)
+                }
             }
         }
         return try body(rt, ctx)
@@ -1231,8 +1370,15 @@ public final class QuickJSBridge: @unchecked Sendable {
                         }
                     }
                     self.interruptState.endOperation(opId)
-                    if !self.disposed && !self.interruptState.isAborted() {
+                    if !self.disposed {
+                        JS_SetInterruptHandler(rt, nil, nil)
                         self.clearAllTimers(ctx: ctx)
+                        let leftover = JS_GetException(ctx)
+                        JS_FreeValue(ctx, leftover)
+                        if !self.disposed && !self.interruptState.isAborted() {
+                            let interruptOpaque = Unmanaged.passUnretained(self.interruptState).toOpaque()
+                            JS_SetInterruptHandler(rt, quickJsInterruptCallback, interruptOpaque)
+                        }
                     }
                     pending.finish(with: result)
                 }
@@ -2848,6 +2994,45 @@ public final class QuickJSBridge: @unchecked Sendable {
         }
     }
 
+    /// Clears host C-closure references and timer callbacks from `globalThis` before `JS_FreeContext`
+    /// so no JS object retains a stale C closure or callback reference during teardown.
+    private func clearHostGlobalCallbacks(ctx: OpaquePointer) {
+        let global = JS_GetGlobalObject(ctx)
+        defer { JS_FreeValue(ctx, global) }
+        let hostBindingNames = [
+            "marco_http_req",
+            "__hostRequest",
+            "__hostStorage",
+            "__hostBase64",
+            "__hostJoin",
+            "__hostRandom",
+            "__hostHash",
+            "__hostRsaPkcs1",
+            "__hostRsaPubEnc",
+            "__hostZlib",
+            "__hostCipher",
+            "__hostParseUrl",
+            "__hostReadAsset",
+            "__hostReadArtifact",
+            "__hostSleep",
+            "__hostEncode",
+            "__hostDecode",
+            "__marcoClearAllTimers",
+            "__marcoNextTimerDelayMs",
+            "__marcoFireDueTimers",
+            "__marcoInstallBoundedTimers",
+            "setTimeout",
+            "clearTimeout",
+        ]
+        for name in hostBindingNames {
+            _ = name.withCString { namePtr in
+                JS_SetPropertyStr(ctx, global, namePtr, cquickjs_undefined())
+            }
+        }
+        let leftover = JS_GetException(ctx)
+        JS_FreeValue(ctx, leftover)
+    }
+
     private func resolveAndStringifyValue(
         ctx: OpaquePointer,
         rt: OpaquePointer,
@@ -2906,6 +3091,18 @@ public final class QuickJSBridge: @unchecked Sendable {
     }
 
     private func extractExceptionMessage(ctx: OpaquePointer) -> String {
+        let activeRuntime = runtime
+        if let rt = activeRuntime {
+            JS_SetInterruptHandler(rt, nil, nil)
+        }
+        defer {
+            let secondary = JS_GetException(ctx)
+            JS_FreeValue(ctx, secondary)
+            if !disposed, !interruptState.isAborted(), let rt = activeRuntime {
+                let interruptOpaque = Unmanaged.passUnretained(interruptState).toOpaque()
+                JS_SetInterruptHandler(rt, quickJsInterruptCallback, interruptOpaque)
+            }
+        }
         let exc = JS_GetException(ctx)
         defer { JS_FreeValue(ctx, exc) }
         var message = jsValueToString(ctx: ctx, value: exc)

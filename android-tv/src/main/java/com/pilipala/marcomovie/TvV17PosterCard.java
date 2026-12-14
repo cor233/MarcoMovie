@@ -31,6 +31,21 @@ final class TvV17PosterCard {
     private static final int TAG_OUTLINE_INSTALLED = 0x5f4f5554; // "OUT"
     private static final int TAG_LIFT_CTRL = 0x5f4c4654; // "LFT"
 
+    static int focusInsetPx(int artSize, int minimum) {
+        return Math.max(minimum, (int) Math.ceil(artSize * (FOCUS_SCALE - 1f) * 0.5f) + 1);
+    }
+
+    static int focusedArtPixels(int restingPixels) {
+        return (int) Math.ceil(restingPixels * (double) FOCUS_SCALE);
+    }
+
+    /** Keep the lifted bitmap inside the card's own compositing bounds while pressed. */
+    static void padHomePoster(MainActivity a, View card, int artWidth, int artHeight) {
+        int minimum = a.dp(4);
+        int horizontal = focusInsetPx(artWidth, minimum);
+        card.setPadding(horizontal, focusInsetPx(artHeight, minimum), horizontal, minimum);
+    }
+
     static View resolveArtworkSurface(View card) {
         if (card == null) return null;
         if (card instanceof ViewGroup && ((ViewGroup) card).getChildCount() > 0) {
@@ -43,6 +58,7 @@ final class TvV17PosterCard {
     private static final class PosterRimDrawable extends Drawable {
         private final Paint idlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint focusPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint contrastPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF idleRect = new RectF();
         private final RectF focusRect = new RectF();
         private final float radiusPx;
@@ -62,6 +78,9 @@ final class TvV17PosterCard {
             focusPaint.setStyle(Paint.Style.STROKE);
             focusPaint.setStrokeWidth(this.focusStrokePx);
             focusPaint.setColor(TvV17Theme.FOCUS);
+            contrastPaint.setStyle(Paint.Style.STROKE);
+            contrastPaint.setStrokeWidth(this.focusStrokePx * 2f);
+            contrastPaint.setColor(Color.BLACK);
         }
 
         void setFocusProgress(float p) {
@@ -98,6 +117,8 @@ final class TvV17PosterCard {
             }
             if (focusProgress > 0.005f) {
                 float focusR = Math.max(0f, Math.min(radiusPx - focusStrokePx * 0.5f, maxR));
+                contrastPaint.setAlpha(Math.round(182f * focusProgress));
+                canvas.drawRoundRect(focusRect, focusR, focusR, contrastPaint);
                 focusPaint.setAlpha(Math.round(246f * focusProgress));
                 canvas.drawRoundRect(focusRect, focusR, focusR, focusPaint);
             }
@@ -122,6 +143,7 @@ final class TvV17PosterCard {
         final TextView badge;
         final PosterRimDrawable rim;
         final MotionSpring progress = new MotionSpring(0f, 17.5f, 0.002f);
+        boolean reducedMotion;
         float maxTyPx;
         float liftedTzPx;
         MotionLoop.Step step;
@@ -135,11 +157,13 @@ final class TvV17PosterCard {
             this.rim = rim;
         }
 
-        void update(boolean focused, boolean reduced, float maxTy, float liftedTz) {
+        void update(
+                boolean focused, boolean reduced, boolean immediate, float maxTy, float liftedTz) {
             this.maxTyPx = maxTy;
             this.liftedTzPx = liftedTz;
-            float targetP = (!reduced && focused) ? 1f : 0f;
-            if (reduced || !artSurface.isAttachedToWindow()) {
+            reducedMotion = reduced;
+            float targetP = focused ? 1f : 0f;
+            if (immediate || reduced || !artSurface.isAttachedToWindow()) {
                 stop();
                 progress.snap(targetP);
                 apply(targetP);
@@ -170,11 +194,12 @@ final class TvV17PosterCard {
 
         void apply(float p) {
             float clamped = Math.max(0f, Math.min(1f, p));
-            float scale = 1f + (FOCUS_SCALE - 1f) * clamped;
+            float lift = reducedMotion ? 0f : clamped;
+            float scale = 1f + (FOCUS_SCALE - 1f) * lift;
             artSurface.setScaleX(scale);
             artSurface.setScaleY(scale);
             if (Build.VERSION.SDK_INT >= 21) {
-                float tz = liftedTzPx * clamped;
+                float tz = liftedTzPx * lift;
                 if (Math.abs(artSurface.getTranslationZ() - tz) > 0.05f) {
                     artSurface.setTranslationZ(tz);
                 }
@@ -194,7 +219,7 @@ final class TvV17PosterCard {
             }
             if (card instanceof ViewGroup) {
                 ViewGroup vg = (ViewGroup) card;
-                float ty = maxTyPx * clamped;
+                float ty = maxTyPx * lift;
                 for (int i = 1, n = vg.getChildCount(); i < n; i++) {
                     View child = vg.getChildAt(i);
                     if (child != null) child.setTranslationY(ty);
@@ -213,8 +238,7 @@ final class TvV17PosterCard {
     static void artwork(MainActivity a, ImageView art) {
         art.setScaleType(ImageView.ScaleType.CENTER_CROP);
         art.setBackground(
-                TvV17Surface.rounded(
-                        TvV17Theme.CARD_PLACEHOLDER, a.dp(12), Color.TRANSPARENT, 0));
+                TvV17Surface.rounded(TvV17Theme.CARD_PLACEHOLDER, a.dp(12), Color.TRANSPARENT, 0));
         art.setClipToOutline(true);
     }
 
@@ -406,6 +430,12 @@ final class TvV17PosterCard {
             }
             card.setTag(TAG_LIFT_CTRL, ctrl);
         }
-        ctrl.update(focused, reduced, a.dp(4.5f), a.dp(4));
+        boolean immediate =
+                Build.VERSION.SDK_INT <= 28
+                        && a.current != null
+                        && a.current.home
+                        && a.current.retainedHome != null
+                        && a.current.retainedHome.isNavigating();
+        ctrl.update(focused, reduced, immediate, a.dp(4.5f), a.dp(4));
     }
 }

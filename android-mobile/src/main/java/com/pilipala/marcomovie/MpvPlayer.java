@@ -35,6 +35,8 @@ import org.json.JSONObject;
  */
 public final class MpvPlayer extends MoviePlayer {
     static final String ANIME4K_ASSET = "shaders/Anime4K_Upscale_CNN_x2_S.glsl";
+    static final String DOVI_P5_SHADER_ASSET = "shaders/DolbyVision_P5_IPT.glsl";
+    private static final String DOVI_P5_SHADER_CACHE_NAME = "DolbyVision_P5_IPT_v2.glsl";
 
     private static volatile Boolean available;
     private static MpvPlayer activeInstance;
@@ -76,6 +78,146 @@ public final class MpvPlayer extends MoviePlayer {
             sb.append(item);
         }
         return sb.toString();
+    }
+
+    static String resolveHdrComputePeak(boolean is64Bit) {
+        return "no";
+    }
+
+    /**
+     * Shipped Android {@code libmpv.so} uses {@code gpu-context=android} + {@code opengl-es=yes}
+     * without {@code EGL_EXT_gl_colorspace_bt2020_pq}, so the EGL swapchain is always SDR sRGB.
+     */
+    static boolean supportsAndroidEglHdrPassthrough() {
+        return false;
+    }
+
+    static String resolveLavfDemuxerOptions(Uri mediaUri) {
+        return resolveLavfDemuxerOptions(mediaUri == null ? "" : mediaUri.toString());
+    }
+
+    static String resolveLavfDemuxerOptions(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return "";
+        String clean = rawUrl.trim();
+        int q = clean.indexOf('?');
+        if (q >= 0) clean = clean.substring(0, q);
+        int hash = clean.indexOf('#');
+        if (hash >= 0) clean = clean.substring(0, hash);
+        if (clean.toLowerCase(Locale.ROOT).endsWith(".iso")) {
+            // Defense-in-depth for raw .iso fallback (when BlurayIsoProxy cannot mount a
+            // UDF/ISO9660
+            // volume): prevent FFmpeg's mpegts demuxer from seeking to EOF and entering an infinite
+            // max-resync backtrack loop over non-TS trailing metadata on cloud/local proxies.
+            return "skip_estimate_duration_from_pts=1";
+        }
+        return "";
+    }
+
+    static String resolveTargetColorspaceHint(boolean eglHdrPassthrough) {
+        return eglHdrPassthrough ? "yes" : "no";
+    }
+
+    static String resolveAndroidHwdecMode(
+            int decoderMode,
+            boolean anime4k,
+            boolean hdrToneMapping,
+            boolean eglHdrPassthrough,
+            String unsafeCsv,
+            String knownCodec) {
+        return selectHwdecMode(
+                decoderMode, anime4k, hdrToneMapping, eglHdrPassthrough, unsafeCsv, knownCodec);
+    }
+
+    static boolean isDolbyVisionColorMatrix(String colormatrix) {
+        if (colormatrix == null || colormatrix.trim().isEmpty()) return false;
+        String cm = colormatrix.trim().toLowerCase(Locale.ROOT);
+        return cm.contains("dolbyvision") || cm.contains("dovi");
+    }
+
+    static boolean isMediaCodecHwdec(String hwdec) {
+        if (hwdec == null || hwdec.trim().isEmpty()) return false;
+        return hwdec.trim().toLowerCase(Locale.ROOT).startsWith("mediacodec");
+    }
+
+    static boolean isHdrTransferGamma(String videoGamma) {
+        if (videoGamma == null || videoGamma.trim().isEmpty()) return false;
+        String g = videoGamma.trim().toLowerCase(Locale.ROOT);
+        return g.contains("pq")
+                || g.contains("smpte2084")
+                || g.contains("st2084")
+                || g.contains("hlg")
+                || g.contains("arib-std-b67");
+    }
+
+    /**
+     * Android FFmpeg {@code hevc_mediacodec} ({@code mediacodec} / {@code mediacodec-copy})
+     * truncates 10-bit HEVC to 8-bit {@code nv12} and strips Dolby Vision RPU side-data and
+     * {@code colormatrix=dolbyvision}, turning Profile 5 IPT-PQ-C2 frames purple/blue/green under
+     * {@code libplacebo}. Switching to software HEVC decode ({@code hwdec=no}) preserves 10-bit
+     * {@code yuv420p10}, {@code dolbyvision/bt.2020/pq}, and per-frame DOVI RPUs so {@code
+     * vo=gpu-next} reshapes and tone-maps colors accurately.
+     */
+    static boolean requiresSoftwareDecodeForDolbyVision(
+            int dolbyVisionProfile,
+            String videoColorMatrix,
+            String videoPrimaries,
+            String videoGamma,
+            String videoColorLevels,
+            String pixelFormat,
+            String hwdecCurrent,
+            boolean forcedDoviSw) {
+        if (forcedDoviSw) return true;
+        if (dolbyVisionProfile == 5) return true;
+        boolean usingMediaCodec = isMediaCodecHwdec(hwdecCurrent);
+        if (dolbyVisionProfile > 0 && usingMediaCodec) return true;
+        if (isDolbyVisionColorMatrix(videoColorMatrix) && usingMediaCodec) return true;
+        if (usingMediaCodec) {
+            String prim =
+                    videoPrimaries == null ? "" : videoPrimaries.trim().toLowerCase(Locale.ROOT);
+            String levels =
+                    videoColorLevels == null
+                            ? ""
+                            : videoColorLevels.trim().toLowerCase(Locale.ROOT);
+            String pix = pixelFormat == null ? "" : pixelFormat.trim().toLowerCase(Locale.ROOT);
+            // Live-verified Android hevc_mediacodec DV5 corruption signature when container omits
+            // dvcC: 8-bit nv12 + bt.2020 primaries + non-HDR gamma (bt.1886) + full range.
+            if (pix.equals("nv12")
+                    && prim.contains("bt.2020")
+                    && "full".equals(levels)
+                    && !isHdrTransferGamma(videoGamma)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Pure-JVM policy deciding whether the bundled Dolby Vision Profile 5 {@code IPT-PQ-C2 ->
+     * BT.2390} GPU fallback shader should be armed on {@code vo=gpu-next}.
+     *
+     * <p>Armed strictly for Profile 5 ({@code dolbyVisionProfile == 5}) while software HEVC decode
+     * ({@code hwdec=no}) is active on {@code vo=gpu-next}. Inside the shader itself, a
+     * GPU-synchronous {@code linearize(vec4(1.0)).r > 2.0} guard passes PQ frames with parsed RPU
+     * through untouched while instantaneously converting missing-RPU BT.1886 frames on frame 0
+     * across startup resume, every seek, and B-frame reordering without any Java-to-VO race or
+     * mid-stream shader reloading. Never activates for Profile 7/8/HDR10/HLG/SDR streams.
+     */
+    static boolean shouldEnableDolbyVisionP5FallbackShader(
+            int dolbyVisionProfile,
+            String videoColorMatrix,
+            String hwdecActive,
+            String configuredVo) {
+        if (dolbyVisionProfile != 5) return false;
+        if (isMediaCodecHwdec(hwdecActive)) return false;
+        return "gpu-next".equalsIgnoreCase(configuredVo == null ? "" : configuredVo.trim());
+    }
+
+    static String buildGlslShaderList(String doviP5ShaderPath, String anime4kShaderPath) {
+        String dovi = doviP5ShaderPath == null ? "" : doviP5ShaderPath.trim();
+        String anime = anime4kShaderPath == null ? "" : anime4kShaderPath.trim();
+        if (dovi.isEmpty()) return anime;
+        if (anime.isEmpty()) return dovi;
+        return dovi + File.pathSeparator + anime;
     }
 
     static String selectHwdecMode(
@@ -120,6 +262,14 @@ public final class MpvPlayer extends MoviePlayer {
     }
 
     static boolean isHdrGammaOrCodec(String videoGamma, String videoCodec) {
+        return isHdrGammaOrCodec(videoGamma, videoCodec, "");
+    }
+
+    static boolean isHdrGammaOrCodec(
+            String videoGamma, String videoCodec, String videoColorMatrix) {
+        if (isDolbyVisionColorMatrix(videoColorMatrix)) {
+            return true;
+        }
         String g = videoGamma == null ? "" : videoGamma.trim().toLowerCase(Locale.ROOT);
         if (g.contains("pq")
                 || g.contains("smpte2084")
@@ -136,6 +286,13 @@ public final class MpvPlayer extends MoviePlayer {
     }
 
     static String normalizeVideoMime(String videoCodec) {
+        return normalizeVideoMime(videoCodec, "");
+    }
+
+    static String normalizeVideoMime(String videoCodec, String videoColorMatrix) {
+        if (isDolbyVisionColorMatrix(videoColorMatrix)) {
+            return "video/dolby-vision";
+        }
         if (videoCodec == null || videoCodec.trim().isEmpty()) return "";
         String c = videoCodec.trim().toLowerCase(Locale.ROOT);
         if (c.contains("dolby") || c.contains("dovi") || c.contains("dvhe") || c.contains("dvh1")) {
@@ -157,6 +314,19 @@ public final class MpvPlayer extends MoviePlayer {
             String videoGamma,
             String hwdecCurrent,
             boolean anime4kActive) {
+        return buildMediaBadges(
+                width, height, videoCodec, audioCodec, videoGamma, "", hwdecCurrent, anime4kActive);
+    }
+
+    static List<String> buildMediaBadges(
+            int width,
+            int height,
+            String videoCodec,
+            String audioCodec,
+            String videoGamma,
+            String videoColorMatrix,
+            String hwdecCurrent,
+            boolean anime4kActive) {
         List<String> out = new ArrayList<>(4);
         int longEdge = Math.max(width, height);
         String tier =
@@ -173,7 +343,8 @@ public final class MpvPlayer extends MoviePlayer {
 
         String vc = videoCodec == null ? "" : videoCodec.trim().toLowerCase(Locale.ROOT);
         String g = videoGamma == null ? "" : videoGamma.trim().toLowerCase(Locale.ROOT);
-        if (vc.contains("dolby")
+        if (isDolbyVisionColorMatrix(videoColorMatrix)
+                || vc.contains("dolby")
                 || vc.contains("dovi")
                 || vc.contains("dvhe")
                 || vc.contains("dvh1")) {
@@ -234,6 +405,10 @@ public final class MpvPlayer extends MoviePlayer {
     private String configuredHwdec = "mediacodec,mediacodec-copy";
     private boolean anime4kActive;
     private boolean hdrToneMappingActive;
+    private String anime4kShaderPath = "";
+    private String doviP5ShaderPath = "";
+    private String appliedGlslShaders = "";
+    private volatile boolean doviP5ShaderActive;
     private volatile boolean prepared;
     private volatile boolean released;
     private volatile boolean paused = true;
@@ -245,7 +420,13 @@ public final class MpvPlayer extends MoviePlayer {
     private volatile String videoCodec = "";
     private volatile String audioCodec = "";
     private volatile String videoGamma = "";
+    private volatile String videoColorMatrix = "";
+    private volatile String videoPrimaries = "";
+    private volatile String videoColorLevels = "";
+    private volatile String videoPixelFormat = "";
+    private volatile int dolbyVisionProfile = -1;
     private volatile String hwdecCurrent = "";
+    private boolean doviSwSwitched;
     private volatile String lastError = "";
     private volatile long prepareStarted;
     private volatile long firstFrameMs = -1;
@@ -296,6 +477,15 @@ public final class MpvPlayer extends MoviePlayer {
                     } else if ("dheight".equals(property)) {
                         height = (int) Math.max(0L, value);
                         notifyVideoSize();
+                    } else if ("current-tracks/video/dolby-vision-profile".equals(property)) {
+                        int nextProfile = (int) value;
+                        boolean wasHdr = isHdrVideo();
+                        dolbyVisionProfile = nextProfile;
+                        main.postAtFrontOfQueue(MpvPlayer.this::evaluateDolbyVisionDecodePipeline);
+                        boolean nowHdr = isHdrVideo();
+                        if (nowHdr != wasHdr) {
+                            notifyHdrChanged(nowHdr);
+                        }
                     }
                 }
 
@@ -328,21 +518,33 @@ public final class MpvPlayer extends MoviePlayer {
                     } else if ("audio-codec-name".equals(property)) {
                         audioCodec = text;
                     } else if ("video-params/gamma".equals(property)) {
-                        boolean wasHdr = isHdrGammaOrCodec(videoGamma, videoCodec);
+                        boolean wasHdr = isHdrVideo();
                         videoGamma = text;
-                        boolean nowHdr = isHdrGammaOrCodec(videoGamma, videoCodec);
+                        main.post(MpvPlayer.this::evaluateDolbyVisionDecodePipeline);
+                        boolean nowHdr = isHdrVideo();
                         if (nowHdr != wasHdr) {
-                            final OnHdrChangedListener listener = hdrChangedListener;
-                            if (listener != null) {
-                                final boolean hdrFlag = nowHdr;
-                                main.post(
-                                        () -> {
-                                            if (!released) listener.onHdrChanged(hdrFlag);
-                                        });
-                            }
+                            notifyHdrChanged(nowHdr);
                         }
+                    } else if ("video-params/colormatrix".equals(property)) {
+                        boolean wasHdr = isHdrVideo();
+                        videoColorMatrix = text;
+                        main.postAtFrontOfQueue(MpvPlayer.this::evaluateDolbyVisionDecodePipeline);
+                        boolean nowHdr = isHdrVideo();
+                        if (nowHdr != wasHdr) {
+                            notifyHdrChanged(nowHdr);
+                        }
+                    } else if ("video-params/primaries".equals(property)) {
+                        videoPrimaries = text;
+                        main.post(MpvPlayer.this::evaluateDolbyVisionDecodePipeline);
+                    } else if ("video-params/colorlevels".equals(property)) {
+                        videoColorLevels = text;
+                        main.post(MpvPlayer.this::evaluateDolbyVisionDecodePipeline);
+                    } else if ("video-params/pixelformat".equals(property)) {
+                        videoPixelFormat = text;
+                        main.post(MpvPlayer.this::evaluateDolbyVisionDecodePipeline);
                     } else if ("hwdec-current".equals(property)) {
                         hwdecCurrent = text;
+                        main.postAtFrontOfQueue(MpvPlayer.this::evaluateDolbyVisionDecodePipeline);
                     } else if ("sub-text".equals(property)) {
                         final SubtitleListener listener = subtitleListener;
                         if (listener != null) {
@@ -360,7 +562,11 @@ public final class MpvPlayer extends MoviePlayer {
                     if (eventId == MPVLib.MPV_EVENT_FILE_LOADED) {
                         main.post(MpvPlayer.this::handleFileLoaded);
                     } else if (eventId == MPVLib.MPV_EVENT_VIDEO_RECONFIG) {
-                        main.post(MpvPlayer.this::syncVideoDimensions);
+                        main.postAtFrontOfQueue(
+                                () -> {
+                                    syncVideoDimensions();
+                                    evaluateDolbyVisionDecodePipeline();
+                                });
                     } else if (eventId == MPVLib.MPV_EVENT_END_FILE) {
                         main.post(MpvPlayer.this::handleEndFile);
                     }
@@ -390,22 +596,28 @@ public final class MpvPlayer extends MoviePlayer {
         int decoderMode = prefs.getInt(Prefs.DECODER_MODE, 0);
         anime4kActive = prefs.getBoolean(Prefs.ANIME4K_ENABLED, false);
         hdrToneMappingActive = prefs.getBoolean(Prefs.HDR_TONE_MAPPING, true);
-        boolean displayHdr = DecoderRenderersFactory.hasDisplayHdrSupport(context);
+        boolean eglHdrPassthrough = supportsAndroidEglHdrPassthrough();
         boolean is64Bit = is64BitProcess();
         String unsafeCsv = prefs.getString(Prefs.MPV_UNSAFE_DIRECT_CODECS, "");
         configuredVo = selectVo(hdrToneMappingActive, anime4kActive);
         configuredHwdec =
-                selectHwdecMode(
+                resolveAndroidHwdecMode(
                         decoderMode,
                         anime4kActive,
                         hdrToneMappingActive,
-                        displayHdr,
+                        eglHdrPassthrough,
                         unsafeCsv,
                         "");
         int bufferSeconds = Math.max(15, Math.min(60, prefs.getInt(Prefs.BUFFER_SECONDS, 30)));
         int maxBytes = mpvBufferBytes(Runtime.getRuntime().maxMemory(), is64Bit);
         int backBytes = Math.min(16 * 1024 * 1024, maxBytes / 4);
         File shader = anime4kActive ? extractAnime4kShader(context) : null;
+        anime4kShaderPath = shader != null && shader.isFile() ? shader.getAbsolutePath() : "";
+        File doviShader = extractDolbyVisionP5Shader(context);
+        doviP5ShaderPath =
+                doviShader != null && doviShader.isFile() ? doviShader.getAbsolutePath() : "";
+        appliedGlslShaders = "";
+        doviP5ShaderActive = false;
 
         MPVLib.create(context);
         nativeCreated = true;
@@ -438,19 +650,25 @@ public final class MpvPlayer extends MoviePlayer {
             MPVLib.setOptionString("sub-font-size", "44");
             MPVLib.setOptionString("keep-open", "no");
             MPVLib.setOptionString("idle", "yes");
+            MPVLib.setOptionString("ytdl", "no");
             MPVLib.setOptionString("force-window", "no");
             MPVLib.setOptionString("save-position-on-quit", "no");
             MPVLib.setOptionString("volume-max", "200");
             MPVLib.setOptionString("pause", "yes");
+            // Android gpu-context=android + opengl-es=yes renders into an sRGB EGL swapchain
+            // (no EGL_EXT_gl_colorspace_bt2020_pq). Always disable target-colorspace-hint and
+            // GLES compute-shader peak detection so libplacebo executes accurate Dolby Vision RPU
+            // reshaping and HDR->SDR tone-mapping instead of outputting raw unmapped PQ/BT.2020.
+            MPVLib.setOptionString(
+                    "target-colorspace-hint", resolveTargetColorspaceHint(eglHdrPassthrough));
+            MPVLib.setOptionString("hdr-compute-peak", resolveHdrComputePeak(is64Bit));
             if (hdrToneMappingActive) {
                 MPVLib.setOptionString("tone-mapping", "auto");
-                // Compute-shader peak detection can abort under 32-bit Android TV GLES drivers.
-                MPVLib.setOptionString("hdr-compute-peak", is64Bit ? "auto" : "no");
-                MPVLib.setOptionString("gamut-mapping-mode", "auto");
-                MPVLib.setOptionString("target-colorspace-hint", displayHdr ? "yes" : "no");
+                MPVLib.setOptionString("gamut-mapping-mode", "perceptual");
             }
-            if (anime4kActive && shader != null && shader.isFile()) {
-                MPVLib.setOptionString("glsl-shaders", shader.getAbsolutePath());
+            if (anime4kActive && !anime4kShaderPath.isEmpty()) {
+                MPVLib.setOptionString("glsl-shaders", anime4kShaderPath);
+                appliedGlslShaders = anime4kShaderPath;
                 MPVLib.setOptionString("scale", "bilinear");
                 MPVLib.setOptionString("cscale", "bilinear");
                 MPVLib.setOptionString("dscale", "mitchell");
@@ -467,6 +685,12 @@ public final class MpvPlayer extends MoviePlayer {
             MPVLib.observeProperty("video-codec", MPVLib.MPV_FORMAT_STRING);
             MPVLib.observeProperty("audio-codec-name", MPVLib.MPV_FORMAT_STRING);
             MPVLib.observeProperty("video-params/gamma", MPVLib.MPV_FORMAT_STRING);
+            MPVLib.observeProperty("video-params/colormatrix", MPVLib.MPV_FORMAT_STRING);
+            MPVLib.observeProperty("video-params/primaries", MPVLib.MPV_FORMAT_STRING);
+            MPVLib.observeProperty("video-params/colorlevels", MPVLib.MPV_FORMAT_STRING);
+            MPVLib.observeProperty("video-params/pixelformat", MPVLib.MPV_FORMAT_STRING);
+            MPVLib.observeProperty(
+                    "current-tracks/video/dolby-vision-profile", MPVLib.MPV_FORMAT_INT64);
             MPVLib.observeProperty("hwdec-current", MPVLib.MPV_FORMAT_STRING);
             MPVLib.observeProperty("sub-text", MPVLib.MPV_FORMAT_STRING);
         } catch (Throwable error) {
@@ -477,11 +701,20 @@ public final class MpvPlayer extends MoviePlayer {
     }
 
     private static File extractAnime4kShader(Context context) {
+        return extractShaderAsset(context, ANIME4K_ASSET, "Anime4K_Upscale_CNN_x2_S.glsl", 1024L);
+    }
+
+    private static File extractDolbyVisionP5Shader(Context context) {
+        return extractShaderAsset(context, DOVI_P5_SHADER_ASSET, DOVI_P5_SHADER_CACHE_NAME, 256L);
+    }
+
+    private static File extractShaderAsset(
+            Context context, String assetPath, String cacheFileName, long minBytes) {
         File dir = new File(context.getCacheDir(), "shaders");
         if (!dir.exists() && !dir.mkdirs()) return null;
-        File out = new File(dir, "Anime4K_Upscale_CNN_x2_S.glsl");
-        if (out.isFile() && out.length() > 1024L) return out;
-        try (InputStream in = context.getAssets().open(ANIME4K_ASSET);
+        File out = new File(dir, cacheFileName);
+        if (out.isFile() && out.length() >= minBytes) return out;
+        try (InputStream in = context.getAssets().open(assetPath);
                 FileOutputStream fos = new FileOutputStream(out)) {
             byte[] buf = new byte[8192];
             int n;
@@ -490,7 +723,7 @@ public final class MpvPlayer extends MoviePlayer {
             }
             return out;
         } catch (Exception error) {
-            AppLog.w("MpvPlayer", "failed to extract Anime4K shader", error);
+            AppLog.w("MpvPlayer", "failed to extract shader asset " + assetPath, error);
             return null;
         }
     }
@@ -527,6 +760,8 @@ public final class MpvPlayer extends MoviePlayer {
             firstFrameMs = SystemClock.elapsedRealtime() - prepareStarted;
         }
         syncVideoDimensions();
+        refreshColorPropsFromNative();
+        evaluateDolbyVisionDecodePipeline();
         try {
             if (Math.abs(speed - 1.0f) > 0.01f) {
                 MPVLib.setPropertyDouble("speed", (double) speed);
@@ -654,6 +889,9 @@ public final class MpvPlayer extends MoviePlayer {
         if (width <= 0 || height <= 0) return;
         onMain(
                 () -> {
+                    if (lastSurfaceWidth == width && lastSurfaceHeight == height) {
+                        return null;
+                    }
                     lastSurfaceWidth = width;
                     lastSurfaceHeight = height;
                     if (!released && initialized) {
@@ -729,14 +967,147 @@ public final class MpvPlayer extends MoviePlayer {
                 });
     }
 
+    private void notifyHdrChanged(boolean hdrFlag) {
+        final OnHdrChangedListener listener = hdrChangedListener;
+        if (listener != null) {
+            main.post(
+                    () -> {
+                        if (!released) listener.onHdrChanged(hdrFlag);
+                    });
+        }
+    }
+
+    private void refreshColorPropsFromNative() {
+        if (released || !initialized) return;
+        try {
+            Integer dvp = MPVLib.getPropertyInt("current-tracks/video/dolby-vision-profile");
+            if (dvp != null && dvp > 0) dolbyVisionProfile = dvp;
+            String cm = MPVLib.getPropertyString("video-params/colormatrix");
+            if (cm != null && !cm.isEmpty()) videoColorMatrix = cm;
+            String pr = MPVLib.getPropertyString("video-params/primaries");
+            if (pr != null && !pr.isEmpty()) videoPrimaries = pr;
+            String gm = MPVLib.getPropertyString("video-params/gamma");
+            if (gm != null && !gm.isEmpty()) videoGamma = gm;
+            String cl = MPVLib.getPropertyString("video-params/colorlevels");
+            if (cl != null && !cl.isEmpty()) videoColorLevels = cl;
+            String px = MPVLib.getPropertyString("video-params/pixelformat");
+            if (px != null && !px.isEmpty()) videoPixelFormat = px;
+            String hw = MPVLib.getPropertyString("hwdec-current");
+            if (hw != null && !hw.isEmpty()) hwdecCurrent = hw;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void evaluateDolbyVisionDecodePipeline() {
+        if (released || !initialized) return;
+        boolean forcedDoviSw =
+                options != null
+                        && options.optBoolean(PlaybackController.MEDIA_KEY_FORCE_MPV_SOFTWARE_DOVI);
+        String activeHw =
+                (hwdecCurrent != null && !hwdecCurrent.isEmpty()) ? hwdecCurrent : configuredHwdec;
+        if (requiresSoftwareDecodeForDolbyVision(
+                dolbyVisionProfile,
+                videoColorMatrix,
+                videoPrimaries,
+                videoGamma,
+                videoColorLevels,
+                videoPixelFormat,
+                activeHw,
+                forcedDoviSw)) {
+            ensureDolbyVisionPipeline();
+        }
+        syncDolbyVisionFallbackShader();
+    }
+
+    private void syncDolbyVisionFallbackShader() {
+        if (released || !initialized) return;
+        String activeHw =
+                (hwdecCurrent != null && !hwdecCurrent.isEmpty()) ? hwdecCurrent : configuredHwdec;
+        boolean wantDoviShader =
+                !doviP5ShaderPath.isEmpty()
+                        && shouldEnableDolbyVisionP5FallbackShader(
+                                dolbyVisionProfile, videoColorMatrix, activeHw, configuredVo);
+        String desired =
+                buildGlslShaderList(
+                        wantDoviShader ? doviP5ShaderPath : "",
+                        anime4kActive ? anime4kShaderPath : "");
+        if (desired.equals(appliedGlslShaders) && wantDoviShader == doviP5ShaderActive) {
+            return;
+        }
+        try {
+            MPVLib.setPropertyString("glsl-shaders", desired);
+            appliedGlslShaders = desired;
+            if (wantDoviShader != doviP5ShaderActive) {
+                doviP5ShaderActive = wantDoviShader;
+                AppLog.i(
+                        "MpvPlayer",
+                        wantDoviShader
+                                ? "DV5 IPT-PQ-C2 GPU fallback shader engaged (profile=5, cm="
+                                        + videoColorMatrix
+                                        + ", hwdec="
+                                        + activeHw
+                                        + ")"
+                                : "DV5 IPT-PQ-C2 GPU fallback shader disengaged (profile="
+                                        + dolbyVisionProfile
+                                        + ", cm="
+                                        + videoColorMatrix
+                                        + ")");
+            }
+        } catch (Throwable error) {
+            AppLog.w("MpvPlayer", "failed to update glsl-shaders for DV5 fallback", error);
+        }
+    }
+
+    private void ensureDolbyVisionPipeline() {
+        if (released || !initialized) return;
+        try {
+            if (!doviSwSwitched || !"no".equalsIgnoreCase(configuredHwdec)) {
+                doviSwSwitched = true;
+                configuredHwdec = "no";
+                MPVLib.setPropertyString("hwdec", "no");
+                MPVLib.setPropertyString("target-colorspace-hint", "no");
+                MPVLib.setPropertyString("hdr-compute-peak", "no");
+                MPVLib.setPropertyString("tone-mapping", "auto");
+                MPVLib.setPropertyString("gamut-mapping-mode", "perceptual");
+                AppLog.i(
+                        "MpvPlayer",
+                        "Dolby Vision detected (profile="
+                                + dolbyVisionProfile
+                                + ", cm="
+                                + videoColorMatrix
+                                + ", prim="
+                                + videoPrimaries
+                                + ", levels="
+                                + videoColorLevels
+                                + "); using hwdec=no + vo=gpu-next for libplacebo RPU reshaping");
+            }
+            if (!"gpu-next".equalsIgnoreCase(configuredVo)) {
+                configuredVo = "gpu-next";
+                if (surfaceAttached) {
+                    MPVLib.setPropertyString("vo", "gpu-next");
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     @Override
     public boolean isHdrVideo() {
-        return !released && isHdrGammaOrCodec(videoGamma, videoCodec);
+        return !released
+                && (dolbyVisionProfile > 0
+                        || isHdrGammaOrCodec(videoGamma, videoCodec, videoColorMatrix));
+    }
+
+    @Override
+    public boolean outputsHdrSurface() {
+        return supportsAndroidEglHdrPassthrough();
     }
 
     @Override
     public String activeVideoMimeType() {
-        return released ? "" : normalizeVideoMime(videoCodec);
+        if (released) return "";
+        if (dolbyVisionProfile > 0) return "video/dolby-vision";
+        return normalizeVideoMime(videoCodec, videoColorMatrix);
     }
 
     @Override
@@ -765,6 +1136,9 @@ public final class MpvPlayer extends MoviePlayer {
                     if (!scheme.isEmpty()) {
                         throw new IllegalArgumentException("此 DRM 来源请使用 Media3 播放器");
                     }
+                    if (options.optBoolean(PlaybackController.MEDIA_KEY_FORCE_MPV_SOFTWARE_DOVI)) {
+                        ensureDolbyVisionPipeline();
+                    }
                     return null;
                 });
     }
@@ -782,7 +1156,25 @@ public final class MpvPlayer extends MoviePlayer {
                     positionSec = 0;
                     durationSec = 0;
                     firstFrameMs = -1;
+                    dolbyVisionProfile = -1;
+                    videoColorMatrix = "";
+                    videoPrimaries = "";
+                    videoColorLevels = "";
+                    videoPixelFormat = "";
+                    doviSwSwitched = false;
+                    doviP5ShaderActive = false;
+                    String baselineShaders =
+                            buildGlslShaderList("", anime4kActive ? anime4kShaderPath : "");
+                    if (!baselineShaders.equals(appliedGlslShaders)) {
+                        MPVLib.setPropertyString("glsl-shaders", baselineShaders);
+                        appliedGlslShaders = baselineShaders;
+                    }
                     prepareStarted = SystemClock.elapsedRealtime();
+                    if (options != null
+                            && options.optBoolean(
+                                    PlaybackController.MEDIA_KEY_FORCE_MPV_SOFTWARE_DOVI)) {
+                        ensureDolbyVisionPipeline();
+                    }
 
                     String userAgent = defaultUserAgent(context);
                     String referer = "";
@@ -809,6 +1201,7 @@ public final class MpvPlayer extends MoviePlayer {
                     }
                     MPVLib.setPropertyString("user-agent", userAgent);
                     MPVLib.setPropertyString("referrer", referer);
+                    MPVLib.setPropertyString("demuxer-lavf-o", resolveLavfDemuxerOptions(mediaUri));
                     MPVLib.setPropertyBoolean("pause", Boolean.TRUE);
                     MPVLib.command(new String[] {"loadfile", mediaUri.toString(), "replace"});
                     return null;
@@ -951,8 +1344,16 @@ public final class MpvPlayer extends MoviePlayer {
     @Override
     public List<String> mediaBadges() {
         if (released) return Collections.emptyList();
+        String effectiveColorMatrix = dolbyVisionProfile > 0 ? "dolbyvision" : videoColorMatrix;
         return buildMediaBadges(
-                width, height, videoCodec, audioCodec, videoGamma, hwdecCurrent, anime4kActive);
+                width,
+                height,
+                videoCodec,
+                audioCodec,
+                videoGamma,
+                effectiveColorMatrix,
+                hwdecCurrent,
+                anime4kActive);
     }
 
     @Override
@@ -965,6 +1366,12 @@ public final class MpvPlayer extends MoviePlayer {
             info.put("video_decoder", hwdecCurrent.isEmpty() ? configuredHwdec : hwdecCurrent);
             info.put("audio_decoder", audioCodec);
             info.put("video_mime", videoCodec);
+            info.put("video_colormatrix", videoColorMatrix);
+            info.put("dolby_vision_profile", dolbyVisionProfile);
+            info.put("dovi_p5_fallback_shader", doviP5ShaderActive);
+            info.put(
+                    "target_colorspace_hint",
+                    resolveTargetColorspaceHint(supportsAndroidEglHdrPassthrough()));
             info.put("audio_mime", audioCodec);
             info.put("width", width);
             info.put("height", height);

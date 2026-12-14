@@ -246,10 +246,7 @@ final class TvRemoteConfigServer implements Closeable {
                 String rawBody = readExact(in, len);
                 JSONObject reqJson;
                 try {
-                    reqJson =
-                            rawBody.trim().isEmpty()
-                                    ? new JSONObject()
-                                    : new JSONObject(rawBody);
+                    reqJson = rawBody.trim().isEmpty() ? new JSONObject() : new JSONObject(rawBody);
                 } catch (Exception badJson) {
                     writeJson(out, 400, "{\"ok\":false,\"error\":\"invalid_json\"}");
                     return;
@@ -413,9 +410,12 @@ final class TvRemoteConfigServer implements Closeable {
                 .append(".btn:active{opacity:.75}")
                 .append(".btn.pri{background:#f5f7fb;color:#0d121c;border-color:#f5f7fb}")
                 .append(".btn.acc{background:#1f6feb;color:#fff;border-color:#388bfd}")
-                .append(".btn.ok{background:rgba(34,197,94,.22);border-color:rgba(74,222,128,.48);color:#86efac}")
-                .append(".btn.warn{background:rgba(245,158,11,.20);border-color:rgba(251,191,36,.45);color:#fde68a}")
-                .append(".btn.bad{background:rgba(239,68,68,.20);border-color:rgba(248,113,113,.45);color:#fca5a5}")
+                .append(
+                        ".btn.ok{background:rgba(34,197,94,.22);border-color:rgba(74,222,128,.48);color:#86efac}")
+                .append(
+                        ".btn.warn{background:rgba(245,158,11,.20);border-color:rgba(251,191,36,.45);color:#fde68a}")
+                .append(
+                        ".btn.bad{background:rgba(239,68,68,.20);border-color:rgba(248,113,113,.45);color:#fca5a5}")
                 .append(".btn.sm{height:30px;padding:0 9px;font-size:12px;border-radius:8px}")
                 .append(".btns{display:flex;flex-wrap:wrap;gap:6px;align-items:center}")
                 .append(
@@ -426,7 +426,8 @@ final class TvRemoteConfigServer implements Closeable {
                 .append(".b-bad{background:rgba(239,68,68,.22);color:#fca5a5}")
                 .append(".b-mut{background:rgba(255,255,255,.10);color:#a9b8ce}")
                 .append(".stitle{font-size:14px;font-weight:700;word-break:break-all}")
-                .append(".smeta{font-size:11.5px;color:#8fa0b8;margin-top:2px;word-break:break-all}")
+                .append(
+                        ".smeta{font-size:11.5px;color:#8fa0b8;margin-top:2px;word-break:break-all}")
                 .append(
                         ".fgrp{display:flex;flex-direction:column;gap:5px;padding:9px 0;border-bottom:1px solid rgba(255,255,255,.07)}")
                 .append(".fgrp:last-child{border-bottom:0}")
@@ -441,8 +442,10 @@ final class TvRemoteConfigServer implements Closeable {
                 .append(
                         ".sw::after{content:'';position:absolute;top:2px;left:2px;width:21px;height:21px;border-radius:50%;background:#fff;transition:.16s}")
                 .append(".sw:checked::after{left:21px}")
-                .append(".prog{height:8px;border-radius:999px;background:rgba(255,255,255,.10);overflow:hidden;margin:8px 0}")
-                .append(".prog>i{display:block;height:100%;background:linear-gradient(90deg,#38bdf8,#34d399);width:0%;transition:width .25s}")
+                .append(
+                        ".prog{height:8px;border-radius:999px;background:rgba(255,255,255,.10);overflow:hidden;margin:8px 0}")
+                .append(
+                        ".prog>i{display:block;height:100%;background:linear-gradient(90deg,#38bdf8,#34d399);width:0%;transition:width .25s}")
                 .append(
                         ".fbar{position:fixed;left:0;right:0;bottom:0;z-index:25;padding:10px 14px calc(10px + env(safe-area-inset-bottom));background:rgba(11,15,23,.95);backdrop-filter:blur(16px);border-top:1px solid rgba(255,255,255,.12);display:flex;gap:8px;justify-content:center}")
                 .append(".fbar .btn{flex:1;max-width:340px;height:42px;font-size:14.5px}")
@@ -470,8 +473,7 @@ final class TvRemoteConfigServer implements Closeable {
                 // TAB 1: Navigation Bar
                 .append("<section class='pane on' id='pane-nav'>")
                 .append("<div class='card'><div class='cttl'>导航栏布局与板块显示</div>")
-                .append(
-                        "<p class='csub'>可切换顶部顶栏 / 左侧悬浮轨，并自由隐藏、显示、排序或重命名顶部导航板块（首页与设置常驻）。</p>")
+                .append("<p class='csub'>可切换顶部顶栏 / 左侧悬浮轨，并自由隐藏、显示、排序或重命名顶部导航板块（首页与设置常驻）。</p>")
                 .append(
                         "<div class='frow'><div><div class='flbl'>首页导航栏位置</div><div class='fdesc'>修改后立即同步至电视首页</div></div>")
                 .append(
@@ -484,8 +486,7 @@ final class TvRemoteConfigServer implements Closeable {
                 // TAB 2: Multi-Warehouse / Subscriptions
                 .append("<section class='pane' id='pane-subs'>")
                 .append("<div class='card'><div class='cttl'>导入新订阅 / 多仓地址</div>")
-                .append(
-                        "<p class='csub'>支持粘贴单个或多个地址（每行一个，支持 <b>分组名,地址</b> 格式），多源导入自动按源分组。</p>")
+                .append("<p class='csub'>支持粘贴单个或多个地址（每行一个，支持 <b>分组名,地址</b> 格式），多源导入自动按源分组。</p>")
                 .append(
                         "<textarea class='ta' id='subUrlsInput' placeholder='输入订阅或仓库地址，每行一个（可选：分组名,地址）'></textarea>")
                 .append(
@@ -493,13 +494,15 @@ final class TvRemoteConfigServer implements Closeable {
                 .append(
                         "<div class='btns'><button class='btn pri' id='btnImportSubs'>立即导入到电视</button><button class='btn' id='btnRefreshSubs'>刷新全部在线订阅</button></div>")
                 .append("</div>")
-                .append("<div class='card' id='depotsCard' style='display:none'><div class='cttl'>影视仓子仓库切换</div><div id='depotsList' class='btns'></div></div>")
+                .append(
+                        "<div class='card' id='depotsCard' style='display:none'><div class='cttl'>影视仓子仓库切换</div><div id='depotsList' class='btns'></div></div>")
                 .append(
                         "<div class='card'><div class='cttl'><span>已保存订阅仓库</span><span class='bsub' id='subsSummary'></span></div><div id='subsList'></div></div>")
                 .append("</section>")
                 // TAB 3: Sites Management
                 .append("<section class='pane' id='pane-sites'>")
-                .append("<div class='card'><div class='cttl'><span>片源线路管理</span><span class='bsub' id='sitesSummary'></span></div>")
+                .append(
+                        "<div class='card'><div class='cttl'><span>片源线路管理</span><span class='bsub' id='sitesSummary'></span></div>")
                 .append(
                         "<div class='btns' style='margin-bottom:8px'><input class='inp' id='siteSearch' placeholder='搜索线路名称 / 分组 / 接口…' style='flex:1;min-width:160px'/><button class='btn sm' id='btnRestoreSites' style='display:none'>恢复已删</button></div>")
                 .append("<div class='btns' id='siteGroups' style='margin-bottom:10px'></div>")
@@ -507,9 +510,9 @@ final class TvRemoteConfigServer implements Closeable {
                 .append("</section>")
                 // TAB 4: One-Click Verify & Clean
                 .append("<section class='pane' id='pane-health'>")
-                .append("<div class='card'><div class='cttl'><span>⚡ 一键核验全部线路</span><span class='bsub' id='verifyBadge'>未开始</span></div>")
                 .append(
-                        "<p class='csub'>并发探测每条线路的首页响应速度与内容状态，找出超时、失效或暂不支持的线路。</p>")
+                        "<div class='card'><div class='cttl'><span>⚡ 一键核验全部线路</span><span class='bsub' id='verifyBadge'>未开始</span></div>")
+                .append("<p class='csub'>并发探测每条线路的首页响应速度与内容状态，找出超时、失效或暂不支持的线路。</p>")
                 .append(
                         "<div class='btns'><button class='btn pri' id='btnStartVerify'>开始一键核验</button><button class='btn bad' id='btnStopVerify' style='display:none'>停止核验</button></div>")
                 .append("<div class='prog'><i id='verifyBar'></i></div>")
@@ -542,25 +545,37 @@ final class TvRemoteConfigServer implements Closeable {
                         "<div class='fbar' id='settingsBar' style='display:none'><button class='btn pri' id='btnSaveSettings'>保存全部设置到电视</button></div>")
                 // Site edit modal
                 .append("<div class='modal' id='editModal'><div class='mbox'>")
-                .append("<div class='cttl'><span>编辑线路信息</span><button class='btn sm' id='btnCloseEdit'>关闭</button></div>")
+                .append(
+                        "<div class='cttl'><span>编辑线路信息</span><button class='btn sm' id='btnCloseEdit'>关闭</button></div>")
                 .append("<input type='hidden' id='edKey'/>")
-                .append("<div class='fgrp'><label class='flbl'>线路名称</label><input class='inp' id='edName'/></div>")
-                .append("<div class='fgrp'><label class='flbl'>所属分组</label><input class='inp' id='edGroup'/></div>")
-                .append("<div class='fgrp'><label class='flbl'>接口地址 / Spider API</label><input class='inp' id='edApi'/></div>")
-                .append("<div class='fgrp'><label class='flbl'>解析地址 PlayUrl（可选）</label><input class='inp' id='edPlayUrl'/></div>")
-                .append("<div class='fgrp'><label class='flbl'>扩展参数 Ext（可选）</label><textarea class='ta' id='edExt'></textarea></div>")
-                .append("<div class='frow'><span class='flbl'>允许参与全站搜索</span><input type='checkbox' class='sw' id='edSearch'/></div>")
-                .append("<div class='btns' style='margin-top:10px'><button class='btn pri' id='btnSaveEdit' style='flex:1'>保存修改</button></div>")
+                .append(
+                        "<div class='fgrp'><label class='flbl'>线路名称</label><input class='inp' id='edName'/></div>")
+                .append(
+                        "<div class='fgrp'><label class='flbl'>所属分组</label><input class='inp' id='edGroup'/></div>")
+                .append(
+                        "<div class='fgrp'><label class='flbl'>接口地址 / Spider API</label><input class='inp' id='edApi'/></div>")
+                .append(
+                        "<div class='fgrp'><label class='flbl'>解析地址 PlayUrl（可选）</label><input class='inp' id='edPlayUrl'/></div>")
+                .append(
+                        "<div class='fgrp'><label class='flbl'>扩展参数 Ext（可选）</label><textarea class='ta' id='edExt'></textarea></div>")
+                .append(
+                        "<div class='frow'><span class='flbl'>允许参与全站搜索</span><input type='checkbox' class='sw' id='edSearch'/></div>")
+                .append(
+                        "<div class='btns' style='margin-top:10px'><button class='btn pri' id='btnSaveEdit' style='flex:1'>保存修改</button></div>")
                 .append("</div></div>")
                 // Restore removed sites modal
                 .append("<div class='modal' id='restoreModal'><div class='mbox'>")
-                .append("<div class='cttl'><span>恢复已删除的线路</span><button class='btn sm' id='btnCloseRestore'>关闭</button></div>")
-                .append("<div class='btns' style='margin-bottom:10px'><button class='btn pri sm' id='btnRestoreAll'>全部恢复</button></div>")
+                .append(
+                        "<div class='cttl'><span>恢复已删除的线路</span><button class='btn sm' id='btnCloseRestore'>关闭</button></div>")
+                .append(
+                        "<div class='btns' style='margin-bottom:10px'><button class='btn pri sm' id='btnRestoreAll'>全部恢复</button></div>")
                 .append("<div id='restoreList'></div>")
                 .append("</div></div>")
                 .append("<div class='toast' id='toast'></div>")
                 .append("<script>")
-                .append("const BASE='").append(basePath).append("';")
+                .append("const BASE='")
+                .append(basePath)
+                .append("';")
                 .append(buildConsoleJs())
                 .append("</script></body></html>");
         return h.toString();
@@ -656,7 +671,6 @@ final class TvRemoteConfigServer implements Closeable {
                 + "  {k:'subscription_auto_update',l:'导入的订阅源每天自动更新',type:'bool'},\n"
                 + "  {k:'search_threads',l:'同时搜索的来源数',type:'sel',o:[[2,'2 个 · 轻量'],[4,'4 个 · 均衡'],[6,'6 个 · 快速']]},\n"
                 + "  {k:'search_timeout',l:'单个来源等待时间',type:'sel',o:[[10,'10 秒'],[20,'20 秒'],[30,'30 秒']]},\n"
-                + "  {k:'search_match_mode',l:'全站搜索匹配模式',type:'sel',o:[[0,'模糊搜索'],[1,'精准搜索']]},\n"
                 + "  {k:'native_python_enabled',l:'内置 CPython 3.11 爬虫引擎',type:'bool'},\n"
                 + "  {k:'webview_js_fallback',l:'异步 JS 源 WebView 兜底引擎',type:'bool'},\n"
                 + "  {k:'experimental_csp',l:'启用来源扩展 (CSP/JAR)',type:'bool'},\n"

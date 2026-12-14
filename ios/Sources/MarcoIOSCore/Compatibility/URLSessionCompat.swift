@@ -86,6 +86,22 @@ extension URLSession {
         request.httpMethod = "GET"
         return try await marcoData(for: request)
     }
+
+    /// Cancels all currently running tasks immediately via `getAllTasks` and defers
+    /// `finishTasksAndInvalidate()` by `delaySeconds` (default 3.0s) so concurrent threads
+    /// that already read a snapshot of this session never throw an ObjC exception by calling
+    /// `dataTask(with:)` on an already-invalidated `URLSession`.
+    public func marcoCancelTasksAndGracefullyInvalidate(delaySeconds: TimeInterval = 3.0) {
+        getAllTasks { tasks in
+            for task in tasks {
+                task.cancel()
+            }
+        }
+        let clampedDelay = max(0.05, delaySeconds)
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + clampedDelay) { [self] in
+            self.finishTasksAndInvalidate()
+        }
+    }
 }
 
 /// Thread-safe one-shot claim flag for `@Sendable` callback-to-continuation bridges.

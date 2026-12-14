@@ -12,8 +12,8 @@ final class DecoderSupport {
 
     static synchronized void configure() {
         if (configured) return;
-        // Our pinned build statically links libvpx into its JNI bridge.
-        VpxLibrary.setLibraries(C.CRYPTO_TYPE_UNSUPPORTED, "vpxV2JNI");
+        // The TV adapter loads the pinned libvpx engine and uses Media3's 64-bit frame handle.
+        VpxLibrary.setLibraries(C.CRYPTO_TYPE_UNSUPPORTED, "marco_vpx_media3");
         configured = true;
     }
 

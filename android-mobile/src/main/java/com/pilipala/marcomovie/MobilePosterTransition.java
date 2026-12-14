@@ -343,6 +343,7 @@ final class MobilePosterTransition {
         final boolean prevForceLightStatusIcons;
         final String favSnapshotBefore;
         final int historyCountBefore;
+        final long historyRevBefore;
 
         SavedReturnEntry(
                 MainActivity.Screen prevScreen,
@@ -384,6 +385,7 @@ final class MobilePosterTransition {
             this.prevForceLightStatusIcons = prevForceLightStatusIcons;
             this.favSnapshotBefore = favSnapshotBefore == null ? "" : favSnapshotBefore;
             this.historyCountBefore = historyCountBefore;
+            this.historyRevBefore = WatchHistory.revision();
         }
 
         boolean matchesContext(MainActivity a) {
@@ -1072,9 +1074,13 @@ final class MobilePosterTransition {
                 String favNow = a.prefs != null ? a.prefs.getString(Prefs.FAVORITES, "[]") : "";
                 int histNow = a.watchHistory().size();
                 if (!favNow.equals(entry.favSnapshotBefore)
-                        || histNow != entry.historyCountBefore) {
+                        || histNow != entry.historyCountBefore
+                        || WatchHistory.revision() != entry.historyRevBefore) {
                     entry.prevScreen.mobileHome.switchTab(MobileRootShell.TAB_LIBRARY);
                 }
+            } else if (MobileRootShell.activeTab == MobileRootShell.TAB_HOME
+                    && WatchHistory.revision() != entry.historyRevBefore) {
+                entry.prevScreen.mobileHome.switchTab(MobileRootShell.TAB_HOME);
             }
         }
         a.restore(entry.prevScreen);

@@ -6,6 +6,7 @@ import android.app.Dialog;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Outline;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
@@ -29,6 +30,8 @@ import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -39,8 +42,7 @@ import java.util.Map;
  * {@code ⌕ 全源搜索} action button.
  *
  * <p>Runs concurrent multi-source search via {@link SearchCoordinator} + {@link TvSearchMatcher}
- * across all enabled searchable sites, streaming live source filter capsules and a compact 2:3
- * poster result grid directly in a floating TV modal without leaving the detail context.
+ * across all enabled searchable sites, streaming live source filter capsules and a grid of landscape result cards directly in a floating TV modal without leaving the detail context.
  */
 final class TvDetailAllSourceSearchDialog {
 
@@ -66,16 +68,18 @@ final class TvDetailAllSourceSearchDialog {
         String trimmed = rawTitle.trim();
         if (trimmed.isEmpty()) return "";
         String cleaned =
-                trimmed.replaceAll("(?i)\\s*[\\[【(（](?:4k|2160p|1080p|720p|hdr|dv|杜比|高清|国语|粤语|中字|完结|更新中)[^\\]】)）]*[\\]】)）]", "")
+                trimmed.replaceAll(
+                                "(?i)\\s*[\\[【(（](?:4k|2160p|1080p|720p|hdr|dv|杜比|高清|国语|粤语|中字|完结|更新中)[^\\]】)）]*[\\]】)）]",
+                                "")
                         .replaceAll("\\s{2,}", " ")
                         .trim();
         return cleaned.isEmpty() ? trimmed : cleaned;
     }
 
     static int computePopupColumns(float dialogWidthDp, float fontScale) {
-        float effective = dialogWidthDp / Math.max(1f, Math.min(1.20f, fontScale));
-        if (effective >= 820f) return 6;
-        if (effective >= 680f) return 5;
+        float effective = dialogWidthDp / Math.max(1f, fontScale);
+        if (effective >= 1080f) return 6;
+        if (effective >= 740f) return 5;
         return 4;
     }
 
@@ -87,38 +91,84 @@ final class TvDetailAllSourceSearchDialog {
         return new int[] {w, h};
     }
 
-    static int[] computeCardPosterSizePx(
-            int dialogW, int dialogH, int columns, int innerPadPx, float density) {
-        int safeCols = Math.max(4, columns);
-        int availGridW = Math.max(Math.round(480f * density), dialogW - innerPadPx * 2 - Math.round(12f * density));
-        int colW = Math.max(Math.round(88f * density), availGridW / safeCols);
-        int rawPosterW = Math.max(Math.round(72f * density), colW - Math.round(18f * density));
-        // Reserve chrome (header + filter rail + status + footer + vertical paddings ~= 136dp)
-        // and guarantee AT LEAST 2 full poster rows fit cleanly inside the modal viewport.
-        int chromeH = Math.round(136f * density);
-        int availGridH = Math.max(Math.round(240f * density), dialogH - chromeH);
-        int maxRowH = Math.max(Math.round(118f * density), (availGridH - Math.round(6f * density)) / 2);
-        int cardTextChromeH = Math.round(48f * density);
-        int maxPosterH = Math.max(Math.round(76f * density), maxRowH - cardTextChromeH);
-        int posterH = Math.min(Math.round(rawPosterW * 1.44f), maxPosterH);
-        int posterW = Math.min(rawPosterW, Math.max(Math.round(64f * density), Math.round(posterH / 1.38f)));
-        return new int[] {posterW, posterH};
+    static final class ResultCardSize {
+        final int width, height, posterWidth, posterHeight, gap, inset;
+        final float focusScale;
+
+        ResultCardSize(int gridWidth, int columns, float density, float fontScale) {
+            inset = Math.max(1, Math.round(5f * density));
+            gap = Math.max(2, Math.round(7f * density));
+            width = Math.max(1, gridWidth / Math.max(1, columns) - gap);
+            // At large text sizes reserve room for two title lines, a release line and a source.
+            int textHeight = Math.round((58f * Math.max(1f, fontScale) + 4f) * density);
+            height = Math.max(Math.round(width / 1.98f), textHeight + inset * 2);
+            // Even while two focus animations overlap, keep at least 3dp between their edges.
+            focusScale = 1f + Math.min(.025f, 4f * density / Math.max(width, height));
+            int textSpace = Math.round(7f * density) + (int) Math.ceil(52f * fontScale * density);
+            posterWidth =
+                    Math.max(
+                            1,
+                            Math.min(
+                                    width - inset * 2 - textSpace,
+                                    Math.min(
+                                            Math.round((height - inset * 2) * 2f / 3f),
+                                            Math.round(width * 0.34f))));
+            posterHeight = Math.min(height - inset * 2, Math.round(posterWidth * 1.5f));
+        }
     }
 
-    static String formatPopupStatus(
-            TvSearchMatcher.Mode mode,
-            int finished,
-            int total,
-            int matchedSources,
-            int totalHits) {
-        String modeLabel = mode == null ? "精准搜索" : mode.label;
+    private static final java.util.regex.Pattern SOURCE_DECOR =
+            java.util.regex.Pattern.compile(
+                    "^[\\p{So}\\p{Sk}\\p{Cf}\\s\\uFE0F]+|[\\p{So}\\p{Sk}\\p{Cf}\\s\\uFE0F]+$");
+    private static final java.util.regex.Pattern SOURCE_DIVIDER =
+            java.util.regex.Pattern.compile("\\s*[┃│丨|]+\\s*");
+
+    static String resultSourceLabel(Cms.Site site) {
+        if (site == null) return "未知片源";
+        String label = site.name == null ? "" : site.name.trim();
+        if (label.isEmpty()) label = TvMultiSourceStore.extractRawKeyFromStable(site.key);
+        if (label == null || label.trim().isEmpty()) return "未知片源";
+        String trimmed =
+                SOURCE_DIVIDER
+                        .matcher(SOURCE_DECOR.matcher(label).replaceAll(""))
+                        .replaceAll(" · ")
+                        .trim();
+        return trimmed.isEmpty() ? label : trimmed;
+    }
+
+    private static final java.util.regex.Pattern EPISODE_COUNT =
+            java.util.regex.Pattern.compile(
+                    "(?<!\\d)(?:更新至?|全|共|第)?\\s*\\d{1,4}(?:\\s*[-–~至]\\s*\\d{1,4})?\\s*[集期话話](?:全)?");
+    private static final java.util.regex.Pattern DATE_NUMBER =
+            java.util.regex.Pattern.compile("(?<!\\d)\\d{8}(?!\\d)");
+
+    static String resultMeta(Cms.Video video) {
+        String remarks = video.remarks == null ? "" : video.remarks.trim();
+        int year = TvCuratedHome.extractYearInt(video.year);
+        if (DATE_NUMBER.matcher(remarks).find()) return year > 0 ? Integer.toString(year) : "";
+        java.util.regex.Matcher match = EPISODE_COUNT.matcher(remarks);
+        String count = "";
+        if (match.find()) count = match.group().trim();
+        else {
+            int size = 0;
+            for (Cms.Line line : video.lines) {
+                if (line != null && !Cms.pendingLine(line))
+                    size = Math.max(size, line.episodes.size());
+            }
+            if (size > 1) count = size + "集";
+            else if ("全集".equals(remarks) || "完结".equals(remarks) || "已完结".equals(remarks))
+                count = remarks;
+        }
+        if (year <= 0) return count;
+        return count.isEmpty() ? Integer.toString(year) : count + " · " + year;
+    }
+
+    static String formatPopupStatus(int finished, int total, int matchedSources, int totalHits) {
         if (total <= 0) {
             return "当前配置暂无可搜索来源，请先导入配置或切换仓库";
         }
         String progress = finished >= total ? "已完成" : "搜索中";
-        return modeLabel
-                + " · "
-                + progress
+        return progress
                 + " "
                 + finished
                 + "/"
@@ -131,9 +181,7 @@ final class TvDetailAllSourceSearchDialog {
     }
 
     static Dialog show(
-            final MainActivity a,
-            final String rawTitle,
-            final OnResultSelected callback) {
+            final MainActivity a, final String rawTitle, final OnResultSelected callback) {
         if (a == null || a.isFinishing()) return null;
         final String query = cleanPopupSearchQuery(rawTitle);
         if (query.isEmpty()) {
@@ -154,7 +202,6 @@ final class TvDetailAllSourceSearchDialog {
 
         Dialog dialog;
         TvDialogFocusCoordinator.Token focusToken;
-        TvSearchMatcher.Mode matchMode = TvSearchMatcher.Mode.EXACT;
         String activeSearchGroup = "";
         String activeFilter = "";
         boolean closed = false;
@@ -166,28 +213,27 @@ final class TvDetailAllSourceSearchDialog {
         int finished = 0;
         int matched = 0;
         int columns = 5;
-        int cardPosterW = 120;
-        int cardPosterH = 180;
+        ResultCardSize cardSize;
 
         final List<Cms.Site> allAvailableSites = new ArrayList<>();
         final List<Cms.Site> searchSites = new ArrayList<>();
         final Map<String, GlobalSearchScreen.SourceResult> results = new LinkedHashMap<>();
         final Map<String, Button> filterButtons = new LinkedHashMap<>();
+        final Map<String, List<TvSearchMatcher.Hit>> rankedBySite = new LinkedHashMap<>();
+        List<TvSearchMatcher.Hit> rankedResults;
+        String renderedFilter;
 
         SearchCoordinator coordinator;
         Runnable pendingRender;
 
         TextView headerMeta;
         TextView statusView;
-        Button exactBtn;
-        Button fuzzyBtn;
         Button groupBtn;
         Button closeBtn;
         HorizontalScrollView filterScroll;
         LinearLayout filterRow;
         LinearLayout emptyBox;
         TextView emptyText;
-        Button switchFuzzyBtn;
         Button retryBtn;
         RecyclerView recycler;
         GridLayoutManager gridLayout;
@@ -218,9 +264,8 @@ final class TvDetailAllSourceSearchDialog {
             float dialogWDp = dialogW / density;
             columns = computePopupColumns(dialogWDp, fontScale);
             int innerPadPx = a.dp(18);
-            int[] posterSz = computeCardPosterSizePx(dialogW, dialogH, columns, innerPadPx, density);
-            cardPosterW = posterSz[0];
-            cardPosterH = posterSz[1];
+            int gridContentWidth = dialogW - innerPadPx * 2 - a.dp(4) * 2;
+            cardSize = new ResultCardSize(gridContentWidth, columns, density, fontScale);
 
             dialog = new Dialog(a, android.R.style.Theme_Translucent_NoTitleBar_Fullscreen);
             dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -251,7 +296,7 @@ final class TvDetailAllSourceSearchDialog {
             rootBg.setStroke(Math.max(1, a.dp(1)), BORDER_DIALOG);
             root.setBackground(rootBg);
 
-            // 1. Compact Header Bar: [🔍 全源搜索 · 片名] [count] ... [精准] [模糊] [分组] [关闭]
+            // Header with title, result count, source group and close action.
             LinearLayout header = a.row();
             header.setGravity(Gravity.CENTER_VERTICAL);
             header.setClipChildren(false);
@@ -278,29 +323,7 @@ final class TvDetailAllSourceSearchDialog {
             metaLp.rightMargin = a.dp(10);
             header.addView(headerMeta, metaLp);
 
-            exactBtn =
-                    makeHeaderPill(
-                            "精准",
-                            "popup-search-exact",
-                            () -> switchMatchMode(TvSearchMatcher.Mode.EXACT));
-            LinearLayout.LayoutParams exLp = new LinearLayout.LayoutParams(-2, a.dp(32));
-            exLp.rightMargin = a.dp(6);
-            header.addView(exactBtn, exLp);
-
-            fuzzyBtn =
-                    makeHeaderPill(
-                            "模糊",
-                            "popup-search-fuzzy",
-                            () -> switchMatchMode(TvSearchMatcher.Mode.FUZZY));
-            LinearLayout.LayoutParams fzLp = new LinearLayout.LayoutParams(-2, a.dp(32));
-            fzLp.rightMargin = a.dp(6);
-            header.addView(fuzzyBtn, fzLp);
-
-            groupBtn =
-                    makeHeaderPill(
-                            "全部分组 ▾",
-                            "popup-search-group",
-                            this::chooseGroup);
+            groupBtn = makeHeaderPill("全部分组 ▾", "popup-search-group", this::chooseGroup);
             LinearLayout.LayoutParams gpLp = new LinearLayout.LayoutParams(-2, a.dp(32));
             gpLp.rightMargin = a.dp(6);
             header.addView(groupBtn, gpLp);
@@ -366,21 +389,7 @@ final class TvDetailAllSourceSearchDialog {
             eaLp.topMargin = a.dp(12);
             emptyBox.addView(emptyActions, eaLp);
 
-            switchFuzzyBtn =
-                    makeHeaderPill(
-                            "切换到模糊搜索",
-                            "popup-search-switch-fuzzy",
-                            () -> switchMatchMode(TvSearchMatcher.Mode.FUZZY));
-            switchFuzzyBtn.setVisibility(View.GONE);
-            LinearLayout.LayoutParams sfLp = new LinearLayout.LayoutParams(-2, a.dp(36));
-            sfLp.rightMargin = a.dp(10);
-            emptyActions.addView(switchFuzzyBtn, sfLp);
-
-            retryBtn =
-                    makeHeaderPill(
-                            "重新搜索",
-                            "popup-search-retry",
-                            this::startSearch);
+            retryBtn = makeHeaderPill("重新搜索", "popup-search-retry", this::startSearch);
             retryBtn.setVisibility(View.GONE);
             emptyActions.addView(retryBtn, new LinearLayout.LayoutParams(-2, a.dp(36)));
 
@@ -397,6 +406,18 @@ final class TvDetailAllSourceSearchDialog {
             recycler.setPadding(a.dp(4), a.dp(6), a.dp(4), a.dp(10));
             gridLayout = new GridLayoutManager(a, columns);
             recycler.setLayoutManager(gridLayout);
+            recycler.addItemDecoration(
+                    new RecyclerView.ItemDecoration() {
+                        @Override
+                        public void getItemOffsets(
+                                Rect out,
+                                View view,
+                                RecyclerView parent,
+                                RecyclerView.State state) {
+                            int half = cardSize.gap / 2;
+                            out.set(half, half, cardSize.gap - half, cardSize.gap - half);
+                        }
+                    });
             adapter = new CompactResultAdapter();
             recycler.setAdapter(adapter);
             recycler.setVisibility(View.GONE);
@@ -404,11 +425,7 @@ final class TvDetailAllSourceSearchDialog {
 
             root.addView(bodyWrap, new LinearLayout.LayoutParams(-1, 0, 1f));
 
-            TextView footerHint =
-                    a.text(
-                            "↑↓←→ 选择结果  ·  确认键直达该源详情  ·  返回键关闭弹窗",
-                            11.5f,
-                            TEXT_MUTED);
+            TextView footerHint = a.text("↑↓←→ 选择结果  ·  确认键直达该源详情  ·  返回键关闭弹窗", 11.5f, TEXT_MUTED);
             footerHint.setSingleLine(true);
             footerHint.setGravity(Gravity.CENTER_HORIZONTAL);
             LinearLayout.LayoutParams fhLp = new LinearLayout.LayoutParams(-1, -2);
@@ -427,7 +444,6 @@ final class TvDetailAllSourceSearchDialog {
             allAvailableSites.clear();
             allAvailableSites.addAll(TvDetailHost.collectUserSearchableSites(a));
             refreshGroupButton();
-            updateModeButtons();
 
             focusToken =
                     TvDialogFocusCoordinator.captureAndRegister(
@@ -490,12 +506,11 @@ final class TvDetailAllSourceSearchDialog {
                     (v, keyCode, event) -> {
                         if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
                         if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
-                            if (b == exactBtn || b == fuzzyBtn || b == groupBtn || b == closeBtn) {
+                            if (b == groupBtn || b == closeBtn) {
                                 return focusActiveFilterPill() || focusFirstGridCard();
                             }
                         }
-                        if (keyCode == KeyEvent.KEYCODE_DPAD_UP
-                                && (b == switchFuzzyBtn || b == retryBtn)) {
+                        if (keyCode == KeyEvent.KEYCODE_DPAD_UP && b == retryBtn) {
                             return focusActiveFilterPill();
                         }
                         return false;
@@ -510,7 +525,7 @@ final class TvDetailAllSourceSearchDialog {
                 bg.setColor(TvV17Theme.FOCUS);
                 bg.setStroke(0, Color.TRANSPARENT);
                 b.setTextColor(TEXT_ON_LIGHT);
-                float sc = a.reduced ? 1f : 1.045f;
+                float sc = a.reduced ? 1f : 1.025f;
                 b.animate().scaleX(sc).scaleY(sc).setDuration(a.reduced ? 0 : 110).start();
             } else {
                 bg.setColor(selected ? BG_PILL_SELECTED : BG_PILL);
@@ -519,17 +534,6 @@ final class TvDetailAllSourceSearchDialog {
                         selected ? BORDER_PILL_SELECTED : Color.TRANSPARENT);
                 b.setTextColor(TEXT_PRIMARY);
                 b.animate().scaleX(1f).scaleY(1f).setDuration(a.reduced ? 0 : 110).start();
-            }
-        }
-
-        private void updateModeButtons() {
-            if (exactBtn != null) {
-                exactBtn.setSelected(matchMode == TvSearchMatcher.Mode.EXACT);
-                stylePill(exactBtn, exactBtn.hasFocus(), exactBtn.isSelected());
-            }
-            if (fuzzyBtn != null) {
-                fuzzyBtn.setSelected(matchMode == TvSearchMatcher.Mode.FUZZY);
-                stylePill(fuzzyBtn, fuzzyBtn.hasFocus(), fuzzyBtn.isSelected());
             }
         }
 
@@ -545,8 +549,7 @@ final class TvDetailAllSourceSearchDialog {
                 return;
             }
             groupBtn.setVisibility(View.VISIBLE);
-            groupBtn.setText(
-                    activeSearchGroup.isEmpty() ? "全部分组 ▾" : (activeSearchGroup + " ▾"));
+            groupBtn.setText(activeSearchGroup.isEmpty() ? "全部分组 ▾" : (activeSearchGroup + " ▾"));
             groupBtn.setSelected(!activeSearchGroup.isEmpty());
             stylePill(groupBtn, groupBtn.hasFocus(), groupBtn.isSelected());
         }
@@ -584,19 +587,12 @@ final class TvDetailAllSourceSearchDialog {
                     .show();
         }
 
-        private void switchMatchMode(TvSearchMatcher.Mode nextMode) {
-            if (nextMode == null || nextMode == matchMode) return;
-            matchMode = nextMode;
-            updateModeButtons();
-            startSearch();
-        }
-
         private void startSearch() {
             if (!alive()) return;
             cancelInFlight();
             final int serial = ++searchSerial;
-            final TvSearchMatcher.Mode reqMode = matchMode;
             results.clear();
+            rankedResults = null;
             filterButtons.clear();
             if (filterRow != null) filterRow.removeAllViews();
             activeFilter = "";
@@ -609,23 +605,18 @@ final class TvDetailAllSourceSearchDialog {
             searchSites.addAll(
                     GlobalSearchScreen.filterSitesByGroup(allAvailableSites, activeSearchGroup));
             sourceCount = searchSites.size();
-            renderFilters();
-            renderResults();
+            renderSearch();
 
             if (sourceCount == 0) {
-                statusView.setText(formatPopupStatus(reqMode, 0, 0, 0, 0));
+                statusView.setText(formatPopupStatus(0, 0, 0, 0));
                 headerMeta.setText("0 项");
                 emptyText.setText("当前仓库没有可搜索来源，请检查订阅配置。");
                 emptyBox.setVisibility(View.VISIBLE);
                 recycler.setVisibility(View.GONE);
-                switchFuzzyBtn.setVisibility(View.GONE);
                 retryBtn.setVisibility(View.GONE);
                 return;
             }
 
-            final List<String> recallTerms =
-                    TvSearchMatcher.buildRecallTerms(
-                            reqMode, query, reqMode == TvSearchMatcher.Mode.FUZZY ? a.phonetic : null);
             int threads =
                     GlobalSearchScreen.computeEffectiveSearchThreads(
                             a.prefs.getInt(Prefs.SEARCH_THREADS, 8), true, false);
@@ -643,13 +634,11 @@ final class TvDetailAllSourceSearchDialog {
 
             coordinator =
                     new SearchCoordinator(
-                            (site, kw) -> searchSingleSite(site, reqMode, recallTerms),
+                            (site, keyword) -> searchSingleSite(site, keyword),
                             (site, videos, outcome) ->
                                     a.ui.post(
                                             () -> {
-                                                if (!alive()
-                                                        || serial != searchSerial
-                                                        || reqMode != matchMode) {
+                                                if (!alive() || serial != searchSerial) {
                                                     return;
                                                 }
                                                 List<Cms.Video> retained =
@@ -657,12 +646,7 @@ final class TvDetailAllSourceSearchDialog {
                                                                 ? Collections.emptyList()
                                                                 : new ArrayList<>(videos);
                                                 if (!retained.isEmpty()) {
-                                                    TvSearchMatcher.rankSourceVideos(
-                                                            reqMode,
-                                                            query,
-                                                            retained,
-                                                            site.name,
-                                                            a.phonetic);
+                                                    rankedResults = null;
                                                 }
                                                 SearchCoordinator.Outcome eff =
                                                         outcome == SearchCoordinator.Outcome.RESULT
@@ -678,7 +662,7 @@ final class TvDetailAllSourceSearchDialog {
                                                         && !retained.isEmpty()) {
                                                     matched++;
                                                 }
-                                                scheduleRender(serial, reqMode);
+                                                scheduleRender(serial);
                                             }),
                             perSourceMs,
                             sessionMs,
@@ -686,60 +670,51 @@ final class TvDetailAllSourceSearchDialog {
             coordinator.start(searchSites, query);
         }
 
-        private List<Cms.Video> searchSingleSite(
-                Cms.Site site, TvSearchMatcher.Mode reqMode, List<String> terms) throws Exception {
-            if (!alive()) return Collections.emptyList();
-            SourceEngine eng = SourceController.engine(a, site, searchContext);
-            List<Cms.Video> out = new ArrayList<>();
-            Map<String, Boolean> seen = new LinkedHashMap<>();
-            int maxTerms = reqMode == TvSearchMatcher.Mode.EXACT ? 1 : Math.min(2, terms.size());
-            for (int t = 0; t < maxTerms; t++) {
-                if (Thread.currentThread().isInterrupted() || !alive()) break;
-                String kw = terms.get(t);
-                Cms.Listing list = Cms.listing(eng.search(kw, 1));
-                if (list != null && list.videos != null) {
-                    for (Cms.Video v : list.videos) {
-                        if (v == null || v.id == null || v.id.isEmpty()) continue;
-                        if (v.id.startsWith("msearch:")) continue;
-                        if (seen.containsKey(v.id)) continue;
-                        int tier = TvSearchMatcher.matchTier(reqMode, query, v, a.phonetic);
-                        if (tier == TvSearchMatcher.TIER_NONE) continue;
-                        seen.put(v.id, Boolean.TRUE);
-                        out.add(v);
-                        if (out.size() >= 18) break;
-                    }
-                }
-                if (!out.isEmpty() && reqMode == TvSearchMatcher.Mode.EXACT) break;
+        private List<Cms.Video> searchSingleSite(Cms.Site site, String keyword) throws Exception {
+            if (Thread.currentThread().isInterrupted() || !alive()) return Collections.emptyList();
+            Cms.Listing listing = TvNativeCheckClient.fetchPage(a, searchContext, site, keyword, 1);
+            if (listing == null || listing.videos == null) return Collections.emptyList();
+            List<Cms.Video> videos = new ArrayList<>();
+            Set<String> seen = new HashSet<>();
+            for (Cms.Video video : listing.videos) {
+                if (TvSearchMatcher.isSourceVideo(video) && seen.add(video.id)) videos.add(video);
             }
-            return out;
+            return videos;
         }
 
-        private void scheduleRender(final int serial, final TvSearchMatcher.Mode reqMode) {
+        private void scheduleRender(final int serial) {
             if (pendingRender != null) return;
             pendingRender =
                     () -> {
                         pendingRender = null;
-                        if (!alive() || serial != searchSerial || reqMode != matchMode) return;
-                        renderFilters();
-                        renderResults();
+                        if (!alive() || serial != searchSerial) return;
+                        renderSearch();
                     };
             a.ui.postDelayed(pendingRender, 100L);
         }
 
-        private List<TvSearchMatcher.RankedHit> collectHits(String filterKey) {
-            List<GlobalSearchScreen.SourceResult> ordered = new ArrayList<>();
-            for (Cms.Site s : searchSites) {
-                GlobalSearchScreen.SourceResult r = results.get(s.key);
-                if (r != null) ordered.add(r);
+        private void renderSearch() {
+            boolean newResults = rankedResults == null;
+            if (newResults) {
+                rankedResults = TvSearchMatcher.sourceHits(results.values(), "");
+                rankedBySite.clear();
+                for (TvSearchMatcher.Hit hit : rankedResults) {
+                    List<TvSearchMatcher.Hit> group = rankedBySite.get(hit.site.key);
+                    if (group == null) {
+                        group = new ArrayList<>();
+                        rankedBySite.put(hit.site.key, group);
+                    }
+                    group.add(hit);
+                }
             }
-            String prefKey = a.prefs.getString(Prefs.SELECTED_SITE, "");
-            return TvSearchMatcher.collectAndRank(
-                    matchMode, query, ordered, filterKey, prefKey, a.phonetic);
+            if (newResults || !activeFilter.equals(renderedFilter)) renderFilters();
+            renderedFilter = activeFilter;
+            renderResults();
         }
 
         private void renderFilters() {
             if (filterRow == null) return;
-            int allCount = collectHits("").size();
+            int allCount = rankedResults.size();
             Button allBtn = filterButtons.get("");
             if (allBtn == null) {
                 allBtn = addFilterPill("", "全部 (" + allCount + ")");
@@ -749,11 +724,11 @@ final class TvDetailAllSourceSearchDialog {
             allBtn.setSelected(activeFilter.isEmpty());
             stylePill(allBtn, allBtn.hasFocus(), allBtn.isSelected());
 
-            for (Cms.Site site : searchSites) {
-                GlobalSearchScreen.SourceResult sr = results.get(site.key);
-                if (sr == null || sr.videos == null || sr.videos.isEmpty()) continue;
-                int count = collectHits(site.key).size();
-                if (count <= 0) continue;
+            for (GlobalSearchScreen.SourceResult source : results.values()) {
+                Cms.Site site = source.site;
+                List<TvSearchMatcher.Hit> group = rankedBySite.get(site.key);
+                if (group == null) continue;
+                int count = group.size();
                 String baseName =
                         site.name == null || site.name.trim().isEmpty()
                                 ? site.key
@@ -801,8 +776,7 @@ final class TvDetailAllSourceSearchDialog {
                         if (!alive()) return;
                         if (!key.equals(activeFilter)) {
                             activeFilter = key;
-                            renderFilters();
-                            renderResults();
+                            renderSearch();
                         }
                     });
             b.setOnFocusChangeListener(
@@ -817,17 +791,9 @@ final class TvDetailAllSourceSearchDialog {
                     (v, keyCode, event) -> {
                         if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
                         if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
-                            if (exactBtn != null) {
-                                exactBtn.requestFocus();
-                                return true;
-                            }
+                            return groupBtn.requestFocus() || closeBtn.requestFocus();
                         } else if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
                             if (focusFirstGridCard()) return true;
-                            if (switchFuzzyBtn != null
-                                    && switchFuzzyBtn.getVisibility() == View.VISIBLE) {
-                                switchFuzzyBtn.requestFocus();
-                                return true;
-                            }
                             if (retryBtn != null && retryBtn.getVisibility() == View.VISIBLE) {
                                 retryBtn.requestFocus();
                                 return true;
@@ -893,10 +859,11 @@ final class TvDetailAllSourceSearchDialog {
         }
 
         private void renderResults() {
-            List<TvSearchMatcher.RankedHit> hits = collectHits(activeFilter);
-            int allHitsCount = activeFilter.isEmpty() ? hits.size() : collectHits("").size();
-            statusView.setText(
-                    formatPopupStatus(matchMode, finished, sourceCount, matched, allHitsCount));
+            List<TvSearchMatcher.Hit> hits =
+                    activeFilter.isEmpty() ? rankedResults : rankedBySite.get(activeFilter);
+            if (hits == null) hits = Collections.emptyList();
+            int allHitsCount = rankedResults.size();
+            statusView.setText(formatPopupStatus(finished, sourceCount, matched, allHitsCount));
             headerMeta.setText(
                     finished < sourceCount
                             ? (allHitsCount > 0 ? allHitsCount + " 项 · 搜索中" : "搜索中…")
@@ -907,8 +874,7 @@ final class TvDetailAllSourceSearchDialog {
                 emptyBox.setVisibility(View.VISIBLE);
                 if (finished < sourceCount) {
                     emptyText.setText(
-                            "正在"
-                                    + matchMode.label
+                            "正在搜索"
                                     + "「"
                                     + query
                                     + "」（已完成 "
@@ -916,17 +882,9 @@ final class TvDetailAllSourceSearchDialog {
                                     + "/"
                                     + sourceCount
                                     + " 个来源）…");
-                    switchFuzzyBtn.setVisibility(View.GONE);
                     retryBtn.setVisibility(View.GONE);
                 } else {
-                    emptyText.setText(
-                            matchMode == TvSearchMatcher.Mode.EXACT
-                                    ? "精准搜索未命中「"
-                                            + query
-                                            + "」，可一键切换「模糊搜索」扩大片源匹配范围。"
-                                    : "当前分组全部 " + sourceCount + " 个来源均未找到「" + query + "」。");
-                    switchFuzzyBtn.setVisibility(
-                            matchMode == TvSearchMatcher.Mode.EXACT ? View.VISIBLE : View.GONE);
+                    emptyText.setText("当前范围内没有片源返回「" + query + "」的结果。");
                     retryBtn.setVisibility(View.VISIBLE);
                 }
                 adapter.setItems(Collections.emptyList());
@@ -973,10 +931,9 @@ final class TvDetailAllSourceSearchDialog {
         }
 
         private final class CompactCardHolder extends RecyclerView.ViewHolder {
-            final FrameLayout posterFrame;
             final ImageView posterImg;
             final TextView sourceBadge;
-            final TextView remarkBadge;
+            final TextView noPoster;
             final TextView titleView;
             final TextView metaView;
             final GradientDrawable cardBg;
@@ -985,18 +942,16 @@ final class TvDetailAllSourceSearchDialog {
             CompactCardHolder(
                     LinearLayout card,
                     GradientDrawable cardBg,
-                    FrameLayout posterFrame,
                     ImageView posterImg,
                     TextView sourceBadge,
-                    TextView remarkBadge,
+                    TextView noPoster,
                     TextView titleView,
                     TextView metaView) {
                 super(card);
                 this.cardBg = cardBg;
-                this.posterFrame = posterFrame;
                 this.posterImg = posterImg;
                 this.sourceBadge = sourceBadge;
-                this.remarkBadge = remarkBadge;
+                this.noPoster = noPoster;
                 this.titleView = titleView;
                 this.metaView = metaView;
             }
@@ -1006,26 +961,33 @@ final class TvDetailAllSourceSearchDialog {
                     cardBg.setColor(0x36ffffff);
                     cardBg.setStroke(Math.max(2, a.dp(2)), TvV17Theme.FOCUS);
                     titleView.setTextColor(0xffffffff);
-                    float sc = a.reduced ? 1f : 1.045f;
-                    itemView.animate().scaleX(sc).scaleY(sc).setDuration(a.reduced ? 0 : 115).start();
+                    float sc = a.reduced ? 1f : cardSize.focusScale;
+                    itemView.animate()
+                            .scaleX(sc)
+                            .scaleY(sc)
+                            .setDuration(a.reduced ? 0 : 115)
+                            .start();
                     if (Build.VERSION.SDK_INT >= 21) itemView.setZ(a.dp(6));
                 } else {
                     cardBg.setColor(BG_CARD);
                     cardBg.setStroke(Math.max(1, a.dp(1)), 0x1effffff);
                     titleView.setTextColor(0xffe2e8f0);
-                    itemView.animate().scaleX(1f).scaleY(1f).setDuration(a.reduced ? 0 : 115).start();
+                    itemView.animate()
+                            .scaleX(1f)
+                            .scaleY(1f)
+                            .setDuration(a.reduced ? 0 : 115)
+                            .start();
                     if (Build.VERSION.SDK_INT >= 21) itemView.setZ(0f);
                 }
             }
         }
 
-        private final class CompactResultAdapter
-                extends RecyclerView.Adapter<CompactCardHolder> {
-            final List<TvSearchMatcher.RankedHit> items = new ArrayList<>();
+        private final class CompactResultAdapter extends RecyclerView.Adapter<CompactCardHolder> {
+            List<TvSearchMatcher.Hit> items = Collections.emptyList();
 
-            void setItems(List<TvSearchMatcher.RankedHit> next) {
-                items.clear();
-                if (next != null) items.addAll(next);
+            void setItems(List<TvSearchMatcher.Hit> next) {
+                if (items == next) return;
+                items = next;
                 notifyDataSetChanged();
             }
 
@@ -1036,11 +998,9 @@ final class TvDetailAllSourceSearchDialog {
 
             @Override
             public CompactCardHolder onCreateViewHolder(ViewGroup parent, int viewType) {
-                LinearLayout card = a.vertical();
-                card.setGravity(Gravity.CENTER_HORIZONTAL);
-                card.setClipChildren(false);
-                card.setClipToPadding(false);
-                card.setPadding(a.dp(4), a.dp(4), a.dp(4), a.dp(5));
+                LinearLayout card = a.row();
+                card.setGravity(Gravity.CENTER_VERTICAL);
+                card.setPadding(cardSize.inset, cardSize.inset, cardSize.inset, cardSize.inset);
                 card.setFocusable(true);
                 card.setFocusableInTouchMode(true);
                 card.setClickable(true);
@@ -1068,111 +1028,82 @@ final class TvDetailAllSourceSearchDialog {
                     posterFrame.setClipToOutline(true);
                 }
 
+                posterFrame.setTag("popup-result-art");
+                TextView noPoster = a.text("暂无海报", 9.5f, TEXT_MUTED);
+                noPoster.setTag("popup-result-art-fallback");
+                noPoster.setGravity(Gravity.CENTER);
+                posterFrame.addView(noPoster, new FrameLayout.LayoutParams(-1, -1));
                 ImageView posterImg = new ImageView(a);
-                posterImg.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                posterImg.setScaleType(ImageView.ScaleType.FIT_CENTER);
                 posterFrame.addView(posterImg, new FrameLayout.LayoutParams(-1, -1));
+                card.addView(
+                        posterFrame,
+                        new LinearLayout.LayoutParams(cardSize.posterWidth, cardSize.posterHeight));
 
-                TextView sourceBadge = a.text("", 9.5f, 0xfff5f5f7);
-                sourceBadge.setTypeface(null, Typeface.BOLD);
-                sourceBadge.setSingleLine(true);
-                sourceBadge.setEllipsize(TextUtils.TruncateAt.END);
-                sourceBadge.setMaxWidth(Math.max(a.dp(54), cardPosterW - a.dp(8)));
-                sourceBadge.setPadding(a.dp(5), a.dp(1.5f), a.dp(5), a.dp(1.5f));
-                GradientDrawable srcBg = new GradientDrawable();
-                srcBg.setColor(0xcc141d2e);
-                srcBg.setCornerRadius(a.dp(5));
-                sourceBadge.setBackground(srcBg);
-                FrameLayout.LayoutParams sbLp =
-                        new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
-                sbLp.setMargins(a.dp(4), a.dp(4), a.dp(4), 0);
-                posterFrame.addView(sourceBadge, sbLp);
+                LinearLayout copy = a.vertical();
+                copy.setGravity(Gravity.CENTER_VERTICAL);
+                LinearLayout.LayoutParams copyLp = new LinearLayout.LayoutParams(0, -1, 1f);
+                copyLp.leftMargin = a.dp(7);
+                card.addView(copy, copyLp);
 
-                TextView remarkBadge = a.text("", 9f, 0xffd7f9e9);
-                remarkBadge.setTypeface(null, Typeface.BOLD);
-                remarkBadge.setSingleLine(true);
-                remarkBadge.setEllipsize(TextUtils.TruncateAt.END);
-                remarkBadge.setMaxWidth(Math.max(a.dp(50), cardPosterW - a.dp(8)));
-                remarkBadge.setPadding(a.dp(5), a.dp(1.5f), a.dp(5), a.dp(1.5f));
-                GradientDrawable rmBg = new GradientDrawable();
-                rmBg.setColor(0xcc0d1620);
-                rmBg.setCornerRadius(a.dp(5));
-                remarkBadge.setBackground(rmBg);
-                FrameLayout.LayoutParams rbLp =
-                        new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
-                rbLp.setMargins(a.dp(4), 0, a.dp(4), a.dp(4));
-                posterFrame.addView(remarkBadge, rbLp);
-
-                card.addView(posterFrame, new LinearLayout.LayoutParams(cardPosterW, cardPosterH));
-
-                TextView titleTv = a.text("", 12f, 0xffe2e8f0);
+                TextView titleTv = a.text("", 13f, TEXT_PRIMARY);
+                titleTv.setTag("popup-result-title");
                 titleTv.setTypeface(null, Typeface.BOLD);
-                titleTv.setSingleLine(true);
+                titleTv.setMaxLines(2);
                 titleTv.setEllipsize(TextUtils.TruncateAt.END);
                 titleTv.setIncludeFontPadding(false);
-                LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(cardPosterW, -2);
-                tLp.topMargin = a.dp(4);
-                card.addView(titleTv, tLp);
+                copy.addView(titleTv, new LinearLayout.LayoutParams(-1, -2));
 
-                TextView metaTv = a.text("", 10f, TEXT_MUTED);
+                TextView metaTv = a.text("", 10.5f, TEXT_SECONDARY);
+                metaTv.setTag("popup-result-meta");
                 metaTv.setSingleLine(true);
                 metaTv.setEllipsize(TextUtils.TruncateAt.END);
                 metaTv.setIncludeFontPadding(false);
-                LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(cardPosterW, -2);
-                mLp.topMargin = a.dp(2);
-                card.addView(metaTv, mLp);
+                LinearLayout.LayoutParams metaLp = new LinearLayout.LayoutParams(-1, -2);
+                metaLp.topMargin = a.dp(3);
+                copy.addView(metaTv, metaLp);
 
-                RecyclerView.LayoutParams cellLp =
+                TextView sourceBadge = a.text("", 10.5f, 0xffa8d3e4);
+                sourceBadge.setTag("popup-result-source");
+                sourceBadge.setSingleLine(true);
+                sourceBadge.setEllipsize(TextUtils.TruncateAt.END);
+                sourceBadge.setIncludeFontPadding(false);
+                LinearLayout.LayoutParams srcLp = new LinearLayout.LayoutParams(-1, -2);
+                srcLp.topMargin = a.dp(2);
+                copy.addView(sourceBadge, srcLp);
+
+                card.setLayoutParams(
                         new RecyclerView.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.WRAP_CONTENT);
-                cellLp.setMargins(a.dp(4), a.dp(2), a.dp(4), a.dp(4));
-                card.setLayoutParams(cellLp);
-
+                                ViewGroup.LayoutParams.MATCH_PARENT, cardSize.height));
                 return new CompactCardHolder(
-                        card, cardBg, posterFrame, posterImg, sourceBadge, remarkBadge, titleTv, metaTv);
+                        card, cardBg, posterImg, sourceBadge, noPoster, titleTv, metaTv);
             }
 
             @Override
             public void onBindViewHolder(final CompactCardHolder holder, int position) {
-                final TvSearchMatcher.RankedHit hit = items.get(position);
+                final TvSearchMatcher.Hit hit = items.get(position);
                 final Cms.Site site = hit.site;
                 final Cms.Video video = hit.video;
                 final int seq = ++holder.bindSeq;
 
                 holder.itemView.setTag("popup-result:" + hit.stableKey());
-                String srcName =
-                        site != null && site.name != null && !site.name.trim().isEmpty()
-                                ? site.name.trim()
-                                : (site != null ? site.key : "");
-                holder.sourceBadge.setText(srcName);
-                holder.sourceBadge.setVisibility(srcName.isEmpty() ? View.GONE : View.VISIBLE);
-
-                String rem = video.remarks == null ? "" : video.remarks.trim();
-                holder.remarkBadge.setText(rem);
-                holder.remarkBadge.setVisibility(rem.isEmpty() ? View.GONE : View.VISIBLE);
-
+                holder.sourceBadge.setText(resultSourceLabel(site));
                 holder.titleView.setText(video.title == null ? "" : video.title);
-                StringBuilder meta = new StringBuilder();
-                if (video.year != null && !video.year.trim().isEmpty()) {
-                    meta.append(video.year.trim());
-                }
-                if (video.tag != null && !video.tag.trim().isEmpty()) {
-                    if (meta.length() > 0) meta.append(" · ");
-                    meta.append(video.tag.trim());
-                }
-                if (meta.length() == 0) meta.append(srcName);
-                holder.metaView.setText(meta.toString());
-
+                String meta = resultMeta(video);
+                holder.metaView.setText(meta);
+                holder.metaView.setVisibility(meta.isEmpty() ? View.GONE : View.VISIBLE);
                 ImageLoader.unbindBitmapTarget(holder.posterImg);
                 Bitmap cached =
-                        ImageLoader.cachedPosterBitmap(a, video.poster, cardPosterW, cardPosterH);
+                        ImageLoader.cachedPosterBitmap(
+                                a, video.poster, cardSize.posterWidth, cardSize.posterHeight);
+                holder.noPoster.setVisibility(cached == null ? View.VISIBLE : View.GONE);
                 holder.posterImg.setImageBitmap(cached);
                 if (cached == null && video.poster != null && !video.poster.isEmpty()) {
                     ImageLoader.loadPosterBitmap(
                             a,
                             video.poster,
-                            cardPosterW,
-                            cardPosterH,
+                            cardSize.posterWidth,
+                            cardSize.posterHeight,
                             pageTicket,
                             artworkScope,
                             holder.posterImg,
@@ -1181,6 +1112,8 @@ final class TvDetailAllSourceSearchDialog {
                                         && holder.bindSeq == seq
                                         && !ImageLoader.isScopeCancelled(artworkScope)) {
                                     holder.posterImg.setImageBitmap(bmp);
+                                    holder.noPoster.setVisibility(
+                                            bmp == null ? View.VISIBLE : View.GONE);
                                 }
                             });
                 }

@@ -3,6 +3,7 @@ package androidx.media3.exoplayer.source;
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
 import androidx.media3.common.MediaItem;
+import androidx.media3.common.MimeTypes;
 import androidx.media3.common.util.Consumer;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
@@ -23,9 +24,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Media3 1.5.1 adapter for TV sideloaded subtitles. This package is required to retain
- * ProgressiveMediaSource.Factory.setSuppressPrepareError: missing optional subtitles
- * must not make the video fail. No Media3 class is replaced.
+ * Preserves the final cue's duration for TV sideloaded subtitles. Media3's package-private
+ * single-track preparation publishes the format without opening an unselected subtitle.
  */
 public final class TvSubtitleSource {
     private TvSubtitleSource() {}
@@ -44,9 +44,15 @@ public final class TvSubtitleSource {
                 fallback.add(subtitle);
                 continue;
             }
+            Format cueFormat = format.buildUpon()
+                    .setSampleMimeType(MimeTypes.APPLICATION_MEDIA3_CUES)
+                    .setCodecs(format.sampleMimeType)
+                    .setCueReplacementBehavior(parsers.getCueReplacementBehavior(format))
+                    .build();
             sources.add(new ProgressiveMediaSource.Factory(data,
-                    () -> new Extractor[] {new DurationExtractor(parsers.create(format), format)})
-                    .setSuppressPrepareError(true).createMediaSource(MediaItem.fromUri(subtitle.uri)));
+                    () -> new Extractor[] {new DurationExtractor(parsers.create(format))})
+                    .enableLazyLoadingWithSingleTrack(SubtitleExtractor.TRACK_ID, cueFormat)
+                    .createMediaSource(MediaItem.fromUri(subtitle.uri)));
         }
         if (sources.isEmpty()) return factory.createMediaSource(item);
         sources.add(0, factory.createMediaSource(item.buildUpon().setSubtitleConfigurations(fallback).build()));
@@ -87,9 +93,9 @@ public final class TvSubtitleSource {
         private final DurationParser parser;
         private ExtractorOutput output;
 
-        DurationExtractor(SubtitleParser parser, Format format) { this(new DurationParser(parser), format); }
-        private DurationExtractor(DurationParser parser, Format format) {
-            super(parser, format);
+        DurationExtractor(SubtitleParser parser) { this(new DurationParser(parser)); }
+        private DurationExtractor(DurationParser parser) {
+            super(parser, null);
             this.parser = parser;
         }
 

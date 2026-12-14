@@ -1271,6 +1271,7 @@ struct MarcoSourcesPreferencesPane: View {
   @State private var showLocalMultiDepotSheet = false
   @State private var showLocalConnectivitySheet = false
   @State private var localMultiDepotSubId: String?
+  @State private var editingSubscription: MarcoSubscription?
   @State private var spiderPackUrl = ""
   @State private var isImportingSpiderPack = false
   @State private var isTestingGateway = false
@@ -1390,6 +1391,14 @@ struct MarcoSourcesPreferencesPane: View {
                 }
                 .controlSize(.small)
               }
+
+              Button {
+                editingSubscription = sub
+              } label: {
+                Image(systemName: "pencil")
+              }
+              .buttonStyle(.borderless)
+              .help("编辑名称与订阅链接")
 
               Button {
                 refreshingSubId = sub.id
@@ -1582,6 +1591,9 @@ struct MarcoSourcesPreferencesPane: View {
     }
     .sheet(isPresented: $showLocalConnectivitySheet) {
       MarcoSiteConnectivityAuditSheet(store: store)
+    }
+    .sheet(item: $editingSubscription) { sub in
+      MarcoEditSubscriptionSheet(store: store, subscription: sub)
     }
   }
 

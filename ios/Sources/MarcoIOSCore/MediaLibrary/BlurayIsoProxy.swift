@@ -1083,7 +1083,7 @@ public final class BlurayIsoLease: @unchecked Sendable {
 
     public let url: URL
     public let playlistInfo: BlurayPlaylistInfo
-    private let listener: NWListener
+    private let listener: LoopbackTcpListener
     private let reader: IsoRangeReader
     private let segments: [VirtualSegment]
     private let capability: String
@@ -1093,7 +1093,7 @@ public final class BlurayIsoLease: @unchecked Sendable {
     private var closed = false
 
     private init(
-        listener: NWListener,
+        listener: LoopbackTcpListener,
         port: UInt16,
         reader: IsoRangeReader,
         segments: [VirtualSegment],
@@ -1227,34 +1227,47 @@ public final class BlurayIsoLease: @unchecked Sendable {
         for i in 0..<capBytes.count { capBytes[i] = UInt8.random(in: 0...255) }
         let capability = capBytes.map { String(format: "%02x", $0) }.joined()
 
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
-        let nwListener = try NWListener(using: params)
-        let startQueue = DispatchQueue(label: "com.pilipala.marcoMovie.ios.bluray-iso.start")
+        final class BlurayLeaseBox: @unchecked Sendable {
+            private let boxLock = NSLock()
+            private weak var lease: BlurayIsoLease?
+            private var pending: [LoopbackTcpConnection] = []
 
-        let boundPort: UInt16 = try await withCheckedThrowingContinuation { cont in
-            let once = MarcoOnceFlag()
-            nwListener.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    guard once.tryClaim() else { return }
-                    if let p = nwListener.port?.rawValue, p > 0 { cont.resume(returning: p) }
-                    else { cont.resume(throwing: MarcoError.networkFailure("蓝光代理端口分配失败")) }
-                case .failed(let err):
-                    guard once.tryClaim() else { return }
-                    cont.resume(throwing: MarcoError.networkFailure("蓝光代理启动失败：\(err)"))
-                case .cancelled:
-                    guard once.tryClaim() else { return }
-                    cont.resume(throwing: MarcoError.networkFailure("蓝光代理已关闭"))
-                default: break
+            func attach(_ lease: BlurayIsoLease) {
+                let queued: [LoopbackTcpConnection]
+                boxLock.lock()
+                self.lease = lease
+                queued = pending
+                pending.removeAll()
+                boxLock.unlock()
+                for conn in queued {
+                    lease.handleConnection(conn)
                 }
             }
-            nwListener.start(queue: startQueue)
+
+            func dispatch(_ conn: LoopbackTcpConnection) {
+                let active: BlurayIsoLease?
+                boxLock.lock()
+                active = lease
+                if active == nil {
+                    pending.append(conn)
+                }
+                boxLock.unlock()
+                active?.handleConnection(conn)
+            }
         }
 
+        let leaseBox = BlurayLeaseBox()
+        let startQueue = DispatchQueue(label: "com.pilipala.marcoMovie.ios.bluray-iso.start")
+        let tcpListener = try await LoopbackTcpListener.start(
+            queue: startQueue,
+            loopbackOnly: true
+        ) { conn in
+            leaseBox.dispatch(conn)
+        }
+        let boundPort = tcpListener.port
+
         let lease = BlurayIsoLease(
-            listener: nwListener,
+            listener: tcpListener,
             port: boundPort,
             reader: reader,
             segments: segments,
@@ -1263,15 +1276,13 @@ public final class BlurayIsoLease: @unchecked Sendable {
             fileExt: info.isDvdVob ? ".vob" : ".m2ts",
             contentType: info.isDvdVob ? "video/mpeg" : "video/mp2t"
         )
-        nwListener.newConnectionHandler = { [weak lease] conn in
-            lease?.handleConnection(conn)
-        }
+        leaseBox.attach(lease)
         return lease
     }
 
-    private func handleConnection(_ conn: NWConnection) {
+    private func handleConnection(_ conn: LoopbackTcpConnection) {
         conn.start(queue: queue)
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, _, err in
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, err in
             guard let self = self, err == nil, let data = data, !data.isEmpty else {
                 conn.cancel()
                 return
@@ -1285,7 +1296,7 @@ public final class BlurayIsoLease: @unchecked Sendable {
             let path = parts[1].components(separatedBy: "?").first ?? parts[1]
             guard (method == "GET" || method == "HEAD"), path == self.url.path else {
                 let nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                conn.send(content: Data(nf.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                conn.send(content: Data(nf.utf8), isComplete: true) { _ in conn.cancel() }
                 return
             }
             var rangeHeader: String?
@@ -1300,7 +1311,7 @@ public final class BlurayIsoLease: @unchecked Sendable {
         }
     }
 
-    private func serveRange(method: String, rangeHeader: String?, connection: NWConnection) async {
+    private func serveRange(method: String, rangeHeader: String?, connection: LoopbackTcpConnection) async {
         let total = playlistInfo.totalBytes
         let reqStart: Int64
         let reqEnd: Int64
@@ -1332,7 +1343,7 @@ public final class BlurayIsoLease: @unchecked Sendable {
 
         guard await sendData(hdrData, on: connection) else { connection.cancel(); return }
         if method == "HEAD" || contentLen == 0 {
-            connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
+            connection.send(content: nil, isComplete: true) { _ in connection.cancel() }
             return
         }
 
@@ -1372,14 +1383,14 @@ public final class BlurayIsoLease: @unchecked Sendable {
                 extBase += ext.length
             }
         }
-        connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
+        connection.send(content: nil, isComplete: true) { _ in connection.cancel() }
     }
 
-    private func sendData(_ data: Data, on conn: NWConnection) async -> Bool {
+    private func sendData(_ data: Data, on conn: LoopbackTcpConnection) async -> Bool {
         await withCheckedContinuation { cont in
-            conn.send(content: data, completion: .contentProcessed { err in
+            conn.send(content: data, isComplete: false) { err in
                 cont.resume(returning: err == nil)
-            })
+            }
         }
     }
 }

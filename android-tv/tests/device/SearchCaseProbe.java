@@ -13,12 +13,13 @@ public final class SearchCaseProbe extends Instrumentation {
     final CountDownLatch launched = new CountDownLatch(1);
     final JSONObject report = new JSONObject();
     final List<String> requests = Collections.synchronizedList(new ArrayList<>());
-    boolean keyboardOnly;
+    boolean keyboardOnly, speedOnly;
 
     @Override
     public void onCreate(Bundle b) {
         super.onCreate(b);
         keyboardOnly = b != null && "keyboard".equals(b.getString("suite"));
+        speedOnly = b != null && "speed".equals(b.getString("suite"));
         start();
     }
 
@@ -109,15 +110,144 @@ public final class SearchCaseProbe extends Instrumentation {
         }
     }
 
+    void remote(int keyCode) {
+        a.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, keyCode));
+        a.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, keyCode));
+    }
+
+    boolean focusedKey(GlobalSearchScreen screen, View key) {
+        return !screen.tvLeftCollapsed && a.getCurrentFocus() == key;
+    }
+
+    boolean horizontalRows(GlobalSearchScreen screen) {
+        for (int r = 0; r < screen.keys.getChildCount(); r++) {
+            ViewGroup row = (ViewGroup) screen.keys.getChildAt(r);
+            int count = row.getChildCount();
+            while (count > 0 && !row.getChildAt(count - 1).isFocusable()) count--;
+            if (count == 0) continue;
+            row.getChildAt(0).requestFocus();
+            if (!focusedKey(screen, row.getChildAt(0))) return false;
+            for (int col = 0; col < count; col++) {
+                remote(KeyEvent.KEYCODE_DPAD_RIGHT);
+                if (!focusedKey(screen, row.getChildAt(Math.min(col + 1, count - 1)))) return false;
+            }
+            // A held key continues sending DOWN events to the boundary key.
+            long now = SystemClock.uptimeMillis();
+            a.dispatchKeyEvent(
+                    new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT, 3));
+            a.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_RIGHT));
+            if (!focusedKey(screen, row.getChildAt(count - 1))) return false;
+            for (int col = count - 1; col >= 0; col--) {
+                remote(KeyEvent.KEYCODE_DPAD_LEFT);
+                if (!focusedKey(screen, row.getChildAt(Math.max(col - 1, 0)))) return false;
+            }
+        }
+        return true;
+    }
+
+    void checkKeyboardFocus(GlobalSearchScreen screen) throws Exception {
+        for (String category :
+                new String[] {
+                    android.content.Intent.CATEGORY_LAUNCHER,
+                    android.content.Intent.CATEGORY_LEANBACK_LAUNCHER
+                }) {
+            android.content.Intent launcher =
+                    new android.content.Intent(android.content.Intent.ACTION_MAIN)
+                            .addCategory(category)
+                            .setPackage(a.getPackageName());
+            android.content.pm.ResolveInfo entry =
+                    a.getPackageManager().resolveActivity(launcher, 0);
+            android.graphics.drawable.Drawable icon = entry.loadIcon(a.getPackageManager());
+            check(
+                    "wide_launcher_" + category,
+                    icon.getIntrinsicWidth() * 9 == icon.getIntrinsicHeight() * 16);
+        }
+        for (int pass = 0; pass < 6; pass++) {
+            runOnMainSync(
+                    () -> screen.modeButtons.get(PinyinKeyboardModel.Mode.PINYIN).requestFocus());
+            for (int direction :
+                    new int[] {
+                        KeyEvent.KEYCODE_DPAD_RIGHT,
+                        KeyEvent.KEYCODE_DPAD_RIGHT,
+                        KeyEvent.KEYCODE_DPAD_RIGHT,
+                        KeyEvent.KEYCODE_DPAD_LEFT,
+                        KeyEvent.KEYCODE_DPAD_LEFT
+                    }) {
+                sendKeyDownUpSync(direction);
+                sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+                waitForIdleSync();
+                check(
+                        "mode_stays_focused_" + pass + "_" + direction,
+                        ui(
+                                () ->
+                                        focusedKey(
+                                                screen,
+                                                screen.modeButtons.get(screen.keyboard.mode()))));
+            }
+        }
+        for (PinyinKeyboardModel.Mode mode : PinyinKeyboardModel.Mode.values()) {
+            runOnMainSync(
+                    () -> {
+                        View switcher = screen.modeButtons.get(mode);
+                        switcher.requestFocus();
+                        switcher.performClick();
+                    });
+            // Idle can precede the next display frame after rebuildKeys() on a real TV.
+            await(
+                    () -> {
+                        View first = ((ViewGroup) screen.keys.getChildAt(0)).getChildAt(0);
+                        return first.isShown() && first.getWidth() > 0 && first.getHeight() > 0;
+                    });
+            check("horizontal_focus_every_key_" + mode, ui(() -> horizontalRows(screen)));
+        }
+        runOnMainSync(
+                () -> {
+                    screen.modeButtons.get(PinyinKeyboardModel.Mode.PINYIN).performClick();
+                    screen.saveHistory("fixture_focus");
+                    screen.showHistory();
+                });
+        await(
+                () ->
+                        screen.tvRecentContainer.findViewWithTag("search-history:fixture_focus")
+                                != null);
+        check(
+                "transient_exit_returns_to_keyboard",
+                ui(
+                        () -> {
+                            View qr = screen.tvLeftPanel.findViewWithTag("search-qr-button");
+                            View card =
+                                    screen.tvRecentContainer.findViewWithTag(
+                                            "search-history:fixture_focus");
+                            return qr.requestFocus() && card.requestFocus() && qr.requestFocus();
+                        }));
+        waitForIdleSync();
+        check(
+                "keyboard_still_open_after_transient_exit",
+                ui(() -> !screen.tvLeftCollapsed && screen.tvLeftPanel.hasFocus()));
+        runOnMainSync(() -> remote(KeyEvent.KEYCODE_DPAD_RIGHT));
+        await(() -> screen.tvLeftCollapsed && screen.tvRightPanel.hasFocus());
+        check("keyboard_collapses_after_focus_leaves_card", true);
+        await(() -> screen.tvLeftPanel.getVisibility() == View.GONE);
+        check(
+                "menu_sent_to_active_search_window",
+                ui(
+                        () ->
+                                a.hasWindowFocus()
+                                        && !a.isOwnModalDialogShowing()
+                                        && a.activeOnboarding == null
+                                        && screen.current()));
+        sendKeyDownUpSync(KeyEvent.KEYCODE_MENU);
+        await(() -> !screen.tvLeftCollapsed && screen.tvLeftPanel.hasFocus());
+        check("menu_restores_input_card", true);
+    }
+
     void checkLegacyMatchModes(SharedPreferences fixture) throws Exception {
         for (int value = 0; value <= 1; value++) {
-            TvSearchMatcher.Mode expected =
-                    value == 0 ? TvSearchMatcher.Mode.FUZZY : TvSearchMatcher.Mode.EXACT;
             check(
                     "fixture_saved_legacy_integer_" + value,
-                    fixture.edit().putInt(Prefs.SEARCH_MATCH_MODE, value).commit());
+                    fixture.edit().putInt("search_match_mode", value).commit());
             check(
-                    "open_search_with_legacy_integer_" + value + "_" + expected,
+                    "open_search_with_legacy_integer_" + value,
                     ui(
                             () -> {
                                 GlobalSearchScreen previous = a.searchScreen;
@@ -125,11 +255,18 @@ public final class SearchCaseProbe extends Instrumentation {
                                 return a.searchScreen != null
                                         && a.searchScreen != previous
                                         && a.searchScreen.keys != null
-                                        && a.searchScreen.matchMode == expected;
+                                        && a.getWindow()
+                                                        .getDecorView()
+                                                        .findViewWithTag("search-match:EXACT")
+                                                == null
+                                        && a.getWindow()
+                                                        .getDecorView()
+                                                        .findViewWithTag("search-match:FUZZY")
+                                                == null;
                             }));
         }
         check("all_search_keys_across_poster_columns", ui(() -> completeKeyboard(a.searchScreen)));
-        fixture.edit().remove(Prefs.SEARCH_MATCH_MODE).commit();
+        fixture.edit().remove("search_match_mode").commit();
     }
 
     @Override
@@ -143,6 +280,7 @@ public final class SearchCaseProbe extends Instrumentation {
                     new Intent(context, MainActivity.class)
                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             if (!launched.await(15, TimeUnit.SECONDS)) throw new AssertionError("launch");
+            await(() -> a.layoutReady);
             original = a.prefs;
             config = a.config;
             previous = a.phonetic;
@@ -193,6 +331,7 @@ public final class SearchCaseProbe extends Instrumentation {
 
                                         public String search(String q, int page) throws Exception {
                                             requests.add((chinese ? "cn:" : "literal:") + q);
+                                            if (speedOnly) Thread.sleep(chinese ? 30L : 1300L);
                                             return chinese && q.equals("斗罗大陆")
                                                     ? results(true)
                                                     : !chinese && q.equalsIgnoreCase("dldl")
@@ -203,12 +342,49 @@ public final class SearchCaseProbe extends Instrumentation {
                         }
                         a.config = cfg;
                     });
+            if (keyboardOnly) {
+                runOnMainSync(
+                        () -> {
+                            // Leave the real device's welcome notice unread when testing after an
+                            // upgrade.
+                            AppDialog notice = a.appDialog;
+                            if (notice != null
+                                    && notice.isShowing()
+                                    && notice.getWindow() != null
+                                    && notice.getWindow()
+                                                    .getDecorView()
+                                                    .findViewWithTag("tv-first-launch-notice-body")
+                                            != null) {
+                                notice.setOnDismissListener(null);
+                                notice.dismiss();
+                            }
+                            a.openSearch("");
+                        });
+                checkKeyboardFocus(a.searchScreen);
+            }
             checkLegacyMatchModes(fixture);
             if (keyboardOnly) {
                 report.put("passed", true);
                 return;
             }
             final GlobalSearchScreen screen = a.searchScreen;
+            if (speedOnly) {
+                long start = SystemClock.elapsedRealtime();
+                runOnMainSync(() -> {
+                    screen.keyboard.set("斗罗大陆");
+                    screen.changed();
+                });
+                await(() -> screen.displayed.size() >= 2);
+                report.put("first_results_ms", SystemClock.elapsedRealtime() - start);
+                check("first_batch_before_slow_source", ui(() -> screen.finished < 2));
+                runOnMainSync(() -> screen.submit());
+                await(() -> screen.finished == 2 && screen.displayed.size() >= 2);
+                check("explicit_search_keeps_running_same_query",
+                        Collections.frequency(requests, "cn:斗罗大陆") == 1
+                                && Collections.frequency(requests, "literal:斗罗大陆") == 1);
+                report.put("passed", true);
+                return;
+            }
             runOnMainSync(
                     () -> {
                         screen.keyboard.set("dldl");

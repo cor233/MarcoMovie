@@ -105,7 +105,7 @@ final class MobileSettingsScreen {
 
         populate(shell, body, sv);
 
-        if (transitionDir != 0) {
+        if (transitionDir != 0 && container.getChildCount() <= 1) {
             MobileMotion.animatePageSwap(sv, transitionDir, 28f);
         }
     }
@@ -919,7 +919,7 @@ final class MobileSettingsScreen {
                         "直播优先高画质与 IPv6",
                         Prefs.LIVE_HIGH_QUALITY,
                         true,
-                        null));
+                        LiveController::clearCatalogCache));
         liveRows.add(
                 coreToggleRow(
                         a,
@@ -929,7 +929,7 @@ final class MobileSettingsScreen {
                         "同名频道多线路合并",
                         Prefs.LIVE_MERGE_SOURCES,
                         true,
-                        null));
+                        LiveController::clearCatalogCache));
         addSection(a, body, "电视直播", null, liveRows);
 
         // Section ③: 聚合搜索
@@ -953,10 +953,10 @@ final class MobileSettingsScreen {
                         TINT_CORAL,
                         "聚合搜索并发片源数",
                         Prefs.SEARCH_THREADS,
-                        new String[] {"2 个片源 · 省电", "4 个片源 · 均衡", "6 个片源 · 快捷"},
-                        new String[] {"2 个", "4 个", "6 个"},
-                        new int[] {2, 4, 6},
-                        6,
+                        new String[] {"4 个片源 · 省电", "6 个片源 · 均衡", "10 个片源 · 极速（推荐）", "14 个片源 · 满速"},
+                        new String[] {"4 个", "6 个", "10 个", "14 个"},
+                        new int[] {4, 6, 10, 14},
+                        10,
                         false));
         addSection(a, body, "聚合搜索", null, searchRows);
 
@@ -1209,6 +1209,30 @@ final class MobileSettingsScreen {
                                 hudSummary,
                                 () -> showCornerHudConfigSheet(shell, sv)),
                         "ms-corner-hud"));
+        String wmSummary =
+                MobilePlayerOverlay.describeWatermarkSummary(
+                        a.mobilePrefs()
+                                .getInt(
+                                        Prefs.PLAYER_ARTISTIC_WATERMARK_MODE,
+                                        MobilePlayerOverlay.WATERMARK_MODE_ALWAYS),
+                        a.mobilePrefs()
+                                .getInt(
+                                        Prefs.PLAYER_ARTISTIC_WATERMARK_POS,
+                                        MobilePlayerOverlay.WATERMARK_POS_TOP_LEFT),
+                        a.mobilePrefs()
+                                .getInt(
+                                        Prefs.PLAYER_ARTISTIC_WATERMARK_SCALE,
+                                        MobilePlayerOverlay.WATERMARK_SCALE_DEFAULT));
+        hudGestureRows.add(
+                tagged(
+                        MobileSectionGroup.navRow(
+                                a,
+                                MobileIcons.IC_SPARKLE,
+                                TINT_VIOLET,
+                                "播放页透明艺术字",
+                                wmSummary,
+                                () -> showArtisticWatermarkConfigSheet(shell, sv)),
+                        "ms-artistic-watermark"));
         hudGestureRows.add(
                 tagged(
                         MobileSectionGroup.navRow(
@@ -3677,10 +3701,26 @@ final class MobileSettingsScreen {
                         a, "弹幕源管理与测速", "支持自定义 LogVar 兼容弹幕源并自动择优排序", null, null, box, true);
     }
 
+    private static void showArtisticWatermarkConfigSheet(
+            final MobileRootShell shell, final ScrollView sv) {
+        final MainActivity a = shell.a;
+        LinearLayout content =
+                PlaybackControls.buildArtisticWatermarkConfigContent(a, false, "MARCO 影院", null);
+        MobileBottomSheet.SheetHandle handle =
+                MobileBottomSheet.showHandle(
+                        a, "播放页透明艺术字", "自定义常显 / 渐隐 / 不显、角落位置与线性大小", null, null, content, true);
+        if (handle != null && handle.dialog != null) {
+            handle.dialog.setOnDismissListener(d -> reloadPreservingScroll(shell, sv));
+        }
+    }
+
     private static void showCornerHudConfigSheet(final MobileRootShell shell, final ScrollView sv) {
         final MainActivity a = shell.a;
         final MobileTheme.Palette p = MobileTheme.of(a);
-        final int[] mask = {a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD, 7)};
+        final int[] mask = {
+            a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD, 7)
+                    & MobilePlayerOverlay.REAL_CORNER_HUD_MASK
+        };
         final int[] flags = {
             Prefs.HUD_CLOCK, Prefs.HUD_BATTERY, Prefs.HUD_NET_SPEED, Prefs.HUD_RESOLUTION
         };
@@ -3693,11 +3733,85 @@ final class MobileSettingsScreen {
         final int[] tints = {TINT_BLUE, TINT_GREEN, TINT_TEAL, TINT_VIOLET};
         final String[] names = {"系统时间 (HH:mm)", "实时电池电量 (%)", "实时网速 (KB/s · MB/s)", "视频分辨率"};
 
+        final UiWidgets.IosSwitchView[] masterSwRef = new UiWidgets.IosSwitchView[1];
+        final UiWidgets.IosSwitchView[] subSwRefs = new UiWidgets.IosSwitchView[flags.length];
+        final TextView[] previewPillRef = new TextView[1];
+
+        final Runnable updatePreviewPillText =
+                () -> {
+                    if (previewPillRef[0] == null) return;
+                    String line =
+                            MobilePlayerOverlay.formatCornerStatusLine(
+                                    mask[0], "12.4 MB/s", "4K", 86, "20:30");
+                    if (line.isEmpty()) {
+                        previewPillRef[0].setText("悬浮状态信息已全部关闭");
+                        previewPillRef[0].setAlpha(0.55f);
+                    } else {
+                        previewPillRef[0].setText(line);
+                        previewPillRef[0].setAlpha(1f);
+                    }
+                };
+
+        final Runnable persistMaskAndSync =
+                () -> {
+                    int m = mask[0] & MobilePlayerOverlay.REAL_CORNER_HUD_MASK;
+                    android.content.SharedPreferences.Editor ed =
+                            a.mobilePrefs().edit().putInt(Prefs.PLAYER_CORNER_HUD, m);
+                    if (m != 0) {
+                        ed.putInt(Prefs.PLAYER_CORNER_HUD_SAVED_MASK, m);
+                    }
+                    ed.apply();
+                    boolean clockOn = (m & Prefs.HUD_CLOCK) != 0;
+                    a.prefs.edit().putBoolean(Prefs.PLAYER_ALWAYS_SHOW_CLOCK, clockOn).apply();
+                    boolean animate = !MobileMotion.isReduced(a);
+                    if (masterSwRef[0] != null && masterSwRef[0].isChecked() != (m != 0)) {
+                        masterSwRef[0].setChecked(m != 0, animate);
+                    }
+                    for (int idx = 0; idx < flags.length; idx++) {
+                        boolean bitOn = (m & flags[idx]) != 0;
+                        if (subSwRefs[idx] != null && subSwRefs[idx].isChecked() != bitOn) {
+                            subSwRefs[idx].setChecked(bitOn, animate);
+                        }
+                    }
+                    updatePreviewPillText.run();
+                    if (a.mobilePlayerOverlay != null) {
+                        a.mobilePlayerOverlay.syncControlsVisibility();
+                    }
+                    if (a.playerChrome != null) {
+                        a.playerChrome.syncClockViews();
+                    }
+                };
+
         List<View> rows = new ArrayList<>();
+        View masterRow =
+                MobileSectionGroup.toggleRow(
+                        a,
+                        MobileIcons.IC_INFO,
+                        TINT_AMBER,
+                        "显示小悬浮窗状态信息（一键总开关）",
+                        mask[0] != 0,
+                        checked -> {
+                            int prev = mask[0] & MobilePlayerOverlay.REAL_CORNER_HUD_MASK;
+                            if (!checked && prev != 0) {
+                                a.mobilePrefs()
+                                        .edit()
+                                        .putInt(Prefs.PLAYER_CORNER_HUD_SAVED_MASK, prev)
+                                        .apply();
+                            }
+                            int saved =
+                                    a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD_SAVED_MASK, 7);
+                            mask[0] =
+                                    MobilePlayerOverlay.toggleCornerHudMasterMask(
+                                            prev, saved, checked);
+                            persistMaskAndSync.run();
+                        });
+        masterSwRef[0] = MobileSectionGroup.findSwitch(masterRow);
+        rows.add(masterRow);
+
         for (int i = 0; i < flags.length; i++) {
             final int bit = flags[i];
             boolean on = (mask[0] & bit) != 0;
-            rows.add(
+            View subRow =
                     MobileSectionGroup.toggleRow(
                             a,
                             icons[i],
@@ -3707,27 +3821,32 @@ final class MobileSettingsScreen {
                             checked -> {
                                 if (checked) mask[0] |= bit;
                                 else mask[0] &= ~bit;
-                                a.mobilePrefs()
-                                        .edit()
-                                        .putInt(Prefs.PLAYER_CORNER_HUD, mask[0])
-                                        .apply();
-                                boolean clockOn = (mask[0] & Prefs.HUD_CLOCK) != 0;
-                                a.prefs
-                                        .edit()
-                                        .putBoolean(Prefs.PLAYER_ALWAYS_SHOW_CLOCK, clockOn)
-                                        .apply();
-                                if (a.mobilePlayerOverlay != null) {
-                                    a.mobilePlayerOverlay.syncControlsVisibility();
-                                }
-                                if (a.playerChrome != null) {
-                                    a.playerChrome.syncClockViews();
-                                }
-                            }));
+                                persistMaskAndSync.run();
+                            });
+            subSwRefs[i] = MobileSectionGroup.findSwitch(subRow);
+            rows.add(subRow);
         }
+
+        rows.add(
+                MobileSectionGroup.toggleRow(
+                        a,
+                        MobileIcons.IC_EXIT_FULLSCREEN,
+                        TINT_SLATE,
+                        "隐藏播放栏时同步隐藏状态栏",
+                        a.mobilePrefs().getBoolean(Prefs.PLAYER_CORNER_HUD_FOLLOW_CONTROLS, false),
+                        checked -> {
+                            a.mobilePrefs()
+                                    .edit()
+                                    .putBoolean(Prefs.PLAYER_CORNER_HUD_FOLLOW_CONTROLS, checked)
+                                    .apply();
+                            if (a.mobilePlayerOverlay != null) {
+                                a.mobilePlayerOverlay.syncControlsVisibility();
+                            }
+                        }));
 
         final MobileBottomSheet.SheetHandle[] handleRef = new MobileBottomSheet.SheetHandle[1];
         LinearLayout content = a.vertical();
-        TextView desc = a.text("点击开关即刻生效并自动保存，下方可自定义显示角落与坐标偏移。", 12.5f, p.textSecondary);
+        TextView desc = a.text("开启总开关可一键切换全部状态项（含电量），下方可自定义显示角落与坐标偏移。", 12.5f, p.textSecondary);
         desc.setPadding(a.dp(4), 0, a.dp(4), a.dp(10));
         content.addView(desc);
         content.addView(MobileSectionGroup.create(a, null, null, rows));
@@ -3755,6 +3874,8 @@ final class MobileSettingsScreen {
         final FrameLayout previewStage = new FrameLayout(a);
         previewStage.setBackground(a.bg(0xFF0C1018, 12));
         final TextView previewPill = a.text("12.4 MB/s · 86% · 20:30", 10f, Color.WHITE);
+        previewPillRef[0] = previewPill;
+        updatePreviewPillText.run();
         previewPill.setPadding(a.dp(8), a.dp(3), a.dp(8), a.dp(3));
         previewPill.setBackground(a.bg(0xAA182030, 999));
         FrameLayout.LayoutParams pvPillLp =
@@ -4093,8 +4214,8 @@ final class MobileSettingsScreen {
                         a,
                         MobileIcons.IC_STAR,
                         TINT_BLUE,
-                        "TMDB 个人 API",
-                        saved ? "已填写" : "未填写",
+                        "TMDB 个人 API 与反代",
+                        TmdbService.statusSummary(a),
                         () -> showTmdbPersonalApi(shell, sv, saved)),
                 "ms-tmdb-key");
     }
@@ -4120,9 +4241,93 @@ final class MobileSettingsScreen {
                         a,
                         box,
                         "API Key 或 API Read Access Token",
-                        saved ? "输入新密钥以替换" : "粘贴你的个人密钥",
+                        saved ? "已保存（留空保留原密钥，输入新密钥替换）" : "粘贴你的个人密钥",
                         "",
                         true);
+        input.setTag("tmdb-key-input");
+        final EditText apiProxyInput =
+                formField(
+                        a,
+                        box,
+                        "TMDB API 反代域名（选填）",
+                        "留空直连官方（内置 DoH），如 https://tmdb-proxy.example",
+                        TmdbService.getApiProxy(a),
+                        false);
+        apiProxyInput.setTag("tmdb-api-proxy-input");
+        final EditText imgProxyInput =
+                formField(
+                        a,
+                        box,
+                        "TMDB 图片反代域名（选填）",
+                        "留空直连官方图床，如 https://tmdb-img.example",
+                        TmdbService.getImageProxy(a),
+                        false);
+        imgProxyInput.setTag("tmdb-image-proxy-input");
+
+        final TextView testStatus = a.text("", 12.5f, p.textSecondary);
+        testStatus.setTag("tmdb-test-status");
+        testStatus.setVisibility(View.GONE);
+        testStatus.setPadding(a.dp(4), a.dp(2), a.dp(4), a.dp(6));
+        box.addView(testStatus, new LinearLayout.LayoutParams(-1, -2));
+
+        final TextView testBtn =
+                buildSheetActionPill(
+                        a,
+                        p,
+                        "测试连接",
+                        false,
+                        () -> {
+                            String typedKey = input.getText().toString().trim();
+                            final String effectiveKey =
+                                    typedKey.isEmpty()
+                                            ? a.secretsPrefs()
+                                                    .getString(Prefs.SECRET_TMDB_API_KEY, "")
+                                                    .trim()
+                                            : typedKey;
+                            final String rawProxy = apiProxyInput.getText().toString().trim();
+                            if (effectiveKey.isEmpty()) {
+                                input.setError("请先填写 API Key 或 Read Access Token");
+                                return;
+                            }
+                            String proxyErr = TmdbService.validateProxyInput(rawProxy);
+                            if (proxyErr != null) {
+                                apiProxyInput.setError(proxyErr);
+                                return;
+                            }
+                            testStatus.setVisibility(View.VISIBLE);
+                            testStatus.setTextColor(p.textSecondary);
+                            testStatus.setText("正在测试连接…");
+                            final int ticket = a.generation;
+                            a.worker.execute(
+                                    () -> {
+                                        final String err =
+                                                TmdbService.testConnectivity(
+                                                        effectiveKey, rawProxy);
+                                        final boolean usingProxy =
+                                                !TmdbService.normalizeProxyBase(rawProxy).isEmpty();
+                                        a.ui.post(
+                                                () -> {
+                                                    if (a.isFinishing() || ticket != a.generation) {
+                                                        return;
+                                                    }
+                                                    testStatus.setVisibility(View.VISIBLE);
+                                                    if (err == null) {
+                                                        testStatus.setTextColor(p.success);
+                                                        testStatus.setText(
+                                                                usingProxy
+                                                                        ? "✓ 连接成功（已通过反代域名连通 TMDB）"
+                                                                        : "✓ 连接成功（已通过内置 DoH 直连 TMDB）");
+                                                    } else {
+                                                        testStatus.setTextColor(p.danger);
+                                                        testStatus.setText("✕ " + err);
+                                                    }
+                                                });
+                                    });
+                        });
+        testBtn.setTag("tmdb-test-btn");
+        box.addView(testBtn, new LinearLayout.LayoutParams(-1, a.dp(42)));
+        a.gap(box, 10);
+
         final MobileBottomSheet.SheetHandle[] hRef = new MobileBottomSheet.SheetHandle[1];
         Runnable finish =
                 () -> {
@@ -4132,18 +4337,50 @@ final class MobileSettingsScreen {
         Runnable onSave =
                 () -> {
                     String value = input.getText().toString().trim();
-                    if (!value.isEmpty()) {
-                        a.secretsPrefs().edit().putString(Prefs.SECRET_TMDB_API_KEY, value).apply();
-                        a.toast("TMDB 个人密钥已保存");
-                    } else if (!saved) {
+                    String rawApiProxy = apiProxyInput.getText().toString().trim();
+                    String rawImgProxy = imgProxyInput.getText().toString().trim();
+                    String apiProxyErr = TmdbService.validateProxyInput(rawApiProxy);
+                    if (apiProxyErr != null) {
+                        apiProxyInput.setError(apiProxyErr);
+                        return;
+                    }
+                    String imgProxyErr = TmdbService.validateProxyInput(rawImgProxy);
+                    if (imgProxyErr != null) {
+                        imgProxyInput.setError(imgProxyErr);
+                        return;
+                    }
+                    if (value.isEmpty()
+                            && !saved
+                            && rawApiProxy.isEmpty()
+                            && rawImgProxy.isEmpty()) {
                         input.setError("请先填写 API Key 或 Read Access Token");
                         return;
                     }
+                    if (!value.isEmpty()) {
+                        a.secretsPrefs().edit().putString(Prefs.SECRET_TMDB_API_KEY, value).apply();
+                    }
+                    a.mobilePrefs()
+                            .edit()
+                            .putString(
+                                    Prefs.TMDB_API_PROXY,
+                                    TmdbService.normalizeProxyBase(rawApiProxy))
+                            .putString(
+                                    Prefs.TMDB_IMAGE_PROXY,
+                                    TmdbService.normalizeProxyBase(rawImgProxy))
+                            .apply();
+                    TmdbService.clearCache(a);
+                    a.toast("TMDB API 与反代设置已保存");
                     finish.run();
                 };
-        box.addView(a.text("获取密钥：登录 TMDB 官网，打开「账户设置 → API」，复制密钥或读取令牌。", 13f, p.textSecondary));
+        TextView hint =
+                a.text(
+                        "获取密钥：登录 TMDB 官网，打开「账户设置 → API」，复制 API Key 或 Read Access Token。若直连受阻，可填写个人自建的 API 与图片反代域名（与 TV 版规则一致，自动补全 /3 与 /t/p）。",
+                        12.5f,
+                        p.textSecondary);
+        hint.setLineSpacing(a.dp(3), 1f);
+        box.addView(hint, new LinearLayout.LayoutParams(-1, -2));
         if (saved) {
-            a.gap(box, 8);
+            a.gap(box, 10);
             box.addView(
                     buildSheetActionPill(
                             a,
@@ -4162,13 +4399,20 @@ final class MobileSettingsScreen {
                                                         .edit()
                                                         .remove(Prefs.SECRET_TMDB_API_KEY)
                                                         .apply();
+                                                TmdbService.clearCache(a);
                                                 finish.run();
                                             })),
                     new LinearLayout.LayoutParams(-1, a.dp(44)));
         }
         hRef[0] =
                 MobileBottomSheet.showHandle(
-                        a, "TMDB 个人 API", "密钥保存在本机应用私有空间，用于获取影片资料。", "保存", onSave, box, true);
+                        a,
+                        "TMDB 个人 API 与反代",
+                        "密钥保存在本机应用私有空间；反代留空将自动使用内置 DoH 直连。",
+                        "保存",
+                        onSave,
+                        box,
+                        true);
     }
 
     // =========================================================================
@@ -4634,13 +4878,6 @@ final class MobileSettingsScreen {
         return et;
     }
 
-    private static ScrollView wrapScroll(MainActivity a, View child) {
-        ScrollView sv = new ScrollView(a);
-        sv.setVerticalScrollBarEnabled(false);
-        sv.addView(child, new ScrollView.LayoutParams(-1, -2));
-        return sv;
-    }
-
     private static int computeOffsetInAncestor(View target, View ancestor) {
         int y = 0;
         View cur = target;
@@ -4822,21 +5059,5 @@ final class MobileSettingsScreen {
             }
             child.delete();
         }
-    }
-
-    private static String buttonDisplayName(String token) {
-        if ("episodes".equals(token)) return "选集";
-        if ("lines".equals(token)) return "换源 / 线路";
-        if ("speed".equals(token)) return "播放倍速";
-        if ("subtitles".equals(token)) return "内嵌与本地字幕";
-        if ("online-sub".equals(token)) return "在线字幕搜索";
-        if ("ai-sub".equals(token)) return "AI 双语字幕翻译";
-        if ("danmaku-tool".equals(token)) return "弹幕开关与匹配";
-        if ("aspect".equals(token)) return "画面比例";
-        if ("decoder".equals(token)) return "内核与解码方式";
-        if ("pip-tool".equals(token)) return "画中画小窗 (PiP)";
-        if ("external-player".equals(token)) return "外部播放器打开";
-        if ("more".equals(token)) return "更多工具";
-        return token;
     }
 }

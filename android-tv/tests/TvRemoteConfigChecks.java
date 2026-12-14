@@ -48,7 +48,11 @@ public final class TvRemoteConfigChecks {
     private static String httpGet(int port, String path) throws Exception {
         return rawHttp(
                 port,
-                "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\nConnection: close\r\n\r\n");
+                "GET "
+                        + path
+                        + " HTTP/1.1\r\nHost: 127.0.0.1:"
+                        + port
+                        + "\r\nConnection: close\r\n\r\n");
     }
 
     private static String httpPost(
@@ -86,8 +90,7 @@ public final class TvRemoteConfigChecks {
 
         List<TvNavConfig.Module> visible = TvNavConfig.visibleModules(mod);
         check(
-                visible.size() == 7
-                        && !TvNavConfig.isDefault(mod),
+                visible.size() == 7 && !TvNavConfig.isDefault(mod),
                 "TvNavConfig hides optional modules while keeping nav-home & nav-settings locked visible");
 
         String json = TvNavConfig.toJson(mod);
@@ -178,7 +181,10 @@ public final class TvRemoteConfigChecks {
 
                     @Override
                     public JSONObject getVerifyStatusJson() throws Exception {
-                        return new JSONObject().put("running", false).put("checked", 5).put("okCount", 4);
+                        return new JSONObject()
+                                .put("running", false)
+                                .put("checked", 5)
+                                .put("okCount", 4);
                     }
 
                     @Override
@@ -320,7 +326,8 @@ public final class TvRemoteConfigChecks {
                             "same-origin");
             String crossSiteResp =
                     httpPost(port, base + "/api/settings", "{}", okOrigin, "cross-site");
-            String badTokenResp = httpGet(port, "/admin/00000000000000000000000000000000/api/state");
+            String badTokenResp =
+                    httpGet(port, "/admin/00000000000000000000000000000000/api/state");
             check(
                     badOriginResp.startsWith("HTTP/1.1 403")
                             && crossSiteResp.startsWith("HTTP/1.1 403")

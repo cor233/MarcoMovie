@@ -711,13 +711,14 @@ public final class PrivacyPinViewController: UIViewController,
         with coordinator: UIViewControllerTransitionCoordinator
     ) {
         super.viewWillTransition(to: size, with: coordinator)
+        guard isViewLoaded else { return }
         coordinator.animate(alongsideTransition: { [weak self] _ in
-            guard let self = self else { return }
+            guard let self = self, self.isViewLoaded else { return }
             self.lastPostureLayoutKey = ""
             self.applyPostureLayout(for: size)
             self.view.layoutIfNeeded()
         }) { [weak self] _ in
-            guard let self = self else { return }
+            guard let self = self, self.isViewLoaded else { return }
             self.lastPostureLayoutKey = ""
             self.applyPostureLayout(for: nil)
         }

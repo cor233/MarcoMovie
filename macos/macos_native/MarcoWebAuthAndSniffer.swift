@@ -1264,9 +1264,10 @@ final class MarcoNetdiskWebAuthWindow: NSObject,
         map[c.name] = c.value
       }
     }
-    let pus = map["__pus"] ?? ""
-    let puus = map["__puus"] ?? ""
-    guard !pus.isEmpty || !puus.isEmpty else { return }
+    guard let pus = map["__pus"], !pus.isEmpty,
+          let puus = map["__puus"], !puus.isEmpty else {
+      return
+    }
     let header = map.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
     finish(with: ["type": "credential", "credential": header], closeWindow: true)
   }

@@ -14,7 +14,7 @@ DEFAULT_CASES = (
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run Android TV exact/fuzzy search acceptance checks")
+    parser = argparse.ArgumentParser(description="Run Android TV source-native search acceptance checks")
     parser.add_argument("--cases", default=str(DEFAULT_CASES), help="Path to search_acceptance_cases.json")
     parser.add_argument("--out", default="", help="Optional path to write JSON execution summary")
     args = parser.parse_args()

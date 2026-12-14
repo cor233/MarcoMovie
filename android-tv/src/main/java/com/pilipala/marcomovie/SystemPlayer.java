@@ -28,6 +28,8 @@ public final class SystemPlayer extends MoviePlayer {
     private final AudioManager audio;
     private final List<File> captionFiles = new ArrayList<>();
     private final Set<Integer> externalTracks = new HashSet<>();
+    private static final ExecutorService RELEASE_WORKER =
+            Executors.newSingleThreadExecutor(r -> new Thread(r, "TV-MediaPlayer-release"));
     private MediaPlayer nativePlayer;
     private OnPreparedListener preparedListener;
     private OnCompletionListener completionListener;
@@ -368,6 +370,7 @@ public final class SystemPlayer extends MoviePlayer {
                                                 AudioManager.AUDIOFOCUS_GAIN)
                                         == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
                     nativePlayer.start();
+                    notifyPlayIntent(true);
                     return null;
                 });
     }
@@ -377,6 +380,7 @@ public final class SystemPlayer extends MoviePlayer {
         onMain(
                 () -> {
                     if (!released && prepared && nativePlayer.isPlaying()) nativePlayer.pause();
+                    notifyPlayIntent(false);
                     return null;
                 });
     }
@@ -1069,7 +1073,17 @@ public final class SystemPlayer extends MoviePlayer {
                     prepared = false;
                     currentSurface = null;
                     firstFrameRenderedOnCurrentSurface = false;
-                    nativePlayer.release();
+                    // OEM network players may block in native release during channel changes.
+                    // Detach ownership on the event looper before another player can be installed.
+                    final MediaPlayer retiring = nativePlayer;
+                    nativePlayer = null;
+                    RELEASE_WORKER.execute(() -> {
+                        try {
+                            retiring.release();
+                        } catch (RuntimeException failure) {
+                            AppLog.w("SystemPlayer", "Native player release failed", failure);
+                        }
+                    });
                     if (audio != null && focusHeld) audio.abandonAudioFocus(focusChange);
                     focusHeld = false;
                     main.removeCallbacksAndMessages(null);

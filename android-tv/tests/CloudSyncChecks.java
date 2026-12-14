@@ -50,6 +50,8 @@ public final class CloudSyncChecks {
         testLanPeerSyncRoundtrip();
         testWebdavMkcolAndRoundtrip();
         testWebdavEtagAndConcurrency();
+        testWebdavLibraryWriteback();
+        testWebdavLibrarySizeLimit();
         testWatchHistoryCorruptionBackupAndLockout();
         testMainActivityRestartWatchHistoryBackup();
         testUiLatchTimeoutAndErrorPropagation();
@@ -552,6 +554,142 @@ public final class CloudSyncChecks {
         }
     }
 
+    private static void testWebdavLibraryWriteback() throws Exception {
+        String[] libraries = {
+            "[{\"id\":\"apple\",\"folders\":[null,\"cinema\"]}]",
+            "{\"desktop\":{\"disabled\":false,\"id\":18446744073709551615}}",
+            "null"
+        };
+        for (String library : libraries) {
+            String json =
+                    "{\"schema\":\"marco-movie-sync\",\"version\":2,\"emby_accounts\":"
+                            + library
+                            + ",\"libraries_v3\":{\"nested\":[1,true,null]},\"extension_null\":null}";
+            for (boolean subs : new boolean[] {true, false}) {
+                for (boolean history : new boolean[] {true, false}) {
+                    CloudSync.MergeResult local =
+                            CloudSync.merge(
+                                    "[]",
+                                    "[]",
+                                    "{}",
+                                    Collections.emptyList(),
+                                    subs,
+                                    history,
+                                    json,
+                                    1234L);
+                    String wire = CloudSync.webdavWritePayload(json, local.payloadJson);
+                    JSONObject out = new JSONObject(wire);
+                    check(
+                            wire.contains("\"emby_accounts\":" + library)
+                                    && out.has("extension_null")
+                                    && out.isNull("extension_null")
+                                    && out.getJSONObject("libraries_v3")
+                                            .getJSONArray("nested")
+                                            .isNull(2),
+                            "same WebDAV file retains remote library shape, numeric ID and nulls");
+                    check(
+                            !local.payloadJson.contains("emby_accounts")
+                                    && !CloudSync.webdavWritePayload(null, local.payloadJson)
+                                            .contains("libraries_v3"),
+                            "remote library is not retained in local/LAN or new file payload");
+                    check(
+                            out.optLong("updated") == 1234
+                                    && out.has("favorites")
+                                    && out.has("watch_history"),
+                            "TV continues to control its own merged sections");
+                }
+            }
+        }
+        for (String schema : new String[] {"", "\"schema\":\"marco-movie-backup\","}) {
+            String backup =
+                    "{"
+                            + schema
+                            + "\"emby_accounts\":[],\"prefs\":{\"private_setting\":\"fixture\"}}";
+            String migrated =
+                    CloudSync.webdavWritePayload(
+                            backup, CloudSync.merge("[]", "[]", "{}", backup, 10).payloadJson);
+            check(
+                    migrated.contains("emby_accounts") && !migrated.contains("private_setting"),
+                    "legacy backup does not transfer private preferences into sync document");
+        }
+        String tombDoc =
+                "{\"schema\":\"marco-movie-sync\",\"version\":1,\"tombstones\":{"
+                        + "\"library:new\":{\"ids\":[42]},\"library:removed\":125,\"hist:old\":500}}";
+        for (boolean history : new boolean[] {false, true}) {
+            CloudSync.MergeResult merged =
+                    CloudSync.merge(
+                            "[]",
+                            "[]",
+                            "{}",
+                            Collections.emptyList(),
+                            true,
+                            history,
+                            tombDoc,
+                            1234L);
+            JSONObject wireTombs =
+                    new JSONObject(CloudSync.webdavWritePayload(tombDoc, merged.payloadJson))
+                            .getJSONObject("tombstones");
+            check(
+                    wireTombs.getJSONObject("library:new").getJSONArray("ids").getInt(0) == 42
+                            && wireTombs.getLong("library:removed") == 125
+                            && wireTombs.getLong("hist:old") == 500,
+                    "sync v1 and opaque library tombstones retain their original values");
+            check(
+                    !merged.tombstonesJson.contains("library:")
+                            && !merged.payloadJson.contains("library:"),
+                    "opaque deletion sections remain scoped to the same DAV resource");
+        }
+        try {
+            CloudSync.merge(
+                    "[]", "[]", "{}", "{\"schema\":\"marco-movie-sync\",\"version\":99}", 1L);
+            check(false, "unknown future sync version must not be overwritten");
+        } catch (IllegalArgumentException expected) {
+            check(expected.getMessage().contains("版本"), "unknown future sync version left intact");
+        }
+    }
+
+    private static void testWebdavLibrarySizeLimit() throws Exception {
+        String start = "{\"schema\":\"marco-movie-sync\",\"emby_accounts\":\"";
+        byte[] body = new byte[CloudSync.MAX_SYNC_BYTES];
+        java.util.Arrays.fill(body, (byte) 'a');
+        byte[] prefix = start.getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(prefix, 0, body, 0, prefix.length);
+        body[body.length - 2] = '"';
+        body[body.length - 1] = '}';
+        AtomicInteger puts = new AtomicInteger();
+        HttpServer dav = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        dav.createContext(
+                "/large.json",
+                ex -> {
+                    try {
+                        if ("GET".equals(ex.getRequestMethod())) {
+                            ex.sendResponseHeaders(200, body.length);
+                            ex.getResponseBody().write(body);
+                        } else {
+                            puts.incrementAndGet();
+                            ex.sendResponseHeaders(204, -1);
+                        }
+                    } finally {
+                        ex.close();
+                    }
+                });
+        dav.start();
+        try {
+            CloudSync.syncWebdav(
+                    "http://127.0.0.1:" + dav.getAddress().getPort() + "/large.json",
+                    "",
+                    "",
+                    remote -> CloudSync.merge("[]", "[]", "{}", remote, 1));
+            check(false, "the write limit includes remote sections");
+        } catch (java.io.IOException expected) {
+            check(
+                    expected.getMessage().contains("8 MB") && puts.get() == 0,
+                    "oversize merged library leaves the original DAV file untouched");
+        } finally {
+            dav.stop(0);
+        }
+    }
+
     private static void testWebdavEtagAndConcurrency() throws Exception {
         HttpServer dav = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         final AtomicReference<String> lastIfMatch = new AtomicReference<>();
@@ -605,7 +743,7 @@ public final class CloudSyncChecks {
                             if (return412Once.compareAndSet(true, false)) {
                                 serverEtag.set("\"etag-v2\"");
                                 storedPayload.set(
-                                        "{\"schema\":\"marco-movie-sync\",\"version\":2,\"updated\":8000,\"watch_history\":[]}"
+                                        "{\"schema\":\"marco-movie-sync\",\"version\":2,\"updated\":8000,\"watch_history\":[],\"emby_accounts\":{\"fromPeer\":[2]}}"
                                                 .getBytes(StandardCharsets.UTF_8));
                                 ex.sendResponseHeaders(412, -1);
                                 return;
@@ -682,6 +820,14 @@ public final class CloudSyncChecks {
             check(
                     putCount.get() == 2 && "\"etag-v2\"".equals(lastIfMatch.get()),
                     "WebDAV 412 triggers retry loop, re-fetches updated ETag and succeeds");
+
+            check(
+                    new JSONObject(new String(storedPayload.get(), StandardCharsets.UTF_8))
+                                    .getJSONObject("emby_accounts")
+                                    .getJSONArray("fromPeer")
+                                    .getInt(0)
+                            == 2,
+                    "retry keeps the peer library from the latest GET");
 
             // 5. Persistent HTTP 412 exhausts retries and throws actionable IOException
             always412.set(true);
@@ -1287,6 +1433,7 @@ public final class CloudSyncChecks {
                         "{\"schema\":\"marco-movie-sync\",\"version\":2,\"updated\":100,\"watch_history\":[]}"
                                 .getBytes(StandardCharsets.UTF_8));
         final AtomicReference<byte[]> noInmStore = new AtomicReference<>(null);
+        final AtomicReference<String> existingIfMatch = new AtomicReference<>();
         final AtomicReference<byte[]> cond412Store =
                 new AtomicReference<>(
                         "{\"schema\":\"marco-movie-sync\",\"version\":2,\"updated\":200,\"watch_history\":[]}"
@@ -1333,6 +1480,7 @@ public final class CloudSyncChecks {
                             if (b == null) {
                                 ex.sendResponseHeaders(404, -1);
                             } else {
+                                ex.getResponseHeaders().set("ETag", "\"created\"");
                                 ex.sendResponseHeaders(200, b.length);
                                 try (OutputStream os = ex.getResponseBody()) {
                                     os.write(b);
@@ -1344,6 +1492,7 @@ public final class CloudSyncChecks {
                             String inm = ex.getRequestHeaders().getFirst("If-None-Match");
                             byte[] body = readAll(ex.getRequestBody());
                             putHistory.add("inm=" + inm);
+                            existingIfMatch.set(ex.getRequestHeaders().getFirst("If-Match"));
                             if (inm != null) {
                                 ex.sendResponseHeaders(501, -1);
                                 return;
@@ -1546,35 +1695,45 @@ public final class CloudSyncChecks {
                             CloudSync.resolveWebdavFileUrl(rejectInmUrl)),
                     "M-W1 host is remembered as not supporting conditional writes after If-None-Match fallback");
 
-            // M-W1c: 412 retries exhausted -> 1 unconditional PUT + per-host memory on next sync
+            CloudSync.syncWebdav(
+                    rejectInmUrl,
+                    "alice",
+                    "pass",
+                    remote -> CloudSync.merge("[]", "[]", "{}", remote, 1201));
+            check(
+                    "\"created\"".equals(existingIfMatch.get()),
+                    "broken conditional create never disables strong ETag updates on this host");
+
+            // A rejected strong ETag must not be bypassed, even on a subsequent sync.
             CloudSync.clearNoConditionalWriteHostsForTest();
-            cond412Headers.clear();
             String cond412Url = "http://127.0.0.1:" + port412 + "/gzip-etag/";
-            CloudSync.syncWebdav(
-                    cond412Url,
-                    "alice",
-                    "pass",
-                    remote ->
-                            CloudSync.merge(
-                                    "[]", "[]", "", Collections.emptyList(), false, remote, 1300L));
-            check(
-                    cond412Headers.size() == 4 && "im=null,inm=null".equals(cond412Headers.get(3)),
-                    "M-W1 412 retries exhausted performs one unconditional PUT");
-            check(
-                    CloudSync.isHostMarkedNoConditionalWrite(
-                            CloudSync.resolveWebdavFileUrl(cond412Url)),
-                    "M-W1 host remembered after 412 unconditional PUT succeeds");
-            cond412Headers.clear();
-            CloudSync.syncWebdav(
-                    cond412Url,
-                    "alice",
-                    "pass",
-                    remote ->
-                            CloudSync.merge(
-                                    "[]", "[]", "", Collections.emptyList(), false, remote, 1400L));
-            check(
-                    cond412Headers.size() == 1 && "im=null,inm=null".equals(cond412Headers.get(0)),
-                    "M-W1 subsequent sync to remembered host skips conditional headers immediately");
+            byte[] beforeConflict = cond412Store.get();
+            for (int run = 0; run < 2; run++) {
+                cond412Headers.clear();
+                try {
+                    CloudSync.syncWebdav(
+                            cond412Url,
+                            "alice",
+                            "pass",
+                            remote ->
+                                    CloudSync.merge(
+                                            "[]",
+                                            "[]",
+                                            "",
+                                            Collections.emptyList(),
+                                            false,
+                                            remote,
+                                            1300L));
+                    check(false, "conflicts on an existing library must remain visible");
+                } catch (java.io.IOException conflict) {
+                    check(
+                            conflict.getMessage().contains("412")
+                                    && cond412Headers.size() == 3
+                                    && !cond412Headers.contains("im=null,inm=null")
+                                    && cond412Store.get() == beforeConflict,
+                            "persistent ETag conflicts never overwrite a peer's document");
+                }
+            }
 
             // M-W2a: /dav/ returns 403 on MKCOL -> continues to /dav/MarcoMovie/ (201) and succeeds
             CloudSync.clearNoConditionalWriteHostsForTest();

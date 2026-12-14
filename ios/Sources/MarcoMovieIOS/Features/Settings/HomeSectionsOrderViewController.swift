@@ -15,6 +15,13 @@ private struct HomeSectionDescriptor {
 
     static let catalog: [HomeSectionDescriptor] = [
         HomeSectionDescriptor(
+            id: "mounted_libraries",
+            title: "我的资源库",
+            subtitle: "Emby / Jellyfin / Plex / WebDAV / SMB / AList 与个人网盘入口",
+            symbolName: "externaldrive.connected.to.line.below",
+            badgeColor: UIColor(red: 0.14, green: 0.56, blue: 0.86, alpha: 1.0)
+        ),
+        HomeSectionDescriptor(
             id: "watch_history",
             title: "继续观看",
             subtitle: "最近观看进度与续播卡片",
@@ -384,17 +391,12 @@ public final class HomeSectionsOrderViewController: UITableViewController {
 
     private func loadFromPreferences() {
         let prefs = store.storage.preferences()
-        let defaults = PlaybackPreferences.defaultHomeSectionOrder
-        var merged: [String] = []
-        var seen = Set<String>()
-        for id in prefs.homeSectionOrder where defaults.contains(id) && seen.insert(id).inserted {
-            merged.append(id)
+        orderedIds = prefs.normalizedHomeSectionOrderForEditor()
+        var nextHidden = Set(prefs.homeSectionHidden)
+        if !prefs.showMountedLibraries {
+            nextHidden.insert("mounted_libraries")
         }
-        for id in defaults where seen.insert(id).inserted {
-            merged.append(id)
-        }
-        orderedIds = merged
-        hiddenSet = Set(prefs.homeSectionHidden)
+        hiddenSet = nextHidden
         showHeroBanner = prefs.showHeroBanner
         tableView.reloadData()
     }
@@ -410,6 +412,7 @@ public final class HomeSectionsOrderViewController: UITableViewController {
         ]
         let anyDiscoveryVisible = discoveryIds.contains { !hiddenSet.contains($0) }
         let historyVisible = !hiddenSet.contains("watch_history")
+        let mountedLibrariesVisible = !hiddenSet.contains("mounted_libraries")
 
         store.storage.updatePreferences { prefs in
             prefs.homeSectionOrder = orderedIds
@@ -417,6 +420,7 @@ public final class HomeSectionsOrderViewController: UITableViewController {
             prefs.showHeroBanner = showHeroBanner
             prefs.showContinueWatching = historyVisible
             prefs.showCuratedDiscovery = anyDiscoveryVisible
+            prefs.showMountedLibraries = mountedLibrariesVisible
         }
         NotificationCenter.default.post(name: .marcoStateDidChange, object: store)
     }

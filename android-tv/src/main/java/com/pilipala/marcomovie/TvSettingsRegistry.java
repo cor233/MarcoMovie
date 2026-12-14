@@ -178,6 +178,7 @@ final class TvSettingsRegistry {
                     "settings-source-manager",
                     "settings-qr-remote-console",
                     "settings-source-check",
+                    "settings-library-view",
                     "settings-refresh-subs",
                     "settings-live-import",
                     "settings-live-epg",
@@ -205,6 +206,10 @@ final class TvSettingsRegistry {
                 new String[] {
                     "setting-" + Prefs.PLAY_SPEED,
                     "setting-" + Prefs.AUTO_NEXT,
+                    "setting-" + Prefs.TV_PAUSE_SCREENSAVER,
+                    "setting-" + Prefs.TV_PLAYBACK_TITLE_LOGO_ENABLED,
+                    "setting-" + Prefs.TV_PLAYBACK_TITLE_LOGO_POSITION,
+                    "setting-" + Prefs.TV_PLAYBACK_TITLE_LOGO_SIZE,
                     "setting-" + Prefs.ASPECT,
                     "setting-" + Prefs.VIDEO_SKIP_RECORDS,
                     "setting-player_skip_countdown",
@@ -246,6 +251,10 @@ final class TvSettingsRegistry {
         for (String tag :
                 new String[] {
                     "setting-" + Prefs.TV_DOCK_POSITION,
+                    "setting-" + Prefs.TV_EPISODE_CARDS,
+                    "setting-" + Prefs.TV_SEEK_PREVIEW,
+                    "setting-" + Prefs.TV_EPISODE_METADATA,
+                    "setting-episode-credits",
                     "setting-tv-nav-custom",
                     "settings-wallpaper",
                     "setting-" + Prefs.TV_PLAYER_STYLE,
@@ -260,9 +269,13 @@ final class TvSettingsRegistry {
                     "setting-" + Prefs.REDUCED,
                     "setting-" + Prefs.TV_PLAYER_TOP_RIGHT_HUD,
                     "setting-player_slim_progress",
-                    "setting-player_start_spec_hud"
+                    "setting-player_start_spec_hud",
+                    TvHomeSections.SETTINGS_GROUP_TAG
                 }) {
             r.put(tag, CAT_APPEARANCE_REMOTE);
+        }
+        for (TvHomeSections.SectionSpec spec : TvHomeSections.ALL_SPECS) {
+            r.put(TvHomeSections.settingTag(spec.id), CAT_APPEARANCE_REMOTE);
         }
         // Data & Sync
         for (String tag :

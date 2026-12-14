@@ -171,22 +171,15 @@ final class CatPawSettings {
                                                         else a.toast("当前已是配置首页");
                                                     });
                                     Button reloadBtn =
-                                            a.navButton(
-                                                    "刷新",
-                                                    "catpaw-web-reload",
-                                                    web::reload);
+                                            a.navButton("刷新", "catpaw-web-reload", web::reload);
                                     Button focusWebBtn =
                                             a.navButton(
-                                                    "聚焦网页",
-                                                    "catpaw-web-focus",
-                                                    web::requestFocus);
+                                                    "聚焦网页", "catpaw-web-focus", web::requestFocus);
                                     Button phoneAssistBtn =
                                             a.navButton(
                                                     "手机扫码代配",
                                                     "catpaw-phone-assist",
-                                                    () ->
-                                                            openLanPhoneAssist(
-                                                                    a, site, activeRelay));
+                                                    () -> openLanPhoneAssist(a, site, activeRelay));
 
                                     Button[] barBtns = {
                                         backBtn, webBackBtn, reloadBtn, focusWebBtn, phoneAssistBtn
@@ -211,7 +204,8 @@ final class CatPawSettings {
                                                         11.5f,
                                                         TvV17Theme.MUTED);
                                         guide.setPadding(a.dp(2), a.dp(6), a.dp(2), 0);
-                                        topBar.addView(guide, new LinearLayout.LayoutParams(-1, -2));
+                                        topBar.addView(
+                                                guide, new LinearLayout.LayoutParams(-1, -2));
                                     }
                                     page.addView(topBar, new LinearLayout.LayoutParams(-1, -2));
                                     page.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -262,9 +256,7 @@ final class CatPawSettings {
     }
 
     private static void openLanPhoneAssist(
-            final MainActivity a,
-            final Cms.Site site,
-            final LanCatPawRelay[] activeRelayHolder) {
+            final MainActivity a, final Cms.Site site, final LanCatPawRelay[] activeRelayHolder) {
         a.toast("正在准备手机局域网代配通道…");
         a.worker.execute(
                 () -> {
@@ -380,8 +372,7 @@ final class CatPawSettings {
             this.targetPort = targetPort;
             this.serverSocket = new ServerSocket(0, 16, InetAddress.getByName(lanIp));
             this.port = this.serverSocket.getLocalPort();
-            Thread acceptThread =
-                    new Thread(this::acceptLoop, "catpaw-lan-relay-" + this.port);
+            Thread acceptThread = new Thread(this::acceptLoop, "catpaw-lan-relay-" + this.port);
             acceptThread.setDaemon(true);
             acceptThread.start();
         }
@@ -396,8 +387,7 @@ final class CatPawSettings {
                         safeClose(client);
                         continue;
                     }
-                    Thread worker =
-                            new Thread(() -> handleClient(client), "catpaw-lan-req");
+                    Thread worker = new Thread(() -> handleClient(client), "catpaw-lan-req");
                     worker.setDaemon(true);
                     worker.start();
                 } catch (IOException ignored) {
@@ -441,10 +431,7 @@ final class CatPawSettings {
 
                 byte[] rawResp = readAllBounded(upstream.getInputStream(), 512 * 1024);
                 byte[] finalResp =
-                        rewriteResponseHost(
-                                rawResp,
-                                "127.0.0.1:" + targetPort,
-                                lanIp + ":" + port);
+                        rewriteResponseHost(rawResp, "127.0.0.1:" + targetPort, lanIp + ":" + port);
                 OutputStream cliOut = client.getOutputStream();
                 cliOut.write(finalResp);
                 cliOut.flush();
@@ -468,8 +455,7 @@ final class CatPawSettings {
                 if (headerEnd < 0) {
                     headerEnd = findHeaderEnd(cur);
                     if (headerEnd >= 0) {
-                        String hdrs =
-                                new String(cur, 0, headerEnd, StandardCharsets.ISO_8859_1);
+                        String hdrs = new String(cur, 0, headerEnd, StandardCharsets.ISO_8859_1);
                         contentLength = parseContentLength(hdrs);
                         if (contentLength < 0 || headerEnd + contentLength > MAX_REQUEST_BYTES) {
                             return null;
@@ -504,8 +490,7 @@ final class CatPawSettings {
                     || hostVal.equalsIgnoreCase("localhost:" + relayPort);
         }
 
-        static byte[] rewriteRequestHeaders(
-                byte[] raw, String targetHost, String targetOrigin) {
+        static byte[] rewriteRequestHeaders(byte[] raw, String targetHost, String targetOrigin) {
             int headerEnd = findHeaderEnd(raw);
             if (headerEnd < 0) return raw;
             String hdrStr = new String(raw, 0, headerEnd, StandardCharsets.ISO_8859_1);

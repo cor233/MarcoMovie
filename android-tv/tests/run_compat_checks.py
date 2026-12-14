@@ -1,20 +1,14 @@
 from pathlib import Path
-import json, os, subprocess, sys
+import os, subprocess, sys
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(ROOT / 'scripts'))
-from java_dependencies import ensure_java_dependencies, ensure_json_jar, verified_file
-from prepare_android_platform import prepare as prepare_android
+from android_compile_support import ensure_android_jar, ensure_all_android_dep_jars
+from java_dependencies import ensure_json_jar
 
-if not os.environ.get('MARCOMOVIE_ANDROID_JAR'):
-    prepare_android()
 jar = ensure_json_jar()
-ensure_java_dependencies('OkHttp', 'Okio', 'Gson', 'jsoup', 'wrapper-android', 'wrapper-java')
-for item in json.loads((ROOT / 'android-tv/torrent-dependencies.json').read_text(encoding='utf-8')):
-    if item.get('java_classes'):
-        filename = item['url'].rsplit('/', 1)[1]
-        verified_file(ROOT / 'tools/java-dependencies' / filename, item['url'], item['sha256'])
+deps = [jar, ensure_android_jar(), *ensure_all_android_dep_jars(ROOT / 'android-tv/build/test-dep-classes')]
 
 JDK = Path(os.environ.get('MARCOMOVIE_JDK', os.environ.get('JAVA_HOME', 'missing-jdk')))
 folder = ROOT / 'android-tv/build/compat-check'
@@ -53,6 +47,7 @@ result = subprocess.run(
     [
         str(JDK / 'bin' / ('java.exe' if os.name == 'nt' else 'java')),
         '-Dfile.encoding=UTF-8',
+        '-Dmarco.compat.classpath=' + os.pathsep.join(map(str, deps)),
         '-cp',
         str(folder) + os.pathsep + str(jar),
         'com.pilipala.marcomovie.CompatChecks',

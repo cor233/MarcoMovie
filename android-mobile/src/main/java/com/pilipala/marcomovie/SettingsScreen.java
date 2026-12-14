@@ -2664,8 +2664,8 @@ final class SettingsScreen {
                         : "当前：" + epgAddr,
                 "settings-live-epg",
                 () -> SourceController.showEpgDialog(a));
-        toggle("直播优先最高画质与 IPv6", Prefs.LIVE_HIGH_QUALITY, true, null);
-        toggle("跨源同名频道智能聚合", Prefs.LIVE_MERGE_SOURCES, true, null);
+        toggle("直播优先最高画质与 IPv6", Prefs.LIVE_HIGH_QUALITY, true, LiveController::clearCatalogCache);
+        toggle("跨源同名频道智能聚合", Prefs.LIVE_MERGE_SOURCES, true, LiveController::clearCatalogCache);
         if (a.config != null && a.config.depots.length() > 1) {
             link(
                     "切换影视仓线路",

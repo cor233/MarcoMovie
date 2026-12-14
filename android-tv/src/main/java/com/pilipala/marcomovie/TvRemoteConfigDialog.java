@@ -72,17 +72,14 @@ final class TvRemoteConfigDialog {
         final TvRemoteConfigServer server;
         try {
             server =
-                    new TvRemoteConfigServer(
-                            ip,
-                            new TvAdminDelegate(a, needsRecreate, pushStatus));
+                    new TvRemoteConfigServer(ip, new TvAdminDelegate(a, needsRecreate, pushStatus));
         } catch (Exception err) {
             a.toast("无法启动局域网全能配置服务：" + a.message(err));
             return;
         }
 
         final String url = server.url();
-        int qrSize =
-                Math.min(a.dp(176), Math.max(a.dp(132), Math.round(a.windowHeight() * 0.30f)));
+        int qrSize = Math.min(a.dp(176), Math.max(a.dp(132), Math.round(a.windowHeight() * 0.30f)));
         Bitmap qrBmp = null;
         try {
             qrBmp = TvQrInputHelper.renderQrBitmap(url, qrSize);
@@ -164,8 +161,7 @@ final class TvRemoteConfigDialog {
                         .setWide(true)
                         .setView(panel)
                         .setNeutralButton(
-                                "本地一键核验",
-                                (d, w) -> TvSourceHealthTools.showVerifyDialog(a, onDone))
+                                "本地一键核验", (d, w) -> TvSourceHealthTools.showVerifyDialog(a, onDone))
                         .setPositiveButton("刷新二维码", (d, w) -> show(a, onDone))
                         .setNegativeButton("完成", null)
                         .setDefaultFocusButton(DialogInterface.BUTTON_NEGATIVE)
@@ -228,9 +224,7 @@ final class TvRemoteConfigDialog {
         private final MainActivity.Done<String> pushStatus;
 
         TvAdminDelegate(
-                MainActivity a,
-                AtomicBoolean needsRecreate,
-                MainActivity.Done<String> pushStatus) {
+                MainActivity a, AtomicBoolean needsRecreate, MainActivity.Done<String> pushStatus) {
             this.a = a;
             this.needsRecreate = needsRecreate;
             this.pushStatus = pushStatus;
@@ -301,7 +295,8 @@ final class TvRemoteConfigDialog {
                 String activeRaw = a.config != null && a.config.raw != null ? a.config.raw : "";
                 String activeOrigin = a.configOrigin == null ? "" : a.configOrigin;
                 TvMultiSourceStore.State st =
-                        a.multiSourceStore.ensureMigrated(lib, activeRaw, activeOrigin, selectedKey);
+                        a.multiSourceStore.ensureMigrated(
+                                lib, activeRaw, activeOrigin, selectedKey);
                 for (TvMultiSourceStore.SubscriptionRecord r : st.subscriptions) {
                     JSONObject o = new JSONObject();
                     o.put("id", r.id);
@@ -336,8 +331,7 @@ final class TvRemoteConfigDialog {
             // 3. Sites & removed sites
             JSONArray sitesArr = new JSONArray();
             if (a.config != null && a.config.sites != null) {
-                java.util.Set<String> overriddenIds =
-                        SourcePicker.overriddenSiteIds(a, a.config);
+                java.util.Set<String> overriddenIds = SourcePicker.overriddenSiteIds(a, a.config);
                 for (Cms.Site s : a.config.sites) {
                     if (s == null) continue;
                     boolean avail = a.available(s);
@@ -413,14 +407,12 @@ final class TvRemoteConfigDialog {
 
         private JSONObject buildSettingsJson() throws Exception {
             JSONObject s = new JSONObject();
-            Map<String, ?> all = a.prefs != null ? a.prefs.getAll() : java.util.Collections.emptyMap();
+            Map<String, ?> all =
+                    a.prefs != null ? a.prefs.getAll() : java.util.Collections.emptyMap();
             // Sources & Live
             s.put("subscription_auto_update", safeBool(all, Prefs.SUBSCRIPTION_AUTO_UPDATE, true));
             s.put("search_threads", safeInt(all, Prefs.SEARCH_THREADS, 6));
             s.put("search_timeout", safeInt(all, Prefs.SEARCH_TIMEOUT, 20));
-            s.put(
-                    "search_match_mode",
-                    TvSearchMatcher.Mode.fromPref(all.get(Prefs.SEARCH_MATCH_MODE)).remoteValue);
             s.put("native_python_enabled", safeBool(all, Prefs.NATIVE_PYTHON_ENABLED, true));
             s.put("webview_js_fallback", safeBool(all, Prefs.WEBVIEW_JS_FALLBACK, true));
             s.put("experimental_csp", safeBool(all, Prefs.EXPERIMENTAL_CSP, true));
@@ -466,16 +458,24 @@ final class TvRemoteConfigDialog {
             s.put("danmu_show_top", dm.showTop);
             s.put("danmu_show_bottom", dm.showBottom);
             s.put("subtitle_size", Prefs.clampSubtitleSize(safeInt(all, Prefs.SUBTITLE_SIZE, 45)));
-            s.put("subtitle_bottom", Prefs.clampSubtitleBottom(safeInt(all, Prefs.SUBTITLE_BOTTOM, 24)));
-            s.put("subtitle_style", Prefs.clampSubtitleStyle(safeInt(all, Prefs.SUBTITLE_STYLE, 0)));
+            s.put(
+                    "subtitle_bottom",
+                    Prefs.clampSubtitleBottom(safeInt(all, Prefs.SUBTITLE_BOTTOM, 24)));
+            s.put(
+                    "subtitle_style",
+                    Prefs.clampSubtitleStyle(safeInt(all, Prefs.SUBTITLE_STYLE, 0)));
             s.put("audio_track_preference", safeInt(all, Prefs.AUDIO_TRACK_PREFERENCE, 0));
             // Appearance & Remote
             s.put("tv_bg_mode", HomeAmbient.effectiveBgMode(a));
             s.put("tv_glow_preset", Prefs.clampGlowPreset(safeInt(all, Prefs.TV_GLOW_PRESET, 0)));
             s.put("tv_ambient_percent", safeInt(all, Prefs.TV_AMBIENT_PERCENT, 80));
             s.put("tv_player_style", safeInt(all, Prefs.TV_PLAYER_STYLE, 0));
-            s.put("ui_scale_percent", TvLayoutPolicy.percent(safeInt(all, Prefs.UI_SCALE_PERCENT, 100)));
-            s.put("nav_scale_percent", Prefs.clampNavScale(safeInt(all, Prefs.NAV_SCALE_PERCENT, 100)));
+            s.put(
+                    "ui_scale_percent",
+                    TvLayoutPolicy.percent(safeInt(all, Prefs.UI_SCALE_PERCENT, 100)));
+            s.put(
+                    "nav_scale_percent",
+                    Prefs.clampNavScale(safeInt(all, Prefs.NAV_SCALE_PERCENT, 100)));
             s.put("home_columns", safeInt(all, Prefs.HOME_COLUMNS, 5));
             s.put("tv_glass_tier", TvGlassTier.clampPref(safeInt(all, Prefs.TV_GLASS_TIER, 0)));
             s.put("tv_focus_sound", safeBool(all, Prefs.TV_FOCUS_SOUND, true));
@@ -513,7 +513,9 @@ final class TvRemoteConfigDialog {
             }
             final int mode = body.optInt("mode", a.useLeftDock() ? 1 : 0) == 1 ? 1 : 0;
             final List<TvNavConfig.Module> parsed =
-                    body.has("items") ? TvNavConfig.parseJson(body.toString()) : TvNavConfig.load(a);
+                    body.has("items")
+                            ? TvNavConfig.parseJson(body.toString())
+                            : TvNavConfig.load(a);
             runOnUiSync(
                     () -> {
                         TvNavConfig.save(a, parsed);
@@ -659,8 +661,8 @@ final class TvRemoteConfigDialog {
             throw new Exception("未知的多仓操作：" + action);
         }
 
-        private void applyMultiSourceBuild(
-                TvMultiSourceStore store, ConfigLibrary lib, String msg) throws Exception {
+        private void applyMultiSourceBuild(TvMultiSourceStore store, ConfigLibrary lib, String msg)
+                throws Exception {
             final TvMultiSourceStore.EffectiveBuild built =
                     store.buildEffectiveConfig(
                             lib,
@@ -688,7 +690,8 @@ final class TvRemoteConfigDialog {
             if ("prefer".equals(action)) {
                 final String key = body.optString("key", "").trim();
                 final AtomicBoolean nowPref = new AtomicBoolean(false);
-                runOnUiSync(() -> nowPref.set(SourcePicker.togglePreferredSiteProgrammatic(a, key)));
+                runOnUiSync(
+                        () -> nowPref.set(SourcePicker.togglePreferredSiteProgrammatic(a, key)));
                 String msg = nowPref.get() ? "已设为默认偏好源" : "已取消默认偏好源";
                 pushStatus.accept(msg);
                 return okMsg(msg);
@@ -715,7 +718,14 @@ final class TvRemoteConfigDialog {
                         () ->
                                 ok.set(
                                         SourcePicker.editSiteProgrammatic(
-                                                a, key, name, group, api, playUrl, ext, searchable)));
+                                                a,
+                                                key,
+                                                name,
+                                                group,
+                                                api,
+                                                playUrl,
+                                                ext,
+                                                searchable)));
                 if (!ok.get()) throw new Exception("线路名称与接口地址不能为空");
                 pushStatus.accept("已修改线路「" + name + "」");
                 return okMsg("已保存线路修改 ✓");
@@ -754,8 +764,7 @@ final class TvRemoteConfigDialog {
                         .put("ok", true)
                         .put("data", TvSourceHealthTools.snapshot().toJson());
             }
-            TvSourceHealthTools.VerifySnapshot snap =
-                    TvSourceHealthTools.startVerify(a, null);
+            TvSourceHealthTools.VerifySnapshot snap = TvSourceHealthTools.startVerify(a, null);
             pushStatus.accept("手机端已启动一键核验（共 " + snap.total + " 条）");
             return new JSONObject().put("ok", true).put("data", snap.toJson());
         }
@@ -771,7 +780,8 @@ final class TvRemoteConfigDialog {
             if ("failedSites".equals(action)) {
                 final boolean includeEmpty = body.optBoolean("includeEmpty", false);
                 final boolean includeUnsupported = body.optBoolean("includeUnsupported", true);
-                final AtomicReference<TvSourceHealthTools.CleanResult> res = new AtomicReference<>();
+                final AtomicReference<TvSourceHealthTools.CleanResult> res =
+                        new AtomicReference<>();
                 runOnUiSync(
                         () ->
                                 res.set(
@@ -841,7 +851,11 @@ final class TvRemoteConfigDialog {
                     () -> {
                         SharedPreferences.Editor ed = a.prefs.edit();
                         // Booleans
-                        putBoolIfHas(body, ed, "subscription_auto_update", Prefs.SUBSCRIPTION_AUTO_UPDATE);
+                        putBoolIfHas(
+                                body,
+                                ed,
+                                "subscription_auto_update",
+                                Prefs.SUBSCRIPTION_AUTO_UPDATE);
                         if (body.has("native_python_enabled")) {
                             ed.putBoolean(
                                     Prefs.NATIVE_PYTHON_ENABLED,
@@ -881,7 +895,8 @@ final class TvRemoteConfigDialog {
                         putBoolIfHas(body, ed, "reduced_transparency", Prefs.REDUCED_TRANSPARENCY);
                         putBoolIfHas(body, ed, "startup_animation", Prefs.STARTUP_ANIMATION);
                         putBoolIfHas(body, ed, "reduced", Prefs.REDUCED);
-                        putBoolIfHas(body, ed, "tv_player_top_right_hud", Prefs.TV_PLAYER_TOP_RIGHT_HUD);
+                        putBoolIfHas(
+                                body, ed, "tv_player_top_right_hud", Prefs.TV_PLAYER_TOP_RIGHT_HUD);
                         putBoolIfHas(body, ed, "webdav_auto", Prefs.WEBDAV_AUTO);
                         putBoolIfHas(body, ed, "webdav_sync_subs", Prefs.WEBDAV_SYNC_SUBS);
 
@@ -895,12 +910,6 @@ final class TvRemoteConfigDialog {
                                     Prefs.SEARCH_TIMEOUT,
                                     Prefs.clampSearchTimeoutSeconds(
                                             body.optInt("search_timeout", 20)));
-                        }
-                        if (body.has("search_match_mode")) {
-                            ed.putString(
-                                    Prefs.SEARCH_MATCH_MODE,
-                                    TvSearchMatcher.Mode.fromPref(body.opt("search_match_mode"))
-                                            .prefValue);
                         }
                         putIntRange(body, ed, "aspect", Prefs.ASPECT, 0, 4, 0);
                         putIntRange(body, ed, "repeat_mode", Prefs.REPEAT_MODE, 0, 2, 0);
@@ -983,8 +992,7 @@ final class TvRemoteConfigDialog {
                                     body.optString("live_udpxy_url", "").trim());
                         }
                         if (body.has("webdav_url")) {
-                            ed.putString(
-                                    Prefs.WEBDAV_URL, body.optString("webdav_url", "").trim());
+                            ed.putString(Prefs.WEBDAV_URL, body.optString("webdav_url", "").trim());
                         }
                         if (body.has("webdav_user")) {
                             ed.putString(
@@ -1051,7 +1059,8 @@ final class TvRemoteConfigDialog {
                                 }
                             }
                             if (body.has("danmu_font_size"))
-                                b.fontSizeSp = (float) body.optDouble("danmu_font_size", b.fontSizeSp);
+                                b.fontSizeSp =
+                                        (float) body.optDouble("danmu_font_size", b.fontSizeSp);
                             if (body.has("danmu_opacity")) {
                                 try {
                                     b.opacity =
@@ -1081,8 +1090,7 @@ final class TvRemoteConfigDialog {
                         if (body.has("cache_limit_mb")) {
                             TvCacheManager.setCacheLimitMb(
                                     a,
-                                    body.optInt(
-                                            "cache_limit_mb", TvCacheManager.DEFAULT_LIMIT_MB));
+                                    body.optInt("cache_limit_mb", TvCacheManager.DEFAULT_LIMIT_MB));
                         }
                         if (body.has("update_mode")) {
                             String m = body.optString("update_mode", "notify").trim();
@@ -1102,10 +1110,7 @@ final class TvRemoteConfigDialog {
             if (body.has("cache_limit_mb") && TvCacheManager.getCacheLimitMb(a) > 0) {
                 TvCacheManager.enforceLimitNow(a);
             }
-            String msg =
-                    needsRecreate.get()
-                            ? "全部设置已保存（界面大小将在关闭弹窗后重新载入生效）"
-                            : "全部电视设置已实时保存 ✓";
+            String msg = needsRecreate.get() ? "全部设置已保存（界面大小将在关闭弹窗后重新载入生效）" : "全部电视设置已实时保存 ✓";
             pushStatus.accept("已同步全部电视设置");
             return okMsg(msg);
         }

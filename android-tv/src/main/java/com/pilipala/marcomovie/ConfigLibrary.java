@@ -587,9 +587,18 @@ final class ConfigLibrary {
 
     static String hashBytes(byte[] rawBytes) throws Exception {
         byte[] bytes = MessageDigest.getInstance("SHA-256").digest(rawBytes);
-        StringBuilder out = new StringBuilder(64);
-        for (byte b : bytes) out.append(String.format(Locale.ROOT, "%02x", b & 255));
-        return out.toString();
+        return digestHex(bytes);
+    }
+
+    private static String digestHex(byte[] bytes) {
+        final String digits = "0123456789abcdef";
+        char[] out = new char[bytes.length * 2];
+        int i = 0;
+        for (byte b : bytes) {
+            out[i++] = digits.charAt((b & 255) >>> 4);
+            out[i++] = digits.charAt(b & 15);
+        }
+        return new String(out);
     }
 
     static boolean isLocalFileOrigin(String origin) {
@@ -1344,9 +1353,7 @@ final class ConfigLibrary {
     }
 
     String raw(Entry entry) throws Exception {
-        String value = read(content(entry), MAX_SUBSCRIPTION_BYTES);
-        if (!hash(value).equals(entry.digest)) throw new IOException("保存的订阅内容损坏，原文件已保留");
-        return value;
+        return read(content(entry), MAX_SUBSCRIPTION_BYTES, entry.digest);
     }
 
     File contentFile(Entry entry) {
@@ -1372,14 +1379,17 @@ final class ConfigLibrary {
                 if (n > 0) md.update(buffer, 0, n);
             }
         }
-        StringBuilder out = new StringBuilder(64);
-        for (byte b : md.digest()) out.append(String.format(Locale.ROOT, "%02x", b & 255));
-        if (!out.toString().equals(expectedDigest)) {
+        if (!digestHex(md.digest()).equals(expectedDigest)) {
             throw new IOException("保存的订阅内容回读校验失败，原文件已保留");
         }
     }
 
     private static String read(File file, int limit) throws Exception {
+        return read(file, limit, null);
+    }
+
+    private static String read(File file, int limit, String expectedDigest) throws Exception {
+        MessageDigest digest = expectedDigest == null ? null : MessageDigest.getInstance("SHA-256");
         long fileLen = file.length();
         if (fileLen > limit) throw new IOException("保存的订阅文件过大");
         int initialCap = (int) Math.max(256L, Math.min(limit, fileLen > 0 ? fileLen : 4096L));
@@ -1389,9 +1399,13 @@ final class ConfigLibrary {
             int n;
             while ((n = in.read(buffer)) >= 0) {
                 if (out.size() + n > limit) throw new IOException("保存的订阅文件过大");
+                if (digest != null) digest.update(buffer, 0, n);
                 out.write(buffer, 0, n);
             }
-            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+            if (digest != null && !digestHex(digest.digest()).equals(expectedDigest)) {
+                throw new IOException("保存的订阅内容损坏，原文件已保留");
+            }
+            return out.toString("UTF-8");
         }
     }
 

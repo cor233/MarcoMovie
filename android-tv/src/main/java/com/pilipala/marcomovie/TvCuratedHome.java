@@ -9,6 +9,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -28,21 +29,30 @@ import org.json.JSONObject;
  */
 final class TvCuratedHome {
     static final String CURATED_SITE_KEY = "__tv_curated_home__";
-    private static final String CACHE_FILE = "tv_curated_home_v1.json";
-    private static final long CACHE_TTL_MS = 6L * 60L * 60L * 1000L;
+    static final String TAG_MOVIE = "电影";
+    static final String TAG_DRAMA = "剧集";
+    static final String TAG_ANIME = "动漫";
+    static final String TAG_VARIETY = "综艺";
+    private static final String CACHE_FILE = "tv_curated_home_v2.json";
+    private static final String LEGACY_CACHE_FILE = "tv_curated_home_v1.json";
+    private static final long CACHE_TTL_MS = 2L * 60L * 60L * 1000L;
     static final long STALE_CACHE_MAX_AGE_MS = 14L * 24L * 60L * 60L * 1000L;
-    private static final java.util.concurrent.ThreadPoolExecutor CURATED_POOL = createCuratedPool();
+    // Separate coordinator pool from parallel fetch pool to prevent bounded-pool self-starvation.
+    private static final java.util.concurrent.ThreadPoolExecutor COORDINATOR_POOL =
+            createPool(2, "tv-curated-coord");
+    private static final java.util.concurrent.ThreadPoolExecutor CURATED_POOL =
+            createPool(10, "tv-curated-io");
 
-    private static java.util.concurrent.ThreadPoolExecutor createCuratedPool() {
+    private static java.util.concurrent.ThreadPoolExecutor createPool(int size, String name) {
         java.util.concurrent.ThreadPoolExecutor pool =
                 new java.util.concurrent.ThreadPoolExecutor(
-                        4,
-                        4,
+                        size,
+                        size,
                         20L,
                         java.util.concurrent.TimeUnit.SECONDS,
                         new java.util.concurrent.LinkedBlockingQueue<Runnable>(),
                         r -> {
-                            Thread t = new Thread(r, "tv-curated-io");
+                            Thread t = new Thread(r, name);
                             t.setDaemon(true);
                             return t;
                         });
@@ -109,6 +119,8 @@ final class TvCuratedHome {
         final List<Cms.Video> hero;
         final List<Cms.Video> hotDramas;
         final List<Cms.Video> hotMovies;
+        final List<Cms.Video> hotAnime;
+        final List<Cms.Video> hotVariety;
         final boolean live;
         final boolean stale;
 
@@ -117,7 +129,14 @@ final class TvCuratedHome {
                 List<Cms.Video> hotDramas,
                 List<Cms.Video> hotMovies,
                 boolean live) {
-            this(hero, hotDramas, hotMovies, live, false);
+            this(
+                    hero,
+                    hotDramas,
+                    hotMovies,
+                    Collections.emptyList(),
+                    Collections.emptyList(),
+                    live,
+                    false);
         }
 
         Catalog(
@@ -126,12 +145,58 @@ final class TvCuratedHome {
                 List<Cms.Video> hotMovies,
                 boolean live,
                 boolean stale) {
+            this(
+                    hero,
+                    hotDramas,
+                    hotMovies,
+                    Collections.emptyList(),
+                    Collections.emptyList(),
+                    live,
+                    stale);
+        }
+
+        Catalog(
+                List<Cms.Video> hero,
+                List<Cms.Video> hotDramas,
+                List<Cms.Video> hotMovies,
+                List<Cms.Video> hotAnime,
+                List<Cms.Video> hotVariety,
+                boolean live,
+                boolean stale) {
             this.hero = Collections.unmodifiableList(hero);
             this.hotDramas = Collections.unmodifiableList(hotDramas);
             this.hotMovies = Collections.unmodifiableList(hotMovies);
+            this.hotAnime =
+                    Collections.unmodifiableList(
+                            hotAnime == null ? Collections.emptyList() : hotAnime);
+            this.hotVariety =
+                    Collections.unmodifiableList(
+                            hotVariety == null ? Collections.emptyList() : hotVariety);
             this.live = live;
             this.stale = stale;
         }
+    }
+
+    static String heroEyebrowFor(Cms.Video item) {
+        if (item == null || item.tag == null) return "豆瓣近期热榜 · 精选推荐";
+        String tag = item.tag.trim();
+        if (TAG_MOVIE.equals(tag)) return "豆瓣近期热榜 · 电影";
+        if (TAG_DRAMA.equals(tag) || "电视剧".equals(tag)) return "豆瓣近期热榜 · 电视剧";
+        if (TAG_ANIME.equals(tag)) {
+            if (item.id != null && item.id.startsWith("curated:bili")) {
+                return "B站近期热榜 · 动漫";
+            }
+            return "豆瓣/B站近期热榜 · 动漫";
+        }
+        if (TAG_VARIETY.equals(tag)) return "豆瓣近期热榜 · 综艺";
+        return "豆瓣近期热榜 · 精选推荐";
+    }
+
+    static boolean isMemoryCatalogStale() {
+        Catalog mem = memoryCatalog;
+        if (mem == null || !mem.live || mem.stale) return true;
+        long age = System.currentTimeMillis() - memoryLoadedAtMs;
+        return age < 0L || age >= CACHE_TTL_MS;
     }
 
     interface Listener {
@@ -173,6 +238,20 @@ final class TvCuratedHome {
                 // Allow stale-while-revalidate on cold start so Home immediately renders real
                 // posters instead of poster-less offline seeds while fresh rankings load.
                 Catalog disk = readDiskCache(new File(a.getCacheDir(), CACHE_FILE), now, true);
+                if (disk == null) {
+                    Catalog legacy =
+                            readDiskCache(new File(a.getCacheDir(), LEGACY_CACHE_FILE), now, true);
+                    if (legacy != null) {
+                        disk =
+                                buildCatalog(
+                                        legacy.hotDramas,
+                                        legacy.hotMovies,
+                                        seedAnime(),
+                                        seedVariety(),
+                                        true,
+                                        true);
+                    }
+                }
                 if (disk != null) {
                     memoryCatalog = disk;
                     memoryLoadedAtMs = disk.stale ? 0L : now;
@@ -181,7 +260,7 @@ final class TvCuratedHome {
             } catch (Throwable ignored) {
             }
         }
-        return buildCatalog(seedDramas(), seedMovies(), false, false);
+        return buildCatalog(seedDramas(), seedMovies(), seedAnime(), seedVariety(), false, false);
     }
 
     static void loadAsync(final MainActivity a, final Listener listener) {
@@ -195,7 +274,7 @@ final class TvCuratedHome {
         if (fetchInFlight) return;
         fetchInFlight = true;
         final File cacheFile = new File(a.getCacheDir(), CACHE_FILE);
-        CURATED_POOL.execute(
+        COORDINATOR_POOL.execute(
                 () -> {
                     try {
                         Catalog disk = readDiskCache(cacheFile, now, false);
@@ -207,30 +286,59 @@ final class TvCuratedHome {
                             }
                             return;
                         }
-                        // Fetch the 4 Douban endpoints in parallel on CURATED_POOL without
-                        // occupying a.worker or spawning raw Threads.
-                        final String[][] specs = {
+                        // Fetch global multi-category Douban charts + Bilibili anime rank in
+                        // parallel over shared HTTP/2 connection pool (zero self-starvation).
+                        final String[][] doubanSpecs = {
+                            // Global & regional hot TV dramas (unrestricted region)
                             {"tv_hot", "https://m.douban.com/tv/"},
-                            {"tv_domestic", "https://m.douban.com/tv/"},
+                            {"tv_global_best_weekly", "https://m.douban.com/tv/"},
+                            {"tv_american", "https://m.douban.com/tv/"},
+                            {"tv_korean", "https://m.douban.com/tv/"},
+                            {"tv_japanese", "https://m.douban.com/tv/"},
+                            // Recent hot global movies & in-theater releases
                             {"movie_hot_gaia", "https://m.douban.com/movie/"},
-                            {"movie_showing", "https://m.douban.com/movie/"}
+                            {"movie_showing", "https://m.douban.com/movie/"},
+                            {"movie_weekly_best", "https://m.douban.com/movie/"},
+                            // Global anime
+                            {"tv_animation", "https://m.douban.com/tv/"},
+                            // Global & domestic variety shows
+                            {"show_hot", "https://m.douban.com/tv/"},
+                            {"show_foreign", "https://m.douban.com/tv/"}
                         };
-                        final String[] bodies = new String[specs.length];
+                        final String[] bodies = new String[doubanSpecs.length + 2];
                         java.util.List<java.util.concurrent.Future<?>> tasks =
-                                new ArrayList<>(specs.length);
-                        for (int i = 0; i < specs.length; i++) {
+                                new ArrayList<>(bodies.length);
+                        for (int i = 0; i < doubanSpecs.length; i++) {
                             final int idx = i;
                             tasks.add(
                                     CURATED_POOL.submit(
                                             () -> {
                                                 String url =
                                                         "https://m.douban.com/rexxar/api/v2/subject_collection/"
-                                                                + specs[idx][0]
+                                                                + doubanSpecs[idx][0]
                                                                 + "/items?start=0&count=24";
-                                                bodies[idx] = httpGet(url, specs[idx][1]);
+                                                bodies[idx] = httpGet(url, doubanSpecs[idx][1]);
                                             }));
                         }
-                        long deadlineMs = System.currentTimeMillis() + 5500L;
+                        // Bilibili PGC anime & guochuang rank as fast fallback/enrichment for Anime
+                        final int biliBangumiIdx = doubanSpecs.length;
+                        final int biliGuochuangIdx = doubanSpecs.length + 1;
+                        tasks.add(
+                                CURATED_POOL.submit(
+                                        () ->
+                                                bodies[biliBangumiIdx] =
+                                                        httpGet(
+                                                                "https://api.bilibili.com/pgc/web/rank/list?day=3&season_type=1",
+                                                                "https://www.bilibili.com/")));
+                        tasks.add(
+                                CURATED_POOL.submit(
+                                        () ->
+                                                bodies[biliGuochuangIdx] =
+                                                        httpGet(
+                                                                "https://api.bilibili.com/pgc/web/rank/list?day=3&season_type=4",
+                                                                "https://www.bilibili.com/")));
+
+                        long deadlineMs = System.currentTimeMillis() + 4200L;
                         for (java.util.concurrent.Future<?> f : tasks) {
                             long rem = Math.max(1L, deadlineMs - System.currentTimeMillis());
                             try {
@@ -240,19 +348,63 @@ final class TvCuratedHome {
                             }
                         }
                         List<Cms.Video> dramas =
-                                mergeCollectionBodies(
-                                        new String[] {bodies[0], bodies[1]}, false, 18);
+                                interleaveVideoLists(
+                                        Arrays.asList(
+                                                parseCollectionVideos(bodies[0], TAG_DRAMA),
+                                                parseCollectionVideos(bodies[1], TAG_DRAMA),
+                                                parseCollectionVideos(bodies[2], TAG_DRAMA),
+                                                parseCollectionVideos(bodies[3], TAG_DRAMA),
+                                                parseCollectionVideos(bodies[4], TAG_DRAMA)),
+                                        18);
                         List<Cms.Video> movies =
-                                mergeCollectionBodies(
-                                        new String[] {bodies[2], bodies[3]}, true, 18);
-                        if (!dramas.isEmpty() || !movies.isEmpty()) {
+                                interleaveVideoLists(
+                                        Arrays.asList(
+                                                parseCollectionVideos(bodies[5], TAG_MOVIE),
+                                                parseCollectionVideos(bodies[6], TAG_MOVIE),
+                                                parseCollectionVideos(bodies[7], TAG_MOVIE)),
+                                        18);
+                        List<Cms.Video> anime =
+                                interleaveVideoLists(
+                                        Arrays.asList(
+                                                parseCollectionVideos(bodies[8], TAG_ANIME),
+                                                parseBilibiliPgcRankJson(bodies[biliBangumiIdx]),
+                                                parseBilibiliPgcRankJson(bodies[biliGuochuangIdx])),
+                                        18);
+                        List<Cms.Video> variety =
+                                interleaveVideoLists(
+                                        Arrays.asList(
+                                                parseCollectionVideos(bodies[9], TAG_VARIETY),
+                                                parseCollectionVideos(bodies[10], TAG_VARIETY)),
+                                        18);
+
+                        if (!dramas.isEmpty()
+                                || !movies.isEmpty()
+                                || !anime.isEmpty()
+                                || !variety.isEmpty()) {
                             List<Cms.Video> finalDramas = dramas.isEmpty() ? seedDramas() : dramas;
                             List<Cms.Video> finalMovies = movies.isEmpty() ? seedMovies() : movies;
-                            Catalog fresh = buildCatalog(finalDramas, finalMovies, true, false);
+                            List<Cms.Video> finalAnime = anime.isEmpty() ? seedAnime() : anime;
+                            List<Cms.Video> finalVariety =
+                                    variety.isEmpty() ? seedVariety() : variety;
+                            Catalog fresh =
+                                    buildCatalog(
+                                            finalDramas,
+                                            finalMovies,
+                                            finalAnime,
+                                            finalVariety,
+                                            true,
+                                            false);
                             memoryCatalog = fresh;
                             memoryLoadedAtMs = System.currentTimeMillis();
-                            writeDiskCache(cacheFile, finalDramas, finalMovies, memoryLoadedAtMs);
-                            learnCuratedTitles(a, finalDramas, finalMovies);
+                            writeDiskCache(
+                                    cacheFile,
+                                    finalDramas,
+                                    finalMovies,
+                                    finalAnime,
+                                    finalVariety,
+                                    memoryLoadedAtMs);
+                            learnCuratedTitles(
+                                    a, finalDramas, finalMovies, finalAnime, finalVariety);
                             if (listener != null && !a.isFinishing() && !a.privateMode) {
                                 a.ui.post(() -> listener.onReady(fresh));
                             }
@@ -262,6 +414,64 @@ final class TvCuratedHome {
                         fetchInFlight = false;
                     }
                 });
+    }
+
+    static List<Cms.Video> interleaveVideoLists(List<List<Cms.Video>> sources, int limit) {
+        List<Cms.Video> out = new ArrayList<>();
+        if (sources == null || sources.isEmpty() || limit <= 0) return out;
+        Set<String> seen = new LinkedHashSet<>();
+        int maxLen = 0;
+        for (List<Cms.Video> list : sources) {
+            if (list != null && list.size() > maxLen) maxLen = list.size();
+        }
+        for (int idx = 0; idx < maxLen && out.size() < limit; idx++) {
+            for (List<Cms.Video> list : sources) {
+                if (list == null || idx >= list.size()) continue;
+                Cms.Video v = list.get(idx);
+                if (v == null || v.title == null) continue;
+                String key = normalizeTitleForMatch(v.title);
+                if (!key.isEmpty() && seen.add(key)) {
+                    out.add(v);
+                    if (out.size() >= limit) return out;
+                }
+            }
+        }
+        return out;
+    }
+
+    static List<Cms.Video> parseBilibiliPgcRankJson(String json) {
+        List<Cms.Video> out = new ArrayList<>();
+        if (json == null || !json.trim().startsWith("{")) return out;
+        try {
+            JSONObject root = new JSONObject(json);
+            if (root.optInt("code", -1) != 0) return out;
+            JSONObject res = root.optJSONObject("result");
+            if (res == null) res = root.optJSONObject("data");
+            JSONArray list = res != null ? res.optJSONArray("list") : null;
+            if (list == null) return out;
+            Set<String> seen = new LinkedHashSet<>();
+            for (int i = 0; i < list.length() && out.size() < 18; i++) {
+                JSONObject item = list.optJSONObject(i);
+                if (item == null) continue;
+                String title = HotTitleCatalog.cleanHotTitle(item.optString("title", ""));
+                if (title.isEmpty() || !seen.add(title)) continue;
+                Cms.Video v = new Cms.Video();
+                String sid = item.optString("season_id", "").trim();
+                v.id = sid.isEmpty() ? ("curated:bili:" + i) : ("curated:bili:" + sid);
+                v.title = title;
+                String cover = item.optString("cover", "").trim();
+                if (cover.startsWith("http://")) cover = "https://" + cover.substring(7);
+                v.poster = cover;
+                JSONObject newEp = item.optJSONObject("new_ep");
+                String indexShow = newEp != null ? newEp.optString("index_show", "").trim() : "";
+                v.remarks = !indexShow.isEmpty() ? indexShow : "热门动漫";
+                v.genre = "动画";
+                v.tag = TAG_ANIME;
+                out.add(v);
+            }
+        } catch (Throwable ignored) {
+        }
+        return out;
     }
 
     static List<Cms.Video> mergeCollectionBodies(String[] bodies, boolean isMovie, int limit) {
@@ -282,11 +492,17 @@ final class TvCuratedHome {
     }
 
     private static void learnCuratedTitles(
-            MainActivity a, List<Cms.Video> dramas, List<Cms.Video> movies) {
+            MainActivity a,
+            List<Cms.Video> dramas,
+            List<Cms.Video> movies,
+            List<Cms.Video> anime,
+            List<Cms.Video> variety) {
         if (a == null || a.privateMode) return;
         List<String> titles = new ArrayList<>();
-        for (Cms.Video v : dramas) if (v.title != null) titles.add(v.title);
-        for (Cms.Video v : movies) if (v.title != null) titles.add(v.title);
+        if (dramas != null) for (Cms.Video v : dramas) if (v.title != null) titles.add(v.title);
+        if (movies != null) for (Cms.Video v : movies) if (v.title != null) titles.add(v.title);
+        if (anime != null) for (Cms.Video v : anime) if (v.title != null) titles.add(v.title);
+        if (variety != null) for (Cms.Video v : variety) if (v.title != null) titles.add(v.title);
         if (titles.isEmpty()) return;
         a.phoneticWork.execute(
                 () -> {
@@ -320,6 +536,27 @@ final class TvCuratedHome {
     }
 
     static List<Cms.Video> parseCollectionVideos(String json, boolean isMovie) {
+        return parseCollectionVideos(json, isMovie ? TAG_MOVIE : TAG_DRAMA);
+    }
+
+    static List<Cms.Video> parseCollectionVideos(String json, String categoryTag) {
+        String safeTag =
+                (categoryTag == null || categoryTag.trim().isEmpty())
+                        ? TAG_DRAMA
+                        : categoryTag.trim();
+        boolean isMovie = TAG_MOVIE.equals(safeTag);
+        String idPrefix =
+                TAG_MOVIE.equals(safeTag)
+                        ? "m:"
+                        : TAG_ANIME.equals(safeTag)
+                                ? "a:"
+                                : TAG_VARIETY.equals(safeTag) ? "v:" : "t:";
+        String defaultRemark =
+                TAG_MOVIE.equals(safeTag)
+                        ? "热门电影"
+                        : TAG_ANIME.equals(safeTag)
+                                ? "热门动漫"
+                                : TAG_VARIETY.equals(safeTag) ? "热门综艺" : "近期热剧";
         List<Cms.Video> out = new ArrayList<>();
         if (json == null || !json.trim().startsWith("{")) return out;
         try {
@@ -336,10 +573,7 @@ final class TvCuratedHome {
 
                 Cms.Video v = new Cms.Video();
                 String id = item.optString("id", "").trim();
-                v.id =
-                        id.isEmpty()
-                                ? ("curated:" + (isMovie ? "m:" : "t:") + i)
-                                : ("curated:" + id);
+                v.id = id.isEmpty() ? ("curated:" + idPrefix + i) : ("curated:" + id);
                 v.doubanId = id.matches("^\\d{5,12}$") ? id : "";
                 v.title = title;
 
@@ -437,9 +671,9 @@ final class TvCuratedHome {
                 } else if (v.doubanScore != null && !v.doubanScore.isEmpty()) {
                     v.remarks = "豆瓣 " + v.doubanScore;
                 } else {
-                    v.remarks = isMovie ? "热门电影" : "近期热剧";
+                    v.remarks = defaultRemark;
                 }
-                v.tag = isMovie ? "电影" : "剧集";
+                v.tag = isMovie ? TAG_MOVIE : safeTag;
                 out.add(v);
             }
         } catch (Throwable ignored) {
@@ -485,21 +719,54 @@ final class TvCuratedHome {
     }
 
     static Catalog buildCatalog(List<Cms.Video> dramas, List<Cms.Video> movies, boolean live) {
-        return buildCatalog(dramas, movies, live, false);
+        return buildCatalog(
+                dramas, movies, Collections.emptyList(), Collections.emptyList(), live, false);
     }
 
     static Catalog buildCatalog(
             List<Cms.Video> dramas, List<Cms.Video> movies, boolean live, boolean stale) {
+        return buildCatalog(
+                dramas, movies, Collections.emptyList(), Collections.emptyList(), live, stale);
+    }
+
+    static Catalog buildCatalog(
+            List<Cms.Video> dramas,
+            List<Cms.Video> movies,
+            List<Cms.Video> anime,
+            List<Cms.Video> variety,
+            boolean live,
+            boolean stale) {
         List<Cms.Video> safeDramas = dramas == null ? Collections.emptyList() : dramas;
         List<Cms.Video> safeMovies = movies == null ? Collections.emptyList() : movies;
-        List<Cms.Video> hero = new ArrayList<>();
-        int maxHero = 6;
-        int di = 0, mi = 0;
-        while (hero.size() < maxHero && (di < safeDramas.size() || mi < safeMovies.size())) {
-            if (di < safeDramas.size()) hero.add(safeDramas.get(di++));
-            if (hero.size() < maxHero && mi < safeMovies.size()) hero.add(safeMovies.get(mi++));
+        List<Cms.Video> safeAnime = anime == null ? Collections.emptyList() : anime;
+        List<Cms.Video> safeVariety = variety == null ? Collections.emptyList() : variety;
+        boolean hasAllFour = !safeAnime.isEmpty() || !safeVariety.isEmpty();
+        int maxHero = hasAllFour ? 8 : 6;
+        List<List<Cms.Video>> buckets =
+                hasAllFour
+                        ? Arrays.asList(safeMovies, safeDramas, safeAnime, safeVariety)
+                        : Arrays.asList(safeDramas, safeMovies);
+        List<Cms.Video> hero = new ArrayList<>(maxHero);
+        Set<String> seenHero = new LinkedHashSet<>();
+        int[] ptr = new int[buckets.size()];
+        boolean progressed = true;
+        while (hero.size() < maxHero && progressed) {
+            progressed = false;
+            for (int b = 0; b < buckets.size() && hero.size() < maxHero; b++) {
+                List<Cms.Video> bucket = buckets.get(b);
+                while (ptr[b] < bucket.size()) {
+                    Cms.Video cand = bucket.get(ptr[b]++);
+                    if (cand == null || cand.title == null) continue;
+                    String key = normalizeTitleForMatch(cand.title);
+                    if (!key.isEmpty() && seenHero.add(key)) {
+                        hero.add(cand);
+                        progressed = true;
+                        break;
+                    }
+                }
+            }
         }
-        return new Catalog(hero, safeDramas, safeMovies, live, stale);
+        return new Catalog(hero, safeDramas, safeMovies, safeAnime, safeVariety, live, stale);
     }
 
     static boolean sameCatalogVisuals(Catalog a, Catalog b) {
@@ -507,7 +774,9 @@ final class TvCuratedHome {
         if (a == null || b == null) return false;
         return sameVideoListVisuals(a.hero, b.hero)
                 && sameVideoListVisuals(a.hotDramas, b.hotDramas)
-                && sameVideoListVisuals(a.hotMovies, b.hotMovies);
+                && sameVideoListVisuals(a.hotMovies, b.hotMovies)
+                && sameVideoListVisuals(a.hotAnime, b.hotAnime)
+                && sameVideoListVisuals(a.hotVariety, b.hotVariety);
     }
 
     private static boolean sameVideoListVisuals(List<Cms.Video> a, List<Cms.Video> b) {
@@ -659,7 +928,7 @@ final class TvCuratedHome {
             String genre,
             String score,
             String desc,
-            boolean movie) {
+            String tag) {
         Cms.Video v = new Cms.Video();
         v.id = id;
         v.title = title;
@@ -667,10 +936,28 @@ final class TvCuratedHome {
         v.area = area;
         v.genre = genre;
         v.doubanScore = score;
-        v.remarks = score != null && !score.isEmpty() ? ("豆瓣 " + score) : (movie ? "热门电影" : "近期热剧");
+        String fallbackRemark =
+                TAG_MOVIE.equals(tag)
+                        ? "热门电影"
+                        : TAG_ANIME.equals(tag)
+                                ? "热门动漫"
+                                : TAG_VARIETY.equals(tag) ? "热门综艺" : "近期热剧";
+        v.remarks = score != null && !score.isEmpty() ? ("豆瓣 " + score) : fallbackRemark;
         v.description = desc;
-        v.tag = movie ? "电影" : "剧集";
+        v.tag = tag;
         return v;
+    }
+
+    private static Cms.Video makeSeed(
+            String id,
+            String title,
+            String year,
+            String area,
+            String genre,
+            String score,
+            String desc,
+            boolean movie) {
+        return makeSeed(id, title, year, area, genre, score, desc, movie ? TAG_MOVIE : TAG_DRAMA);
     }
 
     static List<Cms.Video> seedDramas() {
@@ -803,8 +1090,98 @@ final class TvCuratedHome {
         return list;
     }
 
+    static List<Cms.Video> seedAnime() {
+        List<Cms.Video> list = new ArrayList<>();
+        list.add(
+                makeSeed(
+                        "curated:seed:a1",
+                        "葬送的芙莉莲",
+                        "2023",
+                        "日本",
+                        "动画 / 奇幻 / 冒险",
+                        "9.5",
+                        "勇者小队击败魔王之后，长生的精灵魔法使踏上重新理解时间与离别的旅程。",
+                        TAG_ANIME));
+        list.add(
+                makeSeed(
+                        "curated:seed:a2",
+                        "凡人修仙传",
+                        "2020",
+                        "中国大陆",
+                        "动画 / 奇幻 / 武侠",
+                        "9.3",
+                        "资质平庸的少年韩立步入修仙世界，凭谨慎与机智在险恶江湖步步成长。",
+                        TAG_ANIME));
+        list.add(
+                makeSeed(
+                        "curated:seed:a3",
+                        "赛博朋克：边缘行者",
+                        "2022",
+                        "日本 / 美国",
+                        "动画 / 科幻 / 动作",
+                        "9.0",
+                        "夜之城底层少年大卫在义体改造与黑帮暗潮中拼命燃烧自己的赛博传奇。",
+                        TAG_ANIME));
+        list.add(
+                makeSeed(
+                        "curated:seed:a4",
+                        "双城之战",
+                        "2021",
+                        "美国 / 法国",
+                        "动画 / 动作 / 奇幻",
+                        "9.0",
+                        "皮尔特沃夫与祖安双城裂痕加深，蔚与金克丝在宿命风暴中走向对立。",
+                        TAG_ANIME));
+        return list;
+    }
+
+    static List<Cms.Video> seedVariety() {
+        List<Cms.Video> list = new ArrayList<>();
+        list.add(
+                makeSeed(
+                        "curated:seed:v1",
+                        "现在就出发",
+                        "2024",
+                        "中国大陆",
+                        "真人秀 / 喜剧",
+                        "8.2",
+                        "老友集结出发自然秘境，在轻松搞笑的互动与游戏挑战中享受治愈旅途。",
+                        TAG_VARIETY));
+        list.add(
+                makeSeed(
+                        "curated:seed:v2",
+                        "大侦探",
+                        "2024",
+                        "中国大陆",
+                        "悬疑 / 真人秀",
+                        "8.6",
+                        "高能实景搜证与烧脑剧本推理，众玩家在反转迷案中抽丝剥茧寻找真相。",
+                        TAG_VARIETY));
+        list.add(
+                makeSeed(
+                        "curated:seed:v3",
+                        "魔鬼的计谋",
+                        "2023",
+                        "韩国",
+                        "真人秀 / 益智",
+                        "8.7",
+                        "十二位高智商参赛者同场博弈七日，在策略联盟与心理战中角逐终极胜者。",
+                        TAG_VARIETY));
+        list.add(
+                makeSeed(
+                        "curated:seed:v4",
+                        "地球娱乐室",
+                        "2023",
+                        "韩国",
+                        "真人秀 / 喜剧",
+                        "9.3",
+                        "四位活力成员奔赴异国追捕月球玉兔，全员爆笑整活停不下来。",
+                        TAG_VARIETY));
+        return list;
+    }
+
     static Catalog readDiskCache(File file, long now, boolean allowStale) {
-        if (file == null || !file.isFile() || file.length() > 1024 * 1024) return null;
+        if (file == null || !file.isFile() || file.length() > 2 * 1024 * 1024) return null;
         try (InputStream in = new FileInputStream(file);
                 ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
             byte[] buf = new byte[4096];
@@ -819,12 +1196,19 @@ final class TvCuratedHome {
             }
             List<Cms.Video> dramas = readVideosArray(obj.optJSONArray("dramas"));
             List<Cms.Video> movies = readVideosArray(obj.optJSONArray("movies"));
-            if (dramas.isEmpty() && movies.isEmpty()) return null;
+            List<Cms.Video> anime = readVideosArray(obj.optJSONArray("anime"));
+            List<Cms.Video> variety = readVideosArray(obj.optJSONArray("variety"));
+            if (dramas.isEmpty() && movies.isEmpty() && anime.isEmpty() && variety.isEmpty()) {
+                return null;
+            }
+            boolean missingNewCategories = anime.isEmpty() || variety.isEmpty();
             return buildCatalog(
                     dramas.isEmpty() ? seedDramas() : dramas,
                     movies.isEmpty() ? seedMovies() : movies,
+                    anime.isEmpty() ? seedAnime() : anime,
+                    variety.isEmpty() ? seedVariety() : variety,
                     true,
-                    expired);
+                    expired || missingNewCategories);
         } catch (Throwable ignored) {
             return null;
         }
@@ -856,13 +1240,20 @@ final class TvCuratedHome {
     }
 
     private static void writeDiskCache(
-            File file, List<Cms.Video> dramas, List<Cms.Video> movies, long savedAt) {
+            File file,
+            List<Cms.Video> dramas,
+            List<Cms.Video> movies,
+            List<Cms.Video> anime,
+            List<Cms.Video> variety,
+            long savedAt) {
         if (file == null) return;
         try {
             JSONObject obj = new JSONObject();
             obj.put("savedAt", savedAt);
             obj.put("dramas", toJsonArray(dramas));
             obj.put("movies", toJsonArray(movies));
+            obj.put("anime", toJsonArray(anime));
+            obj.put("variety", toJsonArray(variety));
             try (FileOutputStream fos = new FileOutputStream(file)) {
                 fos.write(obj.toString().getBytes(StandardCharsets.UTF_8));
             }
@@ -897,38 +1288,18 @@ final class TvCuratedHome {
     }
 
     private static String httpGet(String urlStr, String referer) {
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL(urlStr).openConnection();
-            conn.setConnectTimeout(3500);
-            conn.setReadTimeout(3500);
-            conn.setInstanceFollowRedirects(true);
-            conn.setRequestProperty(
-                    "User-Agent",
-                    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1");
-            conn.setRequestProperty("Accept", "application/json, */*");
-            conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9");
-            if (urlStr != null && urlStr.contains("douban.com")) {
-                conn.setRequestProperty("Cookie", "bid=" + SESSION_BID);
-            }
-            if (referer != null && !referer.isEmpty()) {
-                conn.setRequestProperty("Referer", referer);
-            }
-            if (conn.getResponseCode() < 200 || conn.getResponseCode() >= 300) return null;
-            try (InputStream in = conn.getInputStream();
-                    ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = in.read(buf)) != -1) {
-                    if (out.size() + n > 1024 * 1024) break;
-                    out.write(buf, 0, n);
-                }
-                return new String(out.toByteArray(), StandardCharsets.UTF_8);
-            }
-        } catch (Throwable ignored) {
-            return null;
-        } finally {
-            if (conn != null) conn.disconnect();
+        java.util.Map<String, String> headers = new java.util.LinkedHashMap<>();
+        headers.put(
+                "User-Agent",
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1");
+        headers.put("Accept", "application/json, */*");
+        headers.put("Accept-Language", "zh-CN,zh;q=0.9");
+        if (urlStr != null && urlStr.contains("douban.com")) {
+            headers.put("Cookie", "bid=" + SESSION_BID);
         }
+        if (referer != null && !referer.isEmpty()) {
+            headers.put("Referer", referer);
+        }
+        return TvArtworkHttp.getText(urlStr, headers, 2000, 2600, 1024 * 1024);
     }
 }

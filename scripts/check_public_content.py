@@ -162,6 +162,10 @@ EXPERIMENT_HOSTS = {
 # and account. Keep review scoped to the adapter rather than permitting these
 # hosts in arbitrary public files. Synthetic media URLs stay test-scoped above.
 CLOUD_SHARE_HOSTS = {
+    # Android TV's optional public episode metadata, official image host and attribution.
+    'android-tv/src/main/java/com/pilipala/marcomovie/TvEpisodeMaze.java': {'api.tvmaze.com', 'static.tvmaze.com'},
+    'android-tv/src/main/java/com/pilipala/marcomovie/SettingsScreen.java': {'www.tvmaze.com'},
+    'android-tv/tests/TvEpisodeMetadataChecks.java': {'api.tvmaze.com', 'static.tvmaze.com'},
     # Public Bilibili login, watch and short links selected in the mobile player.
     'android-mobile/src/main/java/com/pilipala/marcomovie/BiliPlayback.java': {'b23.tv', 'passport.bilibili.com', 'player.bilibili.com'},
     'android-tv/src/main/java/com/github/catvod/crawler/Spider.java': {'223.5.5.5', '1.12.12.12'},

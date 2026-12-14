@@ -152,14 +152,15 @@ final class SourceController {
                                         s,
                                         () -> {
                                             ensureProxy(a, siteCfg);
-                                            return new CspEngine(a.getApplication(), siteCfg, s);
+                                            return new CspEngine(
+                                                    a.getApplication(), siteCfg, s, requestedSite);
                                         });
                     } else if (a.prefs.getBoolean(Prefs.EXPERIMENTAL_CSP, true)
                             && !JsEngine.eligible(s)
                             && CspEngine.eligible(s)
                             && siteCfg != null) {
                         ensureProxy(a, siteCfg);
-                        raw = new CspEngine(a.getApplication(), siteCfg, s);
+                        raw = new CspEngine(a.getApplication(), siteCfg, s, requestedSite);
                     } else if (a.prefs.getBoolean(Prefs.EXPERIMENTAL_CSP, true)
                             && NativePythonEngine.eligible(s)
                             && a.prefs.getBoolean(Prefs.NATIVE_PYTHON_ENABLED, true)
@@ -215,7 +216,7 @@ final class SourceController {
                                                 a.config, a.privateMode, a.engineEpoch))) {
                             if (raw instanceof JsEngine) ((JsEngine) raw).activate();
                             a.engines.put(s.key, created);
-                            int maxRetained = isConstrainedHeap(a) ? 20 : 36;
+                            int maxRetained = isConstrainedHeap(a) ? 20 : 48;
                             evicted = collectEvictableEnginesLocked(a, maxRetained);
                             if (!evicted.isEmpty()) {
                                 final List<SourceEngine> toClose = evicted;
@@ -264,6 +265,16 @@ final class SourceController {
             if (eng != null) evicted.add(eng);
         }
         return evicted;
+    }
+
+    static boolean hasWarmEngine(MainActivity a, Cms.Site s) {
+        if (a == null || s == null || s.key == null || s.key.isEmpty()) return false;
+        synchronized (a) {
+            SourceEngine existing = a.engines.get(s.key);
+            if (existing == null || existing.isClosed()) return false;
+            return !(existing instanceof QueuedSourceEngine)
+                    || !((QueuedSourceEngine) existing).isWedged();
+        }
     }
 
     static void trimIdleSearchEngines(MainActivity a) {
@@ -644,10 +655,13 @@ final class SourceController {
                             try {
                                 timing.dispatched = SystemClock.elapsedRealtime();
                                 String raw = a.detailCache.get(key);
+                                Cms.Listing parsedListing = null;
                                 if (raw != null) {
                                     Cms.Listing memListing = Cms.listing(raw);
-                                    if (memListing.videos.isEmpty()
-                                            || !hasPlayableDetailLines(memListing.videos.get(0))) {
+                                    if (!memListing.videos.isEmpty()
+                                            && hasPlayableDetailLines(memListing.videos.get(0))) {
+                                        parsedListing = memListing;
+                                    } else {
                                         raw = null;
                                     }
                                 }
@@ -659,6 +673,7 @@ final class SourceController {
                                                 && hasPlayableDetailLines(
                                                         diskListing.videos.get(0))) {
                                             raw = disk;
+                                            parsedListing = diskListing;
                                             if (detailContext.matches(
                                                     a.config, a.privateMode, a.engineEpoch)) {
                                                 a.detailCache.put(key, disk);
@@ -694,7 +709,8 @@ final class SourceController {
                                     timing.engineReady =
                                             timing.returned = SystemClock.elapsedRealtime();
                                 if (Thread.currentThread().isInterrupted()) return;
-                                Cms.Listing listing = Cms.listing(raw);
+                                Cms.Listing listing =
+                                        parsedListing != null ? parsedListing : Cms.listing(raw);
                                 if (listing.videos.isEmpty()) throw new IOException("来源没有返回影片详情");
                                 timing.parsed = SystemClock.elapsedRealtime();
                                 Cms.Video video = listing.videos.get(0);
@@ -1199,6 +1215,9 @@ final class SourceController {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
             intent.setType("*/*");
+            if (requestCode == 41 || requestCode == 47) {
+                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            }
             a.startActivityForResult(intent, requestCode);
         } catch (Exception error) {
             a.notice(missingPickerNotice);
@@ -1874,11 +1893,27 @@ final class SourceController {
             }
             return;
         }
-        if ((request == 41 || request == 47)
-                && result == Activity.RESULT_OK
-                && data != null
-                && data.getData() != null) {
-            importLocalUri(a, data.getData(), request == 47);
+        if ((request == 41 || request == 47) && result == Activity.RESULT_OK && data != null) {
+            java.util.List<Uri> picked = new java.util.ArrayList<>();
+            android.content.ClipData clip = data.getClipData();
+            if (clip != null && clip.getItemCount() > 0) {
+                for (int i = 0; i < clip.getItemCount(); i++) {
+                    Uri u = clip.getItemAt(i).getUri();
+                    if (u != null && !picked.contains(u)) picked.add(u);
+                }
+            } else if (data.getData() != null) {
+                picked.add(data.getData());
+            }
+            if (!picked.isEmpty()) {
+                boolean preferLive = request == 47;
+                if (!a.isTvDevice()) {
+                    showLocalFileNamingSheet(a, picked, preferLive);
+                } else if (picked.size() == 1) {
+                    importLocalUri(a, picked.get(0), preferLive);
+                } else {
+                    importLocalUrisWithNames(a, picked, null, preferLive);
+                }
+            }
         }
     }
 
@@ -3121,9 +3156,149 @@ final class SourceController {
         return singleCfg;
     }
 
+    static String defaultDisplayNameForUri(MainActivity a, Uri uri, int index) {
+        String raw = "";
+        if (a != null && uri != null) {
+            try (android.database.Cursor cursor =
+                    a.getContentResolver()
+                            .query(
+                                    uri,
+                                    new String[] {android.provider.OpenableColumns.DISPLAY_NAME},
+                                    null,
+                                    null,
+                                    null)) {
+                if (cursor != null && cursor.moveToFirst()) {
+                    String n = cursor.getString(0);
+                    if (n != null && !n.trim().isEmpty()) raw = n.trim();
+                }
+            } catch (Exception ignored) {
+            }
+            if (raw.isEmpty()) {
+                String seg = uri.getLastPathSegment();
+                if (seg != null && !seg.trim().isEmpty()) {
+                    int slash = seg.lastIndexOf('/');
+                    raw = slash >= 0 ? seg.substring(slash + 1) : seg;
+                }
+            }
+        }
+        return stripFileExtension(raw, "本地订阅 " + (index + 1));
+    }
+
+    static String stripFileExtension(String fileName, String fallback) {
+        if (fileName == null) return fallback;
+        String clean = fileName.trim();
+        if (clean.isEmpty()) return fallback;
+        int dot = clean.lastIndexOf('.');
+        if (dot > 0 && dot >= clean.length() - 6) {
+            clean = clean.substring(0, dot).trim();
+        }
+        return clean.isEmpty() ? fallback : clean;
+    }
+
+    static void showLocalFileNamingSheet(
+            final MainActivity a, final java.util.List<Uri> uris, final boolean preferLive) {
+        if (a == null || a.isFinishing() || uris == null || uris.isEmpty()) return;
+        final MobileTheme.Palette p = MobileTheme.of(a);
+        final MobileBottomSheet.SheetHandle[] handleRef = new MobileBottomSheet.SheetHandle[1];
+        LinearLayout panel = a.vertical();
+        panel.setPadding(0, a.dp(2), 0, a.dp(8));
+
+        final java.util.List<android.widget.EditText> nameInputs =
+                new java.util.ArrayList<>(uris.size());
+        for (int i = 0; i < uris.size(); i++) {
+            Uri uri = uris.get(i);
+            String suggested = defaultDisplayNameForUri(a, uri, i);
+            if (uris.size() > 1) {
+                TextView idxLbl = a.text("文件 " + (i + 1) + " 名称", 12f, p.textSecondary);
+                idxLbl.setPadding(a.dp(2), i > 0 ? a.dp(10) : 0, 0, a.dp(4));
+                panel.addView(idxLbl);
+            } else {
+                TextView idxLbl = a.text("订阅源显示名称（可自由修改）", 12.5f, p.textSecondary);
+                idxLbl.setPadding(a.dp(2), 0, 0, a.dp(6));
+                panel.addView(idxLbl);
+            }
+            android.widget.EditText et = new android.widget.EditText(a);
+            et.setSingleLine(true);
+            et.setHint("输入自定义名称");
+            et.setHintTextColor(p.textTertiary);
+            et.setTextColor(p.textPrimary);
+            et.setTextSize(14f);
+            et.setText(suggested);
+            et.setSelection(suggested.length());
+            et.setPadding(a.dp(14), a.dp(11), a.dp(14), a.dp(11));
+            et.setBackground(MobileTheme.subtleBg(a, 14));
+            panel.addView(et, new LinearLayout.LayoutParams(-1, -2));
+            nameInputs.add(et);
+        }
+        a.gap(panel, 14);
+
+        TextView confirmBtn =
+                a.text(
+                        uris.size() == 1
+                                ? "确认导入"
+                                : ("确认批量导入 (" + uris.size() + " 个文件)"),
+                        14.5f,
+                        p.accentOnFill);
+        confirmBtn.setTypeface(null, android.graphics.Typeface.BOLD);
+        confirmBtn.setGravity(android.view.Gravity.CENTER);
+        confirmBtn.setBackground(a.bg(p.accent, 14));
+        MobileMotion.bindPress(confirmBtn, 0.96f);
+        confirmBtn.setOnClickListener(
+                v -> {
+                    java.util.List<String> names = new java.util.ArrayList<>(nameInputs.size());
+                    for (int i = 0; i < nameInputs.size(); i++) {
+                        String val = nameInputs.get(i).getText().toString().trim();
+                        names.add(val.isEmpty() ? defaultDisplayNameForUri(a, uris.get(i), i) : val);
+                    }
+                    if (handleRef[0] != null) handleRef[0].dismiss();
+                    if (uris.size() == 1) {
+                        importLocalUri(a, uris.get(0), preferLive, names.get(0));
+                    } else {
+                        importLocalUrisWithNames(a, uris, names, preferLive);
+                    }
+                });
+        panel.addView(confirmBtn, new LinearLayout.LayoutParams(-1, a.dp(46)));
+
+        handleRef[0] =
+                MobileBottomSheet.showHandle(
+                        a,
+                        uris.size() == 1 ? "命名并导入本地文件" : ("批量导入 " + uris.size() + " 个文件"),
+                        "所有本地文件均可自定义名称并纳入订阅列表统一管理",
+                        null,
+                        null,
+                        panel,
+                        true);
+    }
+
+    static Cms.Config withCustomScriptName(
+            Cms.Config singleCfg, String customName, String fileOrigin) throws Exception {
+        if (singleCfg == null
+                || singleCfg.sites.isEmpty()
+                || customName == null
+                || customName.trim().isEmpty()) {
+            return singleCfg;
+        }
+        org.json.JSONObject root = new org.json.JSONObject(Cms.withoutComments(singleCfg.raw));
+        org.json.JSONArray sites = root.optJSONArray("sites");
+        if (sites != null && sites.length() > 0) {
+            org.json.JSONObject first = sites.optJSONObject(0);
+            if (first != null) {
+                first.put("name", customName.trim());
+                return Cms.parseConfig(root.toString(), fileOrigin);
+            }
+        }
+        return singleCfg;
+    }
+
     static void importLocalUri(MainActivity a, Uri uri, boolean preferLive) {
+        importLocalUri(a, uri, preferLive, null);
+    }
+
+    static void importLocalUri(
+            MainActivity a, Uri uri, boolean preferLive, String explicitCustomName) {
         final long importSeq = beginConfigImport(a);
         final boolean snapshotPrivate = a.privateMode;
+        final String customName = explicitCustomName == null ? "" : explicitCustomName.trim();
         a.toast("正在读取本地文件…");
         a.worker.execute(
                 () -> {
@@ -3145,6 +3320,10 @@ final class SourceController {
                             }
                         } catch (Exception ignored) {
                         }
+                        final String resolvedCustomName =
+                                !customName.isEmpty()
+                                        ? customName
+                                        : stripFileExtension(displayName, "");
                         byte[] rawBytes;
                         try (InputStream in = a.getContentResolver().openInputStream(uri);
                                 java.io.ByteArrayOutputStream bos =
@@ -3181,7 +3360,7 @@ final class SourceController {
                                             return;
                                         }
                                         try {
-                                            applyLocalPackage(a, pkg);
+                                            applyLocalPackage(a, pkg, resolvedCustomName);
                                         } catch (Exception ex) {
                                             a.toast("保存本地包配置失败：" + a.message(ex));
                                         }
@@ -3210,7 +3389,11 @@ final class SourceController {
                                                 liveDir, "custom_live.txt", text.getBytes("UTF-8"));
                                 final String liveUrl = Cms.fileUri(liveFile);
                                 final int count = cat.channelCount();
-                                final String liveName = displayName + " (" + count + "台)";
+                                final String baseLiveName =
+                                        !resolvedCustomName.isEmpty()
+                                                ? resolvedCustomName
+                                                : displayName;
+                                final String liveName = baseLiveName + " (" + count + "台)";
                                 a.ui.post(
                                         () -> {
                                             if (!canCommitConfigImport(
@@ -3233,9 +3416,6 @@ final class SourceController {
                                 || Cms.looksLikeJsSpider(text, displayName)
                                 || Cms.looksLikePySpider(text, displayName)) {
                             java.io.File filesDir = a.getFilesDir();
-                            // Re-verify ownership AFTER getFilesDir()/storage access and write into
-                            // an immutable content-addressed path isolated by space so an older
-                            // same-named import can never overwrite a newer selection's file.
                             if (!canCommitConfigImport(a, snapshotPrivate, importSeq)) {
                                 return;
                             }
@@ -3261,8 +3441,13 @@ final class SourceController {
                             String stableKey =
                                     stableLocalScriptSiteKey(
                                             keyPrefix, uri, snapshotPrivate, fileOrigin);
-                            final Cms.Config singleCfg =
+                            Cms.Config keyedCfg =
                                     withStableScriptKey(parsedSingle, stableKey, fileOrigin);
+                            final Cms.Config singleCfg =
+                                    !resolvedCustomName.isEmpty()
+                                            ? withCustomScriptName(
+                                                    keyedCfg, resolvedCustomName, fileOrigin)
+                                            : keyedCfg;
                             a.ui.post(
                                     () -> {
                                         if (!canCommitConfigImport(a, snapshotPrivate, importSeq)) {
@@ -3298,13 +3483,18 @@ final class SourceController {
                                             return;
                                         }
                                         try {
-                                            saveConfig(a, parsed, finalOrigin);
+                                            saveConfig(
+                                                    a,
+                                                    parsed,
+                                                    finalOrigin,
+                                                    null,
+                                                    resolvedCustomName,
+                                                    null);
                                         } catch (Exception ex) {
                                             a.toast("保存配置失败：" + a.message(ex));
                                         }
                                     });
                         } catch (Exception configErr) {
-                            // Fallback: check if the JSON/text file is actually a live channel list
                             try {
                                 LiveCatalog.Catalog cat = LiveCatalog.parse(text, "", null);
                                 java.io.File filesDir = a.getFilesDir();
@@ -3322,6 +3512,10 @@ final class SourceController {
                                                 liveDir, "custom_live.txt", text.getBytes("UTF-8"));
                                 final String liveUrl = Cms.fileUri(liveFile);
                                 final int count = cat.channelCount();
+                                final String baseLive =
+                                        !resolvedCustomName.isEmpty()
+                                                ? resolvedCustomName
+                                                : "本地直播";
                                 a.ui.post(
                                         () -> {
                                             if (!canCommitConfigImport(
@@ -3329,7 +3523,7 @@ final class SourceController {
                                                 return;
                                             }
                                             upsertCustomLiveSource(
-                                                    a, "本地直播 (" + count + "台)", liveUrl);
+                                                    a, baseLive + " (" + count + "台)", liveUrl);
                                             a.toast("已识别并添加直播源（共 " + count + " 个频道）");
                                             if (!a.isTvDevice()) MobileShell.show(a);
                                             else a.refresh();
@@ -3350,14 +3544,269 @@ final class SourceController {
                 });
     }
 
+    /** Batch-imports multiple locally picked subscription/script/live files with custom names. */
+    static void importLocalUrisWithNames(
+            final MainActivity a,
+            final java.util.List<Uri> uris,
+            final java.util.List<String> customNames,
+            final boolean preferLive) {
+        if (a == null || uris == null || uris.isEmpty()) return;
+        final long importSeq = beginConfigImport(a);
+        final boolean snapshotPrivate = a.privateMode;
+        a.toast("正在批量导入 " + uris.size() + " 个本地文件…");
+        a.worker.execute(
+                () -> {
+                    ConfigLibrary library =
+                            a.configStore != null
+                                    ? new ConfigLibrary(a.configStore.directory)
+                                    : null;
+                    int vodCount = 0;
+                    int liveCount = 0;
+                    int failCount = 0;
+                    Cms.Config lastVodConfig = null;
+                    String lastVodOrigin = "";
+                    String lastVodName = "";
+                    java.util.List<String[]> liveAdditions = new java.util.ArrayList<>();
+                    java.io.File filesDir = a.getFilesDir();
+
+                    for (int i = 0; i < uris.size(); i++) {
+                        if (!canCommitConfigImport(a, snapshotPrivate, importSeq)) return;
+                        Uri uri = uris.get(i);
+                        String displayName = defaultDisplayNameForUri(a, uri, i);
+                        String rawFileName = displayName;
+                        try (android.database.Cursor cursor =
+                                a.getContentResolver()
+                                        .query(
+                                                uri,
+                                                new String[] {
+                                                    android.provider.OpenableColumns.DISPLAY_NAME
+                                                },
+                                                null,
+                                                null,
+                                                null)) {
+                            if (cursor != null && cursor.moveToFirst()) {
+                                String n = cursor.getString(0);
+                                if (n != null && !n.trim().isEmpty()) rawFileName = n.trim();
+                            }
+                        } catch (Exception ignored) {
+                        }
+                        String chosenName =
+                                (customNames != null
+                                                && i < customNames.size()
+                                                && customNames.get(i) != null
+                                                && !customNames.get(i).trim().isEmpty())
+                                        ? customNames.get(i).trim()
+                                        : stripFileExtension(rawFileName, displayName);
+                        try {
+                            byte[] rawBytes;
+                            try (InputStream in = a.getContentResolver().openInputStream(uri);
+                                    java.io.ByteArrayOutputStream bos =
+                                            new java.io.ByteArrayOutputStream()) {
+                                byte[] buf = new byte[8192];
+                                int n;
+                                while ((n = in.read(buf)) != -1) {
+                                    if (bos.size() + n > 28 * 1024 * 1024) {
+                                        throw new IOException("超过 28 MB 限制");
+                                    }
+                                    bos.write(buf, 0, n);
+                                }
+                                rawBytes = bos.toByteArray();
+                            }
+                            String lower = rawFileName.toLowerCase(java.util.Locale.ROOT);
+                            boolean isZip =
+                                    lower.endsWith(".zip")
+                                            || (rawBytes.length >= 4
+                                                    && (rawBytes[0] & 0xff) == 0x50
+                                                    && (rawBytes[1] & 0xff) == 0x4b
+                                                    && (rawBytes[2] & 0xff) == 0x03
+                                                    && (rawBytes[3] & 0xff) == 0x04);
+                            if (isZip && !lower.endsWith(".jar")) {
+                                LocalSourcePackage pkg =
+                                        LocalSourcePackage.open(filesDir, rawBytes);
+                                if (pkg.liveChannels > 0) {
+                                    liveAdditions.add(
+                                            new String[] {
+                                                chosenName + " (" + pkg.liveChannels + "台)",
+                                                pkg.origin
+                                            });
+                                    liveCount++;
+                                } else if (pkg.config != null) {
+                                    if (library != null) {
+                                        library.remember(
+                                                pkg.config.raw, pkg.origin, chosenName, "");
+                                    }
+                                    lastVodConfig = pkg.config;
+                                    lastVodOrigin = pkg.origin;
+                                    lastVodName = chosenName;
+                                    vodCount++;
+                                }
+                                continue;
+                            }
+                            String text = Cms.document(rawBytes);
+                            boolean tryLiveFirst =
+                                    preferLive
+                                            || lower.endsWith(".m3u")
+                                            || lower.endsWith(".m3u8")
+                                            || lower.endsWith(".txt");
+                            if (tryLiveFirst) {
+                                try {
+                                    LiveCatalog.Catalog cat = LiveCatalog.parse(text, "", null);
+                                    java.io.File liveDir =
+                                            new java.io.File(
+                                                    filesDir,
+                                                    snapshotPrivate
+                                                            ? "local_live_private"
+                                                            : "local_live");
+                                    java.io.File liveFile =
+                                            writeContentAddressedLocalFile(
+                                                    liveDir,
+                                                    rawFileName.isEmpty()
+                                                            ? "custom_live.txt"
+                                                            : rawFileName,
+                                                    text.getBytes("UTF-8"));
+                                    liveAdditions.add(
+                                            new String[] {
+                                                chosenName + " (" + cat.channelCount() + "台)",
+                                                Cms.fileUri(liveFile)
+                                            });
+                                    liveCount++;
+                                    continue;
+                                } catch (Exception liveErr) {
+                                    if (preferLive) throw liveErr;
+                                }
+                            }
+                            if (lower.endsWith(".js")
+                                    || lower.endsWith(".mjs")
+                                    || lower.endsWith(".py")
+                                    || Cms.looksLikeJsSpider(text, rawFileName)
+                                    || Cms.looksLikePySpider(text, rawFileName)) {
+                                java.io.File spiderDir =
+                                        new java.io.File(
+                                                filesDir,
+                                                snapshotPrivate
+                                                        ? "local_spiders_private"
+                                                        : "local_spiders");
+                                java.io.File savedFile =
+                                        writeContentAddressedLocalFile(
+                                                spiderDir, rawFileName, text.getBytes("UTF-8"));
+                                String fileOrigin = Cms.fileUri(savedFile);
+                                Cms.Config parsedSingle = Cms.parseConfig(text, fileOrigin);
+                                String keyPrefix =
+                                        (lower.endsWith(".py")
+                                                        || Cms.looksLikePySpider(text, rawFileName))
+                                                ? "py"
+                                                : "js";
+                                String stableKey =
+                                        stableLocalScriptSiteKey(
+                                                keyPrefix, uri, snapshotPrivate, fileOrigin);
+                                Cms.Config singleCfg =
+                                        withCustomScriptName(
+                                                withStableScriptKey(
+                                                        parsedSingle, stableKey, fileOrigin),
+                                                chosenName,
+                                                fileOrigin);
+                                if (library != null) {
+                                    library.remember(singleCfg.raw, fileOrigin, chosenName, "");
+                                }
+                                lastVodConfig = singleCfg;
+                                lastVodOrigin = fileOrigin;
+                                lastVodName = chosenName;
+                                vodCount++;
+                                continue;
+                            }
+                            String finalOrigin =
+                                    Cms.localImportOrigin(uri.getScheme(), uri.toString());
+                            try {
+                                Cms.Config parsed =
+                                        Cms.parseConfig(
+                                                text, finalOrigin.isEmpty() ? null : finalOrigin);
+                                if (library != null) {
+                                    library.remember(parsed.raw, finalOrigin, chosenName, "");
+                                }
+                                lastVodConfig = parsed;
+                                lastVodOrigin = finalOrigin;
+                                lastVodName = chosenName;
+                                vodCount++;
+                            } catch (Exception cfgErr) {
+                                LiveCatalog.Catalog cat = LiveCatalog.parse(text, "", null);
+                                java.io.File liveDir =
+                                        new java.io.File(
+                                                filesDir,
+                                                snapshotPrivate
+                                                        ? "local_live_private"
+                                                        : "local_live");
+                                java.io.File liveFile =
+                                        writeContentAddressedLocalFile(
+                                                liveDir, "custom_live.txt", text.getBytes("UTF-8"));
+                                liveAdditions.add(
+                                        new String[] {
+                                            chosenName + " (" + cat.channelCount() + "台)",
+                                            Cms.fileUri(liveFile)
+                                        });
+                                liveCount++;
+                            }
+                        } catch (Exception ex) {
+                            failCount++;
+                            AppLog.w("SourceController", "Batch import failed for " + uri, ex);
+                        }
+                    }
+
+                    final Cms.Config finalVod = lastVodConfig;
+                    final String finalVodOrigin = lastVodOrigin;
+                    final String finalVodName = lastVodName;
+                    final int fVod = vodCount;
+                    final int fLive = liveCount;
+                    final int fFail = failCount;
+                    a.ui.post(
+                            () -> {
+                                if (!canCommitConfigImport(a, snapshotPrivate, importSeq)) return;
+                                for (String[] pair : liveAdditions) {
+                                    upsertCustomLiveSource(a, pair[0], pair[1]);
+                                }
+                                String summary =
+                                        "批量导入完成："
+                                                + fVod
+                                                + " 个点播源"
+                                                + (fLive > 0 ? ("、" + fLive + " 个直播源") : "")
+                                                + (fFail > 0 ? ("（" + fFail + " 个失败）") : "");
+                                if (finalVod != null) {
+                                    try {
+                                        saveConfig(
+                                                a,
+                                                finalVod,
+                                                finalVodOrigin,
+                                                null,
+                                                finalVodName,
+                                                () -> a.toast(summary));
+                                    } catch (Exception ex) {
+                                        a.toast("保存批量配置失败：" + a.message(ex));
+                                    }
+                                } else {
+                                    a.toast(summary);
+                                    if (fLive > 0) {
+                                        if (!a.isTvDevice()) MobileShell.show(a);
+                                        else a.refresh();
+                                    }
+                                }
+                            });
+                });
+    }
+
     static void applyLocalPackage(MainActivity a, LocalSourcePackage pkg) throws Exception {
+        applyLocalPackage(a, pkg, null);
+    }
+
+    static void applyLocalPackage(MainActivity a, LocalSourcePackage pkg, String customName)
+            throws Exception {
+        String cleanName = customName == null ? "" : customName.trim();
         if (pkg.liveChannels > 0) {
-            upsertCustomLiveSource(a, "本地包直播 (" + pkg.liveChannels + "台)", pkg.origin);
+            String title = cleanName.isEmpty() ? "本地包直播" : cleanName;
+            upsertCustomLiveSource(a, title + " (" + pkg.liveChannels + "台)", pkg.origin);
             a.toast("本地播放列表导入成功（共 " + pkg.liveChannels + " 个频道）");
             if (!a.isTvDevice()) MobileShell.show(a);
             else a.refresh();
         } else {
-            saveConfig(a, pkg.config, pkg.origin);
+            saveConfig(a, pkg.config, pkg.origin, null, cleanName, null);
         }
     }
 
@@ -3435,6 +3884,17 @@ final class SourceController {
             String explicitSelectedSite,
             final Runnable onCommitted)
             throws Exception {
+        saveConfig(a, c, origin, explicitSelectedSite, null, onCommitted);
+    }
+
+    static void saveConfig(
+            final MainActivity a,
+            Cms.Config c,
+            String origin,
+            String explicitSelectedSite,
+            String explicitCustomName,
+            final Runnable onCommitted)
+            throws Exception {
         a.configImportSeq.incrementAndGet();
         if (!c.warehouse.isEmpty()) origin = c.warehouse;
         else if (!c.origin.isEmpty()) origin = c.origin;
@@ -3443,33 +3903,58 @@ final class SourceController {
                 a.configStore != null ? new ConfigLibrary(a.configStore.directory) : null;
         String selected = a.prefs.getString(Prefs.SELECTED_SITE, "");
         final boolean isLocalFile = ConfigLibrary.isLocalFileOrigin(origin);
-        final boolean recordInLibrary = library != null && (a.isTvDevice() || !isLocalFile);
+        final boolean recordInLibrary = library != null;
         final Cms.Config previousConfig = a.config;
         final String previousOrigin = a.configOrigin;
         final String previousSelected = selected;
         final boolean snapshotPrivate = a.privateMode;
-        if (explicitSelectedSite != null && !explicitSelectedSite.isEmpty()) {
-            selected = explicitSelectedSite;
-        } else if (recordInLibrary) {
+        String existingLibraryName = "";
+        String existingPrevName = "";
+        if (recordInLibrary) {
             try {
                 String id = ConfigLibrary.identity(origin, c.raw);
                 String previousId =
                         a.config == null
                                 ? ""
                                 : ConfigLibrary.identity(a.configOrigin, a.config.raw);
-                if (!id.equals(previousId)) {
-                    selected = "";
-                    for (ConfigLibrary.Entry entry : library.entries()) {
-                        if (id.equals(entry.id)) selected = entry.selected;
+                if (explicitSelectedSite == null || explicitSelectedSite.isEmpty()) {
+                    if (!id.equals(previousId)) {
+                        selected = "";
+                    }
+                }
+                for (ConfigLibrary.Entry entry : library.entries()) {
+                    if (id.equals(entry.id)) {
+                        if (explicitSelectedSite == null
+                                || explicitSelectedSite.isEmpty()) {
+                            if (!id.equals(previousId)) selected = entry.selected;
+                        }
+                        if (entry.name != null && !entry.name.trim().isEmpty()) {
+                            existingLibraryName = entry.name.trim();
+                        }
+                    }
+                    if (!previousId.isEmpty()
+                            && previousId.equals(entry.id)
+                            && entry.name != null
+                            && !entry.name.trim().isEmpty()) {
+                        existingPrevName = entry.name.trim();
                     }
                 }
             } catch (Exception e) {
                 if (a.isTvDevice()) throw e;
             }
         }
+        if (explicitSelectedSite != null && !explicitSelectedSite.isEmpty()) {
+            selected = explicitSelectedSite;
+        }
         final String rawConfig = c.raw;
         final String targetOrigin = origin;
-        final String rememberedName = configName(c);
+        String cleanExplicitName = explicitCustomName == null ? "" : explicitCustomName.trim();
+        final String rememberedName =
+                !cleanExplicitName.isEmpty()
+                        ? cleanExplicitName
+                        : (!existingLibraryName.isEmpty() ? existingLibraryName : configName(c));
+        final String previousRememberedName =
+                !existingPrevName.isEmpty() ? existingPrevName : configName(previousConfig);
         final String rememberedSelected = selected;
         EmbyEngine.reattachSavedLibraries(a, c);
         SourcePicker.applyEdits(a, c, targetOrigin);
@@ -3522,7 +4007,7 @@ final class SourceController {
                                     library.remember(
                                             previousConfig.raw,
                                             previousOrigin,
-                                            configName(previousConfig),
+                                            previousRememberedName,
                                             previousSelected);
                                 }
                                 library.remember(

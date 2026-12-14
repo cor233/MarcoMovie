@@ -48,6 +48,21 @@ final class MobilePlayerOverlay {
     static final int MIN_OFFSET_Y_DP = -1000;
     static final int MAX_OFFSET_Y_DP = 1000;
 
+    static final int WATERMARK_MODE_OFF = 0;
+    static final int WATERMARK_MODE_ALWAYS = 1;
+    static final int WATERMARK_MODE_FADE = 2;
+
+    static final int WATERMARK_POS_TOP_LEFT = 0;
+    static final int WATERMARK_POS_BOTTOM_LEFT = 1;
+    static final int WATERMARK_POS_BOTTOM_RIGHT = 2;
+
+    static final int WATERMARK_SCALE_MIN = 50;
+    static final int WATERMARK_SCALE_MAX = 180;
+    static final int WATERMARK_SCALE_DEFAULT = 100;
+    static final long WATERMARK_FADE_DELAY_MS = 5000L;
+    static final float WATERMARK_ALPHA_ALWAYS = 0.48f;
+    static final float WATERMARK_ALPHA_FADE = 0.56f;
+
     static final class CornerPlacement {
         final int leftPx;
         final int topPx;
@@ -67,6 +82,10 @@ final class MobilePlayerOverlay {
     private final TextView hudClockSep;
     private final TextView hudClockText;
     private final MiniProgressView miniBar;
+    private final MobileArtisticTitleView watermarkView;
+    private final Cms.Site activeSite;
+    private final Cms.Video activeVideo;
+    private final Cms.Episode activeEpisode;
     private View letterboxGlow;
     private FrameLayout dragOverlayLayer;
     private LinearLayout dragBanner;
@@ -74,6 +93,9 @@ final class MobilePlayerOverlay {
     private boolean closed;
     private boolean hudCapsuleShown;
     private boolean miniBarShown;
+    private boolean watermarkShown;
+    private boolean watermarkFadeExpired;
+    private boolean lastControlsVisibleForWatermark;
     private boolean adjustingPosition;
     private long lastRxBytes = -1;
     private long lastRxTimeMs = 0;
@@ -81,14 +103,32 @@ final class MobilePlayerOverlay {
     private long episodeToken = 1L;
     private final IntroSkipEvaluator skipEvaluator = new IntroSkipEvaluator();
     private final SimpleDateFormat clockFmt = new SimpleDateFormat("HH:mm", Locale.US);
+    private final Runnable watermarkFadeTask =
+            new Runnable() {
+                @Override
+                public void run() {
+                    if (closed || a.isFinishing()) return;
+                    watermarkFadeExpired = true;
+                    updateWatermarkVisibility(true);
+                }
+            };
     private final View.OnLayoutChangeListener containerLayoutListener =
             (v, l, t, r, b, ol, ot, or, ob) -> {
-                if (!closed) updateCapsuleSafeMargins();
+                if (!closed) {
+                    updateCapsuleSafeMargins();
+                    updateWatermarkLayoutAndMargins();
+                }
             };
     private final View.OnLayoutChangeListener capsuleLayoutListener =
             (v, l, t, r, b, ol, ot, or, ob) -> {
                 if (!closed && (r - l != or - ol || b - t != ob - ot)) {
                     updateCapsuleSafeMargins();
+                }
+            };
+    private final View.OnLayoutChangeListener watermarkLayoutListener =
+            (v, l, t, r, b, ol, ot, or, ob) -> {
+                if (!closed && (r - l != or - ol || b - t != ob - ot)) {
+                    updateWatermarkLayoutAndMargins();
                 }
             };
 
@@ -137,10 +177,149 @@ final class MobilePlayerOverlay {
             boolean locked,
             boolean customPosition,
             boolean adjustingPosition) {
+        return shouldShowCornerHud(
+                controlsVisible, cornerMask, locked, customPosition, adjustingPosition, false);
+    }
+
+    static boolean shouldShowCornerHud(
+            boolean controlsVisible,
+            int cornerMask,
+            boolean locked,
+            boolean customPosition,
+            boolean adjustingPosition,
+            boolean followControlsHide) {
         if (adjustingPosition) return true;
         if (locked || (cornerMask & REAL_CORNER_HUD_MASK) == 0) return false;
+        if (followControlsHide) {
+            // When follow-controls-hide is enabled (Issue #243), hiding controls hides ALL status
+            // telemetry; while controls are visible, default position renders inside PlayerChrome
+            // top bar while custom-dragged position renders via hudCapsule.
+            return controlsVisible && customPosition;
+        }
         if (customPosition) return true;
         return !controlsVisible;
+    }
+
+    static int toggleCornerHudMasterMask(int currentMask, int savedMask, boolean enable) {
+        if (!enable) return 0;
+        int restored = savedMask & REAL_CORNER_HUD_MASK;
+        if (restored != 0) return restored;
+        int current = currentMask & REAL_CORNER_HUD_MASK;
+        if (current != 0) return current;
+        return Prefs.HUD_CLOCK | Prefs.HUD_BATTERY | Prefs.HUD_NET_SPEED;
+    }
+
+    static int clampWatermarkMode(int raw) {
+        return Prefs.clampWatermarkMode(raw);
+    }
+
+    static int clampWatermarkPos(int raw) {
+        return Prefs.clampWatermarkPos(raw);
+    }
+
+    static int clampWatermarkScale(int raw) {
+        return Prefs.clampWatermarkScale(raw);
+    }
+
+    static String watermarkModeLabel(int mode) {
+        switch (clampWatermarkMode(mode)) {
+            case WATERMARK_MODE_ALWAYS:
+                return "常显";
+            case WATERMARK_MODE_FADE:
+                return "渐隐";
+            case WATERMARK_MODE_OFF:
+            default:
+                return "不显";
+        }
+    }
+
+    static String watermarkPosLabel(int pos) {
+        switch (clampWatermarkPos(pos)) {
+            case WATERMARK_POS_BOTTOM_LEFT:
+                return "左下角";
+            case WATERMARK_POS_BOTTOM_RIGHT:
+                return "右下角";
+            case WATERMARK_POS_TOP_LEFT:
+            default:
+                return "左上角";
+        }
+    }
+
+    static String describeWatermarkSummary(int mode, int pos, int scalePercent) {
+        int m = clampWatermarkMode(mode);
+        if (m == WATERMARK_MODE_OFF) return "不显";
+        return watermarkModeLabel(m)
+                + " · "
+                + watermarkPosLabel(pos)
+                + " · "
+                + clampWatermarkScale(scalePercent)
+                + "%";
+    }
+
+    static int[] computeWatermarkBoxPx(int scalePercent, float density) {
+        float d = density > 0f ? density : 1f;
+        float ratio = clampWatermarkScale(scalePercent) / 100f;
+        int w = Math.max(48, Math.round(144f * ratio * d));
+        int h = Math.max(20, Math.round(44f * ratio * d));
+        return new int[] {w, h};
+    }
+
+    static CornerPlacement computeWatermarkPlacement(
+            int containerW,
+            int containerH,
+            int viewW,
+            int viewH,
+            int safeLeft,
+            int safeTop,
+            int safeRight,
+            int safeBottom,
+            int pos,
+            int padHPx,
+            int padVPx,
+            int bottomClearancePx) {
+        int cW = Math.max(1, containerW);
+        int cH = Math.max(1, containerH);
+        int w = Math.max(0, Math.min(cW, viewW));
+        int h = Math.max(0, Math.min(cH, viewH));
+        int sLeft = Math.max(0, safeLeft);
+        int sTop = Math.max(0, safeTop);
+        int sRight = Math.max(0, safeRight);
+        int sBottom = Math.max(0, safeBottom);
+        int maxLeft = Math.max(0, cW - w);
+        int maxTop = Math.max(0, cH - h);
+
+        int baseLeft;
+        int baseTop;
+        switch (clampWatermarkPos(pos)) {
+            case WATERMARK_POS_BOTTOM_LEFT:
+                baseLeft = sLeft + padHPx;
+                baseTop = cH - sBottom - padVPx - Math.max(0, bottomClearancePx) - h;
+                break;
+            case WATERMARK_POS_BOTTOM_RIGHT:
+                baseLeft = cW - sRight - padHPx - w;
+                baseTop = cH - sBottom - padVPx - Math.max(0, bottomClearancePx) - h;
+                break;
+            case WATERMARK_POS_TOP_LEFT:
+            default:
+                baseLeft = sLeft + padHPx;
+                baseTop = sTop + padVPx;
+                break;
+        }
+        return new CornerPlacement(
+                Math.max(0, Math.min(maxLeft, baseLeft)), Math.max(0, Math.min(maxTop, baseTop)));
+    }
+
+    static boolean shouldWatermarkRender(
+            int mode,
+            boolean miniMode,
+            boolean tabletopActive,
+            boolean controlsVisible,
+            boolean fadeExpired) {
+        int m = clampWatermarkMode(mode);
+        if (m == WATERMARK_MODE_OFF || miniMode || tabletopActive) return false;
+        if (controlsVisible) return false;
+        if (m == WATERMARK_MODE_FADE) return !fadeExpired;
+        return true;
     }
 
     static String anchorLabel(int anchor) {
@@ -353,6 +532,10 @@ final class MobilePlayerOverlay {
 
     MobilePlayerOverlay(MainActivity activity, Cms.Site site, Cms.Video video, Cms.Episode ep) {
         this.a = activity;
+        this.activeSite = site;
+        this.activeVideo = video;
+        this.activeEpisode = ep;
+        this.lastControlsVisibleForWatermark = activity.controlsVisible;
 
         // 1. Optional letterbox ambient glow behind VideoOutput
         if (a.mobilePrefs().getBoolean(Prefs.LETTERBOX_BLUR, false) && a.playbackLayer != null) {
@@ -432,9 +615,24 @@ final class MobilePlayerOverlay {
             a.playbackLayer.addView(miniBar, miniLp);
         }
 
+        // 3b. Persistent Transparent Artistic Title / ClearLogo Watermark
+        watermarkView = new MobileArtisticTitleView(a);
+        watermarkView.setTag("mobile-artistic-watermark");
+        watermarkView.setClickable(false);
+        watermarkView.setFocusable(false);
+        watermarkView.setVisibility(View.GONE);
+        FrameLayout.LayoutParams wmLp =
+                new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.LEFT);
+        if (a.playbackLayer != null) {
+            a.playbackLayer.addView(watermarkView, wmLp);
+        }
+        watermarkView.addOnLayoutChangeListener(watermarkLayoutListener);
+        bindWatermarkWork();
+        applyWatermarkPrefsNow();
+
         // 4. Community Intro / Credits Skip via TMDB + TheIntroDB v4 (independent of mini-bar)
-        int manualIntro = Prefs.clampSkipSeconds(a.prefs.getInt(Prefs.SKIP_INTRO, 0));
-        int manualOutro = Prefs.clampSkipSeconds(a.prefs.getInt(Prefs.SKIP_OUTRO, 0));
+        int manualIntro = PlaybackControls.getVideoIntro(a, site, video);
+        int manualOutro = PlaybackControls.getVideoOutro(a, site, video);
         final long epTok = ++episodeToken;
         // Fullscreen PlaybackControls already handles manual SKIP_INTRO / SKIP_OUTRO; pass
         // positive sentinel values only when manual skip is configured so community intro/credits
@@ -553,7 +751,7 @@ final class MobilePlayerOverlay {
                 a, a.mobilePrefs());
     }
 
-    /** Immediately synchronizes idle capsule and mini progress bar when HUD visibility toggles. */
+    /** Immediately synchronizes idle capsule, artistic watermark and mini progress bar when HUD visibility toggles. */
     void syncControlsVisibility() {
         if (closed || a.isFinishing()) return;
         int mask = a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD, 7);
@@ -564,6 +762,13 @@ final class MobilePlayerOverlay {
             a.playerChrome.updateMobileTopStatus(nowClock, bat, charging, lastSampledNetSpeed);
         }
         renderIdleCornerCapsule(mask, lastSampledNetSpeed, bat, charging, nowClock);
+        boolean prevControls = lastControlsVisibleForWatermark;
+        lastControlsVisibleForWatermark = a.controlsVisible;
+        if (prevControls && !a.controlsVisible) {
+            // Controls just hid: restart fade window when in 渐隐 mode.
+            restartWatermarkFadeTimerIfNeeded();
+        }
+        updateWatermarkVisibility(true);
         if (a.controlsVisible || a.miniMode) {
             setMiniBarVisible(false);
         } else if (!a.isLive() && a.prepared && a.player != null && isSlimBarEnabled()) {
@@ -577,6 +782,280 @@ final class MobilePlayerOverlay {
             }
         } else {
             setMiniBarVisible(false);
+        }
+    }
+
+    void applyWatermarkPrefsNow() {
+        if (closed || a.isFinishing()) return;
+        int mode =
+                clampWatermarkMode(
+                        a.mobilePrefs()
+                                .getInt(
+                                        Prefs.PLAYER_ARTISTIC_WATERMARK_MODE,
+                                        WATERMARK_MODE_ALWAYS));
+        int pos =
+                clampWatermarkPos(
+                        a.mobilePrefs()
+                                .getInt(
+                                        Prefs.PLAYER_ARTISTIC_WATERMARK_POS,
+                                        WATERMARK_POS_TOP_LEFT));
+        int scale =
+                clampWatermarkScale(
+                        a.mobilePrefs()
+                                .getInt(
+                                        Prefs.PLAYER_ARTISTIC_WATERMARK_SCALE,
+                                        WATERMARK_SCALE_DEFAULT));
+        float density = Math.max(1f, a.getResources().getDisplayMetrics().density);
+        int[] box = computeWatermarkBoxPx(scale, density);
+        boolean alignRight = pos == WATERMARK_POS_BOTTOM_RIGHT;
+        boolean alignTop = pos == WATERMARK_POS_TOP_LEFT;
+        watermarkView.configureWatermarkLayout(
+                box[0], box[1], alignRight, alignTop, scale / 100f, MobileMotion.isReduced(a));
+        a.ui.removeCallbacks(watermarkFadeTask);
+        if (mode == WATERMARK_MODE_FADE) {
+            watermarkFadeExpired = false;
+            a.ui.postDelayed(watermarkFadeTask, WATERMARK_FADE_DELAY_MS);
+        } else {
+            watermarkFadeExpired = false;
+        }
+        updateWatermarkLayoutAndMargins();
+        updateWatermarkVisibility(false);
+    }
+
+    private void restartWatermarkFadeTimerIfNeeded() {
+        int mode =
+                clampWatermarkMode(
+                        a.mobilePrefs()
+                                .getInt(
+                                        Prefs.PLAYER_ARTISTIC_WATERMARK_MODE,
+                                        WATERMARK_MODE_ALWAYS));
+        a.ui.removeCallbacks(watermarkFadeTask);
+        if (mode == WATERMARK_MODE_FADE) {
+            watermarkFadeExpired = false;
+            a.ui.postDelayed(watermarkFadeTask, WATERMARK_FADE_DELAY_MS);
+        }
+    }
+
+    private void bindWatermarkWork() {
+        String rawTitle =
+                activeVideo == null || activeVideo.title == null ? "" : activeVideo.title.trim();
+        if (rawTitle.isEmpty()) {
+            watermarkView.showFallbackNow("", "");
+            return;
+        }
+        String siteKey = activeSite == null || activeSite.key == null ? "" : activeSite.key;
+        boolean isLive = "live".equals(siteKey);
+        String genreHint =
+                ((activeVideo.genre == null ? "" : activeVideo.genre)
+                                + " "
+                                + (activeVideo.remarks == null ? "" : activeVideo.remarks))
+                        .trim();
+        if (isLive) {
+            watermarkView.showFallbackNow(rawTitle, genreHint);
+            return;
+        }
+        int handedTmdbId =
+                activeEpisode != null && activeEpisode.media != null
+                        ? activeEpisode.media.optInt("_tmdbId", 0)
+                        : 0;
+        String mediaType = "";
+        if (handedTmdbId > 0 && activeEpisode != null && activeEpisode.media != null) {
+            mediaType = activeEpisode.media.optBoolean("_isTv", true) ? "tv" : "movie";
+        } else if (activeVideo.lines != null && !activeVideo.lines.isEmpty()) {
+            int maxEps = 0;
+            for (Cms.Line l : activeVideo.lines) {
+                if (l != null && l.episodes != null) maxEps = Math.max(maxEps, l.episodes.size());
+            }
+            mediaType = maxEps > 1 ? "tv" : "movie";
+        }
+        String preferredLang = a.mobilePrefs().getString(Prefs.TMDB_LANGUAGE, "zh-CN");
+        int scale =
+                clampWatermarkScale(
+                        a.mobilePrefs()
+                                .getInt(
+                                        Prefs.PLAYER_ARTISTIC_WATERMARK_SCALE,
+                                        WATERMARK_SCALE_DEFAULT));
+        float density = Math.max(1f, a.getResources().getDisplayMetrics().density);
+        int[] box = computeWatermarkBoxPx(Math.max(scale, 120), density);
+        boolean isQaFixture =
+                (activeVideo.poster != null && activeVideo.poster.startsWith("fixture://"))
+                        || "qa_fixture".equals(siteKey);
+        MobileClearLogoResolver.LogoRequest req =
+                new MobileClearLogoResolver.LogoRequest(
+                        handedTmdbId,
+                        mediaType,
+                        rawTitle,
+                        "",
+                        activeVideo.year == null ? "" : activeVideo.year,
+                        preferredLang,
+                        activeVideo.area == null ? "" : activeVideo.area,
+                        "",
+                        a.privateMode || isQaFixture,
+                        box[0],
+                        box[1]);
+        watermarkView.bindWork(a, req, rawTitle, genreHint);
+    }
+
+    private void updateWatermarkVisibility(boolean animate) {
+        if (closed) return;
+        int mode =
+                clampWatermarkMode(
+                        a.mobilePrefs()
+                                .getInt(
+                                        Prefs.PLAYER_ARTISTIC_WATERMARK_MODE,
+                                        WATERMARK_MODE_ALWAYS));
+        boolean tabletop = a.foldableTabletop != null && a.foldableTabletop.isTabletopActive();
+        String title =
+                activeVideo == null || activeVideo.title == null ? "" : activeVideo.title.trim();
+        boolean show =
+                !title.isEmpty()
+                        && shouldWatermarkRender(
+                                mode,
+                                a.miniMode,
+                                tabletop,
+                                a.controlsVisible,
+                                watermarkFadeExpired);
+        float targetAlpha =
+                mode == WATERMARK_MODE_FADE ? WATERMARK_ALPHA_FADE : WATERMARK_ALPHA_ALWAYS;
+        if (show) {
+            updateWatermarkLayoutAndMargins();
+        }
+        if (watermarkShown == show
+                && watermarkView.getVisibility() == (show ? View.VISIBLE : View.GONE)) {
+            if (show && Math.abs(watermarkView.getAlpha() - targetAlpha) > 0.02f) {
+                watermarkView.setAlpha(targetAlpha);
+            }
+            return;
+        }
+        watermarkShown = show;
+        watermarkView.animate().cancel();
+        if (!animate || MobileMotion.isReduced(a) || !UiCompat.isAttached(watermarkView)) {
+            watermarkView.setAlpha(show ? targetAlpha : 0f);
+            watermarkView.setVisibility(show ? View.VISIBLE : View.GONE);
+            return;
+        }
+        if (show) {
+            if (watermarkView.getVisibility() != View.VISIBLE) {
+                watermarkView.setAlpha(0f);
+                watermarkView.setVisibility(View.VISIBLE);
+            }
+            watermarkView
+                    .animate()
+                    .alpha(targetAlpha)
+                    .setDuration(320L)
+                    .setInterpolator(MotionTokens.createDecelerateInterpolator())
+                    .start();
+        } else {
+            watermarkView
+                    .animate()
+                    .alpha(0f)
+                    .setDuration(mode == WATERMARK_MODE_FADE && watermarkFadeExpired ? 650L : 220L)
+                    .setInterpolator(MotionTokens.createAccelerateInterpolator())
+                    .withEndAction(
+                            () -> {
+                                if (!watermarkShown && !closed) {
+                                    watermarkView.setVisibility(View.GONE);
+                                }
+                            })
+                    .start();
+        }
+    }
+
+    private void updateWatermarkLayoutAndMargins() {
+        if (closed || !(watermarkView.getLayoutParams() instanceof FrameLayout.LayoutParams))
+            return;
+        int safeLeft = 0;
+        int safeTop = 0;
+        int safeRight = 0;
+        int safeBottom = 0;
+        if (a.playerChrome != null && a.playerChrome.overlay != null) {
+            safeLeft =
+                    Math.max(
+                            a.playerChrome.overlay.getPaddingLeft(),
+                            a.isPortrait()
+                                    ? a.playerChrome.windowInsets.left
+                                    : Math.min(a.dp(24), a.playerChrome.windowInsets.left));
+            safeTop =
+                    Math.max(
+                            a.playerChrome.overlay.getPaddingTop(),
+                            a.playerChrome.windowInsets.top);
+            safeRight =
+                    Math.max(
+                            a.playerChrome.overlay.getPaddingRight(),
+                            a.isPortrait()
+                                    ? a.playerChrome.windowInsets.right
+                                    : Math.min(a.dp(24), a.playerChrome.windowInsets.right));
+            safeBottom =
+                    Math.max(
+                            a.playerChrome.overlay.getPaddingBottom(),
+                            a.playerChrome.windowInsets.bottom);
+        }
+        int pos =
+                clampWatermarkPos(
+                        a.mobilePrefs()
+                                .getInt(
+                                        Prefs.PLAYER_ARTISTIC_WATERMARK_POS,
+                                        WATERMARK_POS_TOP_LEFT));
+        int scale =
+                clampWatermarkScale(
+                        a.mobilePrefs()
+                                .getInt(
+                                        Prefs.PLAYER_ARTISTIC_WATERMARK_SCALE,
+                                        WATERMARK_SCALE_DEFAULT));
+        int padHPx = a.dp(14);
+        int padVPx = a.dp(12);
+        int bottomClearancePx = isSlimBarEnabled() ? a.dp(8) : a.dp(2);
+
+        int containerW = a.playbackLayer != null ? a.playbackLayer.getWidth() : 0;
+        int containerH = a.playbackLayer != null ? a.playbackLayer.getHeight() : 0;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) watermarkView.getLayoutParams();
+        if (containerW <= 0 || containerH <= 0) {
+            int fallbackGravity = Gravity.TOP | Gravity.LEFT;
+            if (pos == WATERMARK_POS_BOTTOM_LEFT) fallbackGravity = Gravity.BOTTOM | Gravity.LEFT;
+            else if (pos == WATERMARK_POS_BOTTOM_RIGHT)
+                fallbackGravity = Gravity.BOTTOM | Gravity.RIGHT;
+            lp.gravity = fallbackGravity;
+            lp.setMargins(
+                    safeLeft + padHPx,
+                    safeTop + padVPx,
+                    safeRight + padHPx,
+                    safeBottom + padVPx + bottomClearancePx);
+            watermarkView.setLayoutParams(lp);
+            return;
+        }
+        int wmW = watermarkView.getWidth();
+        int wmH = watermarkView.getHeight();
+        if (wmW <= 0 || wmH <= 0) {
+            float density = Math.max(1f, a.getResources().getDisplayMetrics().density);
+            int[] maxBox = computeWatermarkBoxPx(scale, density);
+            watermarkView.measure(
+                    View.MeasureSpec.makeMeasureSpec(maxBox[0], View.MeasureSpec.AT_MOST),
+                    View.MeasureSpec.makeMeasureSpec(maxBox[1], View.MeasureSpec.AT_MOST));
+            wmW = Math.max(1, watermarkView.getMeasuredWidth());
+            wmH = Math.max(1, watermarkView.getMeasuredHeight());
+        }
+        CornerPlacement cp =
+                computeWatermarkPlacement(
+                        containerW,
+                        containerH,
+                        wmW,
+                        wmH,
+                        safeLeft,
+                        safeTop,
+                        safeRight,
+                        safeBottom,
+                        pos,
+                        padHPx,
+                        padVPx,
+                        bottomClearancePx);
+        if (lp.gravity != (Gravity.TOP | Gravity.LEFT)
+                || lp.leftMargin != cp.leftPx
+                || lp.topMargin != cp.topPx
+                || lp.rightMargin != 0
+                || lp.bottomMargin != 0) {
+            lp.gravity = Gravity.TOP | Gravity.LEFT;
+            lp.setMargins(cp.leftPx, cp.topPx, 0, 0);
+            watermarkView.setLayoutParams(lp);
         }
     }
 
@@ -795,10 +1274,17 @@ final class MobilePlayerOverlay {
         int offX = clampOffsetXDp(a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD_OFFSET_X, 0));
         int offY = clampOffsetYDp(a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD_OFFSET_Y, 0));
         boolean customPos = hasCustomCornerHudPosition(anchor, offX, offY);
+        boolean followControlsHide =
+                a.mobilePrefs().getBoolean(Prefs.PLAYER_CORNER_HUD_FOLLOW_CONTROLS, false);
         if (a.miniMode
                 || (a.foldableTabletop != null && a.foldableTabletop.isTabletopActive())
                 || !shouldShowCornerHud(
-                        a.controlsVisible, mask, a.playerLocked, customPos, adjustingPosition)) {
+                        a.controlsVisible,
+                        mask,
+                        a.playerLocked,
+                        customPos,
+                        adjustingPosition,
+                        followControlsHide)) {
             setIdleCapsuleVisible(false);
             return;
         }
@@ -952,6 +1438,7 @@ final class MobilePlayerOverlay {
             a.playerChrome.updateMobileTopStatus(nowClock, bat, charging, sampledSpeed);
         }
         renderIdleCornerCapsule(mask, sampledSpeed, bat, charging, nowClock);
+        updateWatermarkVisibility(true);
 
         int dur = 0;
         int pos = 0;
@@ -1047,11 +1534,15 @@ final class MobilePlayerOverlay {
         closed = true;
         stopPositionDragMode(false);
         a.ui.removeCallbacks(pulse);
+        a.ui.removeCallbacks(watermarkFadeTask);
         if (a.playbackLayer != null) {
             a.playbackLayer.removeOnLayoutChangeListener(containerLayoutListener);
         }
         hudCapsule.removeOnLayoutChangeListener(capsuleLayoutListener);
+        watermarkView.removeOnLayoutChangeListener(watermarkLayoutListener);
+        watermarkView.animate().cancel();
         removeParent(hudCapsule);
+        removeParent(watermarkView);
         removeParent(miniBar);
         removeParent(letterboxGlow);
     }

@@ -28,7 +28,7 @@ public final class Gav1Library {
   }
 
   private static final LibraryLoader LOADER =
-      new LibraryLoader("gav1JNI") {
+      new LibraryLoader("marco_gav1_media3") {
         @Override
         protected void loadLibrary(String name) {
           System.loadLibrary(name);

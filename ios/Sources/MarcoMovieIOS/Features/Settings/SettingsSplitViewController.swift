@@ -48,8 +48,8 @@ public enum SettingsCategory: Int, CaseIterable, Hashable, Sendable {
             let info = Bundle.main.infoDictionary
             let ver = (info?["CFBundleShortVersionString"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let build = (info?["CFBundleVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedVer = (ver?.isEmpty == false) ? ver! : "0.8.0"
-            let resolvedBuild = (build?.isEmpty == false) ? build! : "107"
+            let resolvedVer = (ver?.isEmpty == false) ? ver! : "0.8.12"
+            let resolvedBuild = (build?.isEmpty == false) ? build! : "119"
             return "版本 \(resolvedVer) (\(resolvedBuild))、更新与数据迁移"
         }
     }
@@ -155,17 +155,18 @@ private struct SettingsSearchEntry {
 
         // 3. 外观与定制
         SettingsSearchEntry(title: "外观与首页定制", subtitle: "深浅外观、网格密度、副标题模式与海报缓存", category: .appearance, keywords: ["外观与首页定制", "外观", "主题", "深色", "浅色", "密度", "副标题", "缓存", "tmdb", "镜像"], action: .categoryOnly),
-        SettingsSearchEntry(title: "首页板块开关与顺序", subtitle: "拖动调整继续观看、精选发现与片源更新顺序", category: .appearance, keywords: ["首页", "板块", "排序", "顺序", "精选", "首推", "继续观看", "home"], action: .openHomeSectionsOrder),
-        SettingsSearchEntry(title: "显示姿态与折叠屏预览", subtitle: "预览 iPhone Duo 合盖外屏、横/竖屏内屏与半折分栏姿态", category: .appearance, keywords: ["iPhone Duo", "折叠屏", "竖排导航", "右侧栏", "姿态", "分栏"], action: .categoryOnly),
+        SettingsSearchEntry(title: "首页板块开关与顺序", subtitle: "拖动调整我的资源库、继续观看、精选发现与片源更新顺序", category: .appearance, keywords: ["首页", "板块", "排序", "顺序", "精选", "首推", "继续观看", "我的资源库", "资源库", "home"], action: .openHomeSectionsOrder),
+        SettingsSearchEntry(title: "首页显示「我的资源库」", subtitle: "关闭后仍可在底部「我的」标签访问已挂载媒体库", category: .appearance, keywords: ["我的资源库", "资源库", "显示", "隐藏", "首页", "板块", "emby", "nas", "网盘"], action: .categoryOnly),
 
         // 4. 同步、AI 与安全
         SettingsSearchEntry(title: "WebDAV 预设与连通测试", subtitle: "坚果云 / Nextcloud / 群晖 NAS / AList 一键填入与测通", category: .cloudSync, keywords: ["webdav", "云同步", "坚果云", "nextcloud", "群晖", "synology", "alist", "同步"], action: .categoryOnly),
-        SettingsSearchEntry(title: "局域网扫码快传与本地备份", subtitle: "局域网互传配置二维码、导出/恢复 JSON 备份", category: .cloudSync, keywords: ["扫码", "快传", "局域网", "二维码", "备份", "恢复", "qr", "lan"], action: .categoryOnly),
+        SettingsSearchEntry(title: "一键导出 / 恢复本地备份（.json）", subtitle: "导出备份文件保存至「文件」/ iCloud / 隔空投送，或从文件一键恢复", category: .cloudSync, keywords: ["导出", "备份", "恢复", "还原", "json", "文件", "export", "backup", "restore"], action: .categoryOnly),
+        SettingsSearchEntry(title: "局域网扫码快传与接收码", subtitle: "局域网互传配置二维码、电视/电脑互传", category: .cloudSync, keywords: ["扫码", "快传", "局域网", "二维码", "qr", "lan"], action: .categoryOnly),
         SettingsSearchEntry(title: "AI 观影实验室与连通性测试", subtitle: "Ed25519 口令解锁、13 家模型预设与接口测通", category: .aiLab, keywords: ["ai", "实验室", "口令", "ed25519", "模型", "deepseek", "openai", "claude", "gemini", "语义"], action: .categoryOnly),
         SettingsSearchEntry(title: "隐私空间、自动锁定与 PIN 长度", subtitle: "4/6 位 PBKDF2 PIN、自动锁定时长、面容 ID 与五连击", category: .privacy, keywords: ["隐私", "私密", "pin", "密码", "面容", "指纹", "faceid", "自动锁定", "五连击"], action: .categoryOnly),
 
         // 5. 关于
-        SettingsSearchEntry(title: "关于与检查更新", subtitle: "当前版本号、GitHub Releases 更新与无损迁移记录", category: .about, keywords: ["更新", "关于", "版本", "迁移", "trollstore", "about", "update"], action: .categoryOnly),
+        SettingsSearchEntry(title: "软件更新与关于（巨魔 / 轻松签一键更新）", subtitle: "检查新版本、SHA-256 校验下载、导入 TrollStore / 轻松签与一键备份", category: .about, keywords: ["更新", "软件更新", "关于", "版本", "迁移", "trollstore", "巨魔", "轻松签", "esign", "自签", "ipa", "备份", "导出", "about", "update"], action: .categoryOnly),
     ]
 }
 
@@ -361,10 +362,41 @@ public final class SettingsSplitViewController: UIViewController,
     private let searchController = UISearchController(searchResultsController: nil)
 
     private var selectedCategory: SettingsCategory = .sources
+    private var defaultHeaderConstraints: [NSLayoutConstraint] = []
+    private var duoHeaderConstraints: [NSLayoutConstraint] = []
+    private var duoHeaderCenterYConstraint: NSLayoutConstraint?
+    private var duoHeaderHeightConstraint: NSLayoutConstraint?
+    private var duoHeaderLeadingConstraint: NSLayoutConstraint?
+    private var duoHeaderTrailingConstraint: NSLayoutConstraint?
+    private var duoSearchTopConstraint: NSLayoutConstraint?
+    private var duoSearchLeadingConstraint: NSLayoutConstraint?
+    private var duoSearchTrailingConstraint: NSLayoutConstraint?
     private var compactConstraints: [NSLayoutConstraint] = []
     private var regularConstraints: [NSLayoutConstraint] = []
+    private var duoSingleColumnConstraints: [NSLayoutConstraint] = []
+    private var duoSingleMasterLeadingConstraint: NSLayoutConstraint?
+    private var duoSingleMasterTrailingConstraint: NSLayoutConstraint?
+    private var duoTabletopConstraints: [NSLayoutConstraint] = []
+    private var duoTabletopMasterBottomConstraint: NSLayoutConstraint?
+    private var duoTabletopDetailTopConstraint: NSLayoutConstraint?
+    private var duoBookConstraints: [NSLayoutConstraint] = []
+    private var duoBookMasterLeadingConstraint: NSLayoutConstraint?
+    private var duoBookMasterWidthConstraint: NSLayoutConstraint?
+    private var duoBookDetailTopConstraint: NSLayoutConstraint?
+    private var duoBookDetailLeadingConstraint: NSLayoutConstraint?
+    private var duoBookDetailTrailingConstraint: NSLayoutConstraint?
+    private var duoInnerLandscapeConstraints: [NSLayoutConstraint] = []
+    private var duoInnerMasterLeadingConstraint: NSLayoutConstraint?
+    private var duoInnerMasterWidthConstraint: NSLayoutConstraint?
+    private var duoInnerDetailTopConstraint: NSLayoutConstraint?
+    private var duoInnerDividerTopConstraint: NSLayoutConstraint?
+    private var duoInnerDetailTrailingConstraint: NSLayoutConstraint?
     private var masterWidthConstraint: NSLayoutConstraint?
     private var isRegularSplitActive: Bool?
+    private var activeSettingsLayoutModeKey: String = ""
+    private var isDuoTabletopSplitActive: Bool = false
+    private var isDuoBookSplitActive: Bool = false
+    private var postureObserver: NSObjectProtocol?
 
     private var searchQuery: String = ""
     private var filteredSearchHits: [SettingsSearchEntry] = []
@@ -388,12 +420,40 @@ public final class SettingsSplitViewController: UIViewController,
         inlineHeaderView.isHidden ? view : inlineHeaderView.titleLabelForTesting
     }
 
+    public var inlineHeaderFrameForTesting: CGRect {
+        view.layoutIfNeeded()
+        return inlineHeaderView.frame
+    }
+
+    public var inlineSearchBarFrameForTesting: CGRect {
+        view.layoutIfNeeded()
+        return inlineSearchBar.frame
+    }
+
     public var settingsGroupCountForTesting: Int {
         visibleGroupedSections().count
     }
 
     public var settingsGroupTitlesForTesting: [String] {
         visibleGroupedSections().map(\.title)
+    }
+
+    public var isDuoTabletopSplitActiveForTesting: Bool {
+        isDuoTabletopSplitActive
+    }
+
+    public var isDuoBookSplitActiveForTesting: Bool {
+        isDuoBookSplitActive
+    }
+
+    public var masterTableFrameForTesting: CGRect {
+        view.layoutIfNeeded()
+        return masterTableView.frame
+    }
+
+    public var detailContainerFrameForTesting: CGRect {
+        view.layoutIfNeeded()
+        return detailContainerView.frame
     }
 
     public init(store: AppStateStore = .shared) {
@@ -407,6 +467,9 @@ public final class SettingsSplitViewController: UIViewController,
     }
 
     deinit {
+        if let observer = postureObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -428,6 +491,7 @@ public final class SettingsSplitViewController: UIViewController,
 
     public override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        applyLayoutMode(for: traitCollection)
         if !store.isPrivacySpaceUnlocked && selectedCategory == .privacy {
             selectedCategory = .sources
             if isRegularSplitActive == true,
@@ -446,10 +510,15 @@ public final class SettingsSplitViewController: UIViewController,
         }
     }
 
+    public override func updateViewConstraints() {
+        MarcoFormFactorPostureCoordinator.shared.touchReservedRegionsForUIKitTracking(on: view)
+        super.updateViewConstraints()
+    }
+
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         applyLayoutMode(for: traitCollection)
-        if isRegularSplitActive == true {
+        if isRegularSplitActive == true && !isDuoTabletopSplitActive && !isDuoBookSplitActive {
             let w = view.bounds.width
             if w > 0 {
                 let targetMaster: CGFloat = (w >= 720 && w <= 860)
@@ -466,9 +535,17 @@ public final class SettingsSplitViewController: UIViewController,
         }
     }
 
+    public override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        applyLayoutMode(for: traitCollection)
+    }
+
     public override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
-        if previousTraitCollection?.horizontalSizeClass != traitCollection.horizontalSizeClass {
+        guard isViewLoaded else { return }
+        if previousTraitCollection?.horizontalSizeClass != traitCollection.horizontalSizeClass
+            || previousTraitCollection?.verticalSizeClass != traitCollection.verticalSizeClass
+        {
             applyLayoutMode(for: traitCollection)
         }
     }
@@ -478,8 +555,10 @@ public final class SettingsSplitViewController: UIViewController,
         with coordinator: UIViewControllerTransitionCoordinator
     ) {
         super.willTransition(to: newCollection, with: coordinator)
+        guard isViewLoaded else { return }
         coordinator.animate(alongsideTransition: nil) { [weak self] _ in
-            self?.applyLayoutMode(for: newCollection)
+            guard let self = self, self.isViewLoaded else { return }
+            self.applyLayoutMode(for: newCollection)
         }
     }
 
@@ -489,6 +568,16 @@ public final class SettingsSplitViewController: UIViewController,
         nc.addObserver(self, selector: #selector(handlePrivacyDidChange), name: .marcoPrivacyDidChange, object: nil)
         nc.addObserver(self, selector: #selector(handleLiveStatusChanged), name: .marcoThemeDidChange, object: nil)
         nc.addObserver(self, selector: #selector(handleLiveStatusChanged), name: MarcoThemeManager.didChangeThemeNotification, object: nil)
+        postureObserver = nc.addObserver(
+            forName: .marcoDevicePostureDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self = self, self.isViewLoaded else { return }
+                self.applyLayoutMode(for: self.traitCollection)
+            }
+        }
     }
 
     @objc private func handleLiveStatusChanged() {
@@ -692,6 +781,7 @@ public final class SettingsSplitViewController: UIViewController,
         masterTableView.tableHeaderView = nil
         masterTableView.contentInset.bottom = 28
         masterTableView.verticalScrollIndicatorInsets.bottom = 28
+        masterTableView.clipsToBounds = true
         masterTableView.dataSource = self
         masterTableView.delegate = self
         masterTableView.register(SettingsCategoryCell.self, forCellReuseIdentifier: SettingsCategoryCell.reuseIdentifier)
@@ -703,12 +793,14 @@ public final class SettingsSplitViewController: UIViewController,
 
         detailContainerView.translatesAutoresizingMaskIntoConstraints = false
         detailContainerView.backgroundColor = MarcoColors.canvasBackground
+        detailContainerView.clipsToBounds = true
         view.addSubview(detailContainerView)
 
         addChild(detailNavController)
         detailNavController.view.translatesAutoresizingMaskIntoConstraints = false
         detailNavController.navigationBar.prefersLargeTitles = false
         detailNavController.navigationBar.tintColor = MarcoColors.accentTint
+        MarcoInteractivePopCoordinator.install(on: detailNavController)
         detailContainerView.addSubview(detailNavController.view)
         NSLayoutConstraint.activate([
             detailNavController.view.topAnchor.constraint(equalTo: detailContainerView.topAnchor),
@@ -721,7 +813,7 @@ public final class SettingsSplitViewController: UIViewController,
         let guide = view.safeAreaLayoutGuide
         let pixelW = 1.0 / max(UIScreen.main.scale, 1.0)
 
-        NSLayoutConstraint.activate([
+        defaultHeaderConstraints = [
             inlineHeaderView.topAnchor.constraint(equalTo: guide.topAnchor, constant: 6),
             inlineHeaderView.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 16),
             inlineHeaderView.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -16),
@@ -729,6 +821,34 @@ public final class SettingsSplitViewController: UIViewController,
             inlineSearchBar.topAnchor.constraint(equalTo: inlineHeaderView.bottomAnchor, constant: 10),
             inlineSearchBar.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 12),
             inlineSearchBar.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -12),
+        ]
+
+        let duoCY = inlineHeaderView.centerYAnchor.constraint(equalTo: view.topAnchor, constant: 48.0)
+        let duoHeaderH = inlineHeaderView.heightAnchor.constraint(equalToConstant: 44.0)
+        duoHeaderH.priority = UILayoutPriority(999)
+        let duoLead = inlineHeaderView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20.0)
+        let duoTrail = inlineHeaderView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -116.0)
+        let duoSearchTop = inlineSearchBar.topAnchor.constraint(equalTo: view.topAnchor, constant: 76.0)
+        let duoSearchLead = inlineSearchBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12.0)
+        let duoSearchTrail = inlineSearchBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -100.0)
+        duoHeaderCenterYConstraint = duoCY
+        duoHeaderHeightConstraint = duoHeaderH
+        duoHeaderLeadingConstraint = duoLead
+        duoHeaderTrailingConstraint = duoTrail
+        duoSearchTopConstraint = duoSearchTop
+        duoSearchLeadingConstraint = duoSearchLead
+        duoSearchTrailingConstraint = duoSearchTrail
+        duoHeaderConstraints = [
+            duoCY,
+            duoHeaderH,
+            duoLead,
+            duoTrail,
+            duoSearchTop,
+            duoSearchLead,
+            duoSearchTrail,
+        ]
+
+        NSLayoutConstraint.activate(defaultHeaderConstraints + [
             inlineSearchBar.heightAnchor.constraint(equalToConstant: 38),
         ])
 
@@ -758,6 +878,86 @@ public final class SettingsSplitViewController: UIViewController,
             detailContainerView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             detailContainerView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ]
+
+        // V22 Duo Single-Column (Outer Portrait, Outer Landscape, Inner Portrait)
+        let singleLead = masterTableView.leadingAnchor.constraint(equalTo: view.leadingAnchor)
+        let singleTrail = masterTableView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        duoSingleMasterLeadingConstraint = singleLead
+        duoSingleMasterTrailingConstraint = singleTrail
+        duoSingleColumnConstraints = [
+            masterTableView.topAnchor.constraint(equalTo: inlineSearchBar.bottomAnchor, constant: 4),
+            singleLead,
+            singleTrail,
+            masterTableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ]
+
+        // V22 Duo Tabletop (Horizontal crease y=455..495pt: upper categories <= 455pt, empty 40pt crease, lower detail >= 495pt)
+        let tabletopMasterBottom = masterTableView.bottomAnchor.constraint(equalTo: view.topAnchor, constant: 455.0)
+        let tabletopDetailTop = detailContainerView.topAnchor.constraint(equalTo: view.topAnchor, constant: 495.0)
+        duoTabletopMasterBottomConstraint = tabletopMasterBottom
+        duoTabletopDetailTopConstraint = tabletopDetailTop
+        duoTabletopConstraints = [
+            masterTableView.topAnchor.constraint(equalTo: inlineSearchBar.bottomAnchor, constant: 4),
+            masterTableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            masterTableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            tabletopMasterBottom,
+
+            tabletopDetailTop,
+            detailContainerView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            detailContainerView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            detailContainerView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ]
+
+        // V22/V26 Duo Book (Vertical crease x=455..495pt: left 0..455pt categories, empty 40pt crease, right detail top >= 76pt clearing status bar & camera)
+        let bookMasterLead = masterTableView.leadingAnchor.constraint(equalTo: view.leadingAnchor)
+        let bookMasterW = masterTableView.widthAnchor.constraint(equalToConstant: 455.0)
+        let bookDetailTop = detailContainerView.topAnchor.constraint(equalTo: view.topAnchor, constant: 76.0)
+        let bookDetailLead = detailContainerView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 495.0)
+        let bookDetailTrail = detailContainerView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -84.0)
+        duoBookMasterLeadingConstraint = bookMasterLead
+        duoBookMasterWidthConstraint = bookMasterW
+        duoBookDetailTopConstraint = bookDetailTop
+        duoBookDetailLeadingConstraint = bookDetailLead
+        duoBookDetailTrailingConstraint = bookDetailTrail
+        duoBookConstraints = [
+            masterTableView.topAnchor.constraint(equalTo: inlineSearchBar.bottomAnchor, constant: 4),
+            bookMasterLead,
+            bookMasterW,
+            masterTableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            bookDetailTop,
+            bookDetailLead,
+            bookDetailTrail,
+            detailContainerView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ]
+
+        // V22/V26 Duo Inner Landscape (Two-column master-detail with dock clearance, right pane top >= 76pt clearing status/camera band)
+        let innerMasterLead = masterTableView.leadingAnchor.constraint(equalTo: view.leadingAnchor)
+        let innerMasterW = masterTableView.widthAnchor.constraint(equalToConstant: 290.0)
+        let innerDividerTop = verticalDivider.topAnchor.constraint(equalTo: view.topAnchor, constant: 76.0)
+        let innerDetailTop = detailContainerView.topAnchor.constraint(equalTo: view.topAnchor, constant: 76.0)
+        let innerDetailTrail = detailContainerView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -84.0)
+        duoInnerMasterLeadingConstraint = innerMasterLead
+        duoInnerMasterWidthConstraint = innerMasterW
+        duoInnerDividerTopConstraint = innerDividerTop
+        duoInnerDetailTopConstraint = innerDetailTop
+        duoInnerDetailTrailingConstraint = innerDetailTrail
+        duoInnerLandscapeConstraints = [
+            masterTableView.topAnchor.constraint(equalTo: inlineSearchBar.bottomAnchor, constant: 4),
+            innerMasterLead,
+            innerMasterW,
+            masterTableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            innerDividerTop,
+            verticalDivider.leadingAnchor.constraint(equalTo: masterTableView.trailingAnchor),
+            verticalDivider.widthAnchor.constraint(equalToConstant: pixelW),
+            verticalDivider.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            innerDetailTop,
+            detailContainerView.leadingAnchor.constraint(equalTo: verticalDivider.trailingAnchor),
+            innerDetailTrail,
+            detailContainerView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ]
     }
 
     private func shouldUseTwoColumnLayout(for traits: UITraitCollection) -> Bool {
@@ -766,13 +966,204 @@ public final class SettingsSplitViewController: UIViewController,
             || (traits.userInterfaceIdiom == .pad && view.bounds.width >= 600)
     }
 
-    private func applyLayoutMode(for traits: UITraitCollection) {
-        let isRegular = shouldUseTwoColumnLayout(for: traits)
-        guard isRegular != isRegularSplitActive else { return }
-        isRegularSplitActive = isRegular
+    private func deactivateAllLayoutConstraintGroups() {
+        NSLayoutConstraint.deactivate(compactConstraints)
+        NSLayoutConstraint.deactivate(regularConstraints)
+        NSLayoutConstraint.deactivate(duoSingleColumnConstraints)
+        NSLayoutConstraint.deactivate(duoTabletopConstraints)
+        NSLayoutConstraint.deactivate(duoBookConstraints)
+        NSLayoutConstraint.deactivate(duoInnerLandscapeConstraints)
+    }
 
-        NSLayoutConstraint.deactivate(isRegular ? compactConstraints : regularConstraints)
+    private func applyLayoutMode(for traits: UITraitCollection) {
+        let snapshot = MarcoFormFactorPostureCoordinator.shared.snapshot(for: self)
+        let isDuoManaged = !prefersTwoColumnModalLayout && snapshot.isAnyDuoPosture
+
+        if isDuoManaged {
+            let physSafeLeft = view.window?.safeAreaInsets.left ?? view.safeAreaInsets.left
+            let physSafeRight = view.window?.safeAreaInsets.right ?? view.safeAreaInsets.right
+            let dockBand = CGFloat(DuoPostureLayoutMath.defaultVerticalDockPhysicalBandWidth)
+            let totalW = snapshot.bounds.width > 1 ? snapshot.bounds.width : max(view.bounds.width, 1.0)
+            let headerGeo = snapshot.statusHeaderGeometry
+            let row1CenterY = headerGeo.rowCenterY > 0 ? CGFloat(headerGeo.rowCenterY) : (snapshot.topRowCenterY > 0 ? snapshot.topRowCenterY : 48.0)
+            let searchTopY = max(CGFloat(headerGeo.contentBelowStatusMinY), row1CenterY + 22.0)
+
+            NSLayoutConstraint.deactivate(defaultHeaderConstraints)
+            NSLayoutConstraint.activate(duoHeaderConstraints)
+            duoHeaderCenterYConstraint?.constant = row1CenterY
+            duoHeaderHeightConstraint?.constant = 44.0
+            duoSearchTopConstraint?.constant = searchTopY
+            inlineHeaderView.isHidden = false
+            inlineSearchBar.isHidden = false
+            navigationItem.searchController = nil
+            inlineSearchBar.text = searchQuery
+
+            let modeKey: String
+            let wantSplit: Bool
+
+            if snapshot.isDuoTabletop {
+                modeKey = "duo_tabletop"
+                wantSplit = true
+                isDuoTabletopSplitActive = true
+                isDuoBookSplitActive = false
+
+                let leadAvoid = max(20.0, CGFloat(headerGeo.topRowLeadingAvoidance))
+                let trailAvoid = max(20.0, CGFloat(headerGeo.topRowTrailingAvoidance))
+                duoHeaderLeadingConstraint?.constant = leadAvoid
+                duoHeaderTrailingConstraint?.constant = -trailAvoid
+                duoSearchLeadingConstraint?.constant = 16.0
+                duoSearchTrailingConstraint?.constant = -16.0
+
+                let topMaxY = snapshot.topCinemaPaneRect.maxY > 1 ? snapshot.topCinemaPaneRect.maxY : 455.0
+                let bottomMinY = snapshot.bottomDeckPaneRect.minY > 1 ? snapshot.bottomDeckPaneRect.minY : 495.0
+                duoTabletopMasterBottomConstraint?.constant = topMaxY
+                duoTabletopDetailTopConstraint?.constant = bottomMinY
+
+                if activeSettingsLayoutModeKey != modeKey {
+                    deactivateAllLayoutConstraintGroups()
+                    NSLayoutConstraint.activate(duoTabletopConstraints)
+                }
+                masterTableView.insetsContentViewsToSafeArea = false
+                masterTableView.contentInset.bottom = 12.0
+                masterTableView.verticalScrollIndicatorInsets.bottom = 12.0
+                detailNavController.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 0, bottom: 76.0, right: 0)
+                verticalDivider.isHidden = true
+                detailContainerView.isHidden = false
+            } else if snapshot.isDuoBook {
+                modeKey = "duo_book"
+                wantSplit = true
+                isDuoTabletopSplitActive = false
+                isDuoBookSplitActive = true
+
+                let leadRect = snapshot.leadingPaneRect
+                let trailRect = snapshot.trailingPaneRect
+                let leftTrailingInset = max(16.0, totalW - leadRect.maxX + 12.0)
+                let leftLeadInset = max(16.0, leadRect.minX + 16.0)
+                let rightDetailTop = max(searchTopY, 76.0)
+
+                duoHeaderLeadingConstraint?.constant = leftLeadInset
+                duoHeaderTrailingConstraint?.constant = -leftTrailingInset
+                duoSearchLeadingConstraint?.constant = max(12.0, leadRect.minX + 12.0)
+                duoSearchTrailingConstraint?.constant = -leftTrailingInset
+
+                duoBookMasterLeadingConstraint?.constant = leadRect.minX
+                duoBookMasterWidthConstraint?.constant = max(220.0, leadRect.width)
+                duoBookDetailTopConstraint?.constant = rightDetailTop
+                duoBookDetailLeadingConstraint?.constant = trailRect.minX
+                let rightDockClear = max(0.0, totalW - trailRect.maxX)
+                duoBookDetailTrailingConstraint?.constant = -rightDockClear
+
+                if activeSettingsLayoutModeKey != modeKey {
+                    deactivateAllLayoutConstraintGroups()
+                    NSLayoutConstraint.activate(duoBookConstraints)
+                }
+                masterTableView.insetsContentViewsToSafeArea = false
+                masterTableView.contentInset.bottom = 24.0
+                masterTableView.verticalScrollIndicatorInsets.bottom = 24.0
+                detailNavController.additionalSafeAreaInsets = .zero
+                verticalDivider.isHidden = true
+                detailContainerView.isHidden = false
+            } else if snapshot.isDuoInnerLandscape {
+                modeKey = "duo_inner_landscape"
+                wantSplit = true
+                isDuoTabletopSplitActive = false
+                isDuoBookSplitActive = false
+
+                let isLeadingDock = snapshot.verticalBarEdge == .leading
+                let dockLeftBand: CGFloat = isLeadingDock ? max(physSafeLeft, dockBand) : 0.0
+                let dockRightBand: CGFloat = isLeadingDock ? 0.0 : max(physSafeRight, dockBand)
+                let masterW: CGFloat = min(310.0, max(250.0, floor((totalW - dockLeftBand - dockRightBand) * 0.34)))
+                let rightDetailTop = max(searchTopY, 76.0)
+
+                let headerLead = max(20.0, CGFloat(headerGeo.topRowLeadingAvoidance))
+                let masterRightInset = max(16.0, totalW - (dockLeftBand + masterW) + 12.0)
+                duoHeaderLeadingConstraint?.constant = headerLead
+                duoHeaderTrailingConstraint?.constant = -masterRightInset
+                duoSearchLeadingConstraint?.constant = isLeadingDock ? (dockLeftBand + 12.0) : 12.0
+                duoSearchTrailingConstraint?.constant = -masterRightInset
+
+                duoInnerMasterLeadingConstraint?.constant = dockLeftBand
+                duoInnerMasterWidthConstraint?.constant = masterW
+                duoInnerDividerTopConstraint?.constant = rightDetailTop
+                duoInnerDetailTopConstraint?.constant = rightDetailTop
+                duoInnerDetailTrailingConstraint?.constant = -dockRightBand
+
+                if activeSettingsLayoutModeKey != modeKey {
+                    deactivateAllLayoutConstraintGroups()
+                    NSLayoutConstraint.activate(duoInnerLandscapeConstraints)
+                }
+                masterTableView.insetsContentViewsToSafeArea = false
+                masterTableView.contentInset.bottom = 24.0
+                masterTableView.verticalScrollIndicatorInsets.bottom = 24.0
+                detailNavController.additionalSafeAreaInsets = .zero
+                verticalDivider.isHidden = false
+                detailContainerView.isHidden = false
+            } else {
+                // Outer Portrait (`.duoOuterCompact`), Outer Landscape (`.duoOuterLandscape`), Inner Portrait (`.duoInnerPortrait`)
+                modeKey = "duo_single"
+                wantSplit = false
+                isDuoTabletopSplitActive = false
+                isDuoBookSplitActive = false
+
+                let isLeadingDock = snapshot.usesVerticalSideDock && snapshot.verticalBarEdge == .leading
+                let isTrailingDock = snapshot.usesVerticalSideDock && snapshot.verticalBarEdge == .trailing
+                let dockLeftBand: CGFloat = isLeadingDock ? max(physSafeLeft, dockBand) : 0.0
+                let dockRightBand: CGFloat = isTrailingDock ? max(physSafeRight, dockBand) : 0.0
+
+                let headerLead = max(20.0, CGFloat(headerGeo.topRowLeadingAvoidance))
+                let headerTrail = max(20.0, CGFloat(headerGeo.topRowTrailingAvoidance))
+                duoHeaderLeadingConstraint?.constant = headerLead
+                duoHeaderTrailingConstraint?.constant = -headerTrail
+                duoSearchLeadingConstraint?.constant = isLeadingDock ? (dockLeftBand + 12.0) : 12.0
+                duoSearchTrailingConstraint?.constant = isTrailingDock ? -(dockRightBand + 12.0) : -12.0
+
+                duoSingleMasterLeadingConstraint?.constant = dockLeftBand
+                duoSingleMasterTrailingConstraint?.constant = -dockRightBand
+
+                if activeSettingsLayoutModeKey != modeKey {
+                    deactivateAllLayoutConstraintGroups()
+                    NSLayoutConstraint.activate(duoSingleColumnConstraints)
+                }
+                masterTableView.insetsContentViewsToSafeArea = false
+                let bottomInset: CGFloat = snapshot.usesBottomFloatingDock ? 96.0 : 28.0
+                masterTableView.contentInset.bottom = bottomInset
+                masterTableView.verticalScrollIndicatorInsets.bottom = bottomInset
+                detailNavController.additionalSafeAreaInsets = .zero
+                verticalDivider.isHidden = true
+                detailContainerView.isHidden = true
+            }
+
+            let modeChanged = (activeSettingsLayoutModeKey != modeKey) || (isRegularSplitActive != wantSplit)
+            activeSettingsLayoutModeKey = modeKey
+            isRegularSplitActive = wantSplit
+            if modeChanged {
+                if wantSplit {
+                    if !store.isPrivacySpaceUnlocked && selectedCategory == .privacy {
+                        selectedCategory = .sources
+                    }
+                    showDetailInPlace(for: selectedCategory)
+                }
+                updatePrivacyHeaderBanner(force: true)
+                masterTableView.reloadData()
+            }
+            return
+        }
+
+        // Standard iPad / compact iPhone / iPad .formSheet behavior (preserved intact).
+        let isRegular = shouldUseTwoColumnLayout(for: traits)
+        let modeKey = isRegular ? "standard_regular" : "standard_compact"
+        guard modeKey != activeSettingsLayoutModeKey || isRegular != isRegularSplitActive else { return }
+        activeSettingsLayoutModeKey = modeKey
+        isRegularSplitActive = isRegular
+        isDuoTabletopSplitActive = false
+        isDuoBookSplitActive = false
+
+        NSLayoutConstraint.deactivate(duoHeaderConstraints)
+        NSLayoutConstraint.activate(defaultHeaderConstraints)
+        deactivateAllLayoutConstraintGroups()
         NSLayoutConstraint.activate(isRegular ? regularConstraints : compactConstraints)
+        masterTableView.insetsContentViewsToSafeArea = true
+        detailNavController.additionalSafeAreaInsets = .zero
 
         inlineHeaderView.isHidden = isRegular
         inlineSearchBar.isHidden = isRegular
@@ -834,7 +1225,7 @@ public final class SettingsSplitViewController: UIViewController,
         case .about:
             let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            return (ver?.isEmpty == false) ? ver! : "0.8.0"
+            return (ver?.isEmpty == false) ? ver! : "0.8.12"
         }
     }
 

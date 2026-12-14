@@ -1,5 +1,6 @@
 // Copyright (C) 2026 Pilipala. SPDX-License-Identifier: GPL-3.0-only
 
+import CryptoKit
 import Foundation
 
 public struct NetdiskDriveInfo: Hashable, Identifiable, Sendable {
@@ -221,13 +222,13 @@ public enum NetdiskSessionValidator {
         "token", "cookie", "null", "undefined", "none", "empty", "test", "xxxx", "xxxxxx",
     ]
 
-    private static func containsForbiddenControl(_ text: String) -> Bool {
+    internal static func containsForbiddenControl(_ text: String) -> Bool {
         text.unicodeScalars.contains { scalar in
             scalar.value == 0x0D || scalar.value == 0x0A || scalar.value == 0x00 || scalar.value == 0x7F
         }
     }
 
-    private static func isPlaceholderValue(_ text: String) -> Bool {
+    internal static func isPlaceholderValue(_ text: String) -> Bool {
         let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lower.isEmpty { return true }
         if exactPlaceholders.contains(lower) { return true }
@@ -244,7 +245,7 @@ public enum NetdiskSessionValidator {
         return false
     }
 
-    private static func stripCookieHeaderPrefix(_ text: String) -> String {
+    internal static func stripCookieHeaderPrefix(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.lowercased().hasPrefix("cookie:") {
             return String(trimmed.dropFirst("cookie:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -265,7 +266,7 @@ public enum NetdiskSessionValidator {
         }
 
         switch key {
-        case "quark", "uc":
+        case "quark":
             let cookieStr = extractCookieHeader(driveKey: key, credential: trimmed)
             guard !cookieStr.isEmpty, !containsForbiddenControl(cookieStr) else { return false }
             let pairs = parseCookiePairs(cookieStr)
@@ -276,6 +277,10 @@ public enum NetdiskSessionValidator {
                 return false
             }
             return true
+
+        case "uc":
+            let dual = NetdiskService.parseUcDualCredential(trimmed)
+            return dual.hasPcCookie || dual.hasTvToken
 
         case "baidu":
             let cookieStr = extractCookieHeader(driveKey: key, credential: trimmed)
@@ -404,7 +409,7 @@ public enum NetdiskSessionValidator {
         return isUsableOpaqueToken(extracted, minLength: 16)
     }
 
-    private static func looksLikeUrlOrFilePath(_ raw: String) -> Bool {
+    internal static func looksLikeUrlOrFilePath(_ raw: String) -> Bool {
         let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return false }
         if lower.hasPrefix("http://")
@@ -525,6 +530,12 @@ public enum NetdiskSessionValidator {
     }
 
     public static func extractCookieHeader(driveKey: String, credential: String) -> String {
+        let rawKey = driveKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let key = NetdiskProvider.fromKey(rawKey)?.rawValue ?? rawKey
+        if key == "uc" {
+            let dual = NetdiskService.parseUcDualCredential(credential)
+            return dual.hasPcCookie ? dual.pcCookie : ""
+        }
         let trimmed = stripCookieHeaderPrefix(credential)
         if trimmed.hasPrefix("{"),
            let data = trimmed.data(using: .utf8),
@@ -837,11 +848,442 @@ public final class RedirectCookieCapturingDelegate: NSObject, URLSessionTaskDele
 /// Native QR & web-auth service supporting all 11 netdisks:
 /// Quark, UC, AliyunDrive, Baidu, 115, Xunlei, Guangya, Tianyi, Yidong, 123Pan, and PikPak.
 public final class NetdiskService: @unchecked Sendable {
+    public static let shared = NetdiskService()
+
     public static let desktopChromeUA =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
     public static let aliPassportHosts: [String] = ["passport.alipan.com", "passport.aliyundrive.com"]
     private static let aliHostCookieKey = "__marco_ali_host"
+
+    // UC TV OpenAPI protocol constants (bare host constants; URLs built strictly via URLComponents)
+    public static let ucTvOpenApiHost = "open-api-drive.uc.cn"
+    public static let ucTvTokenExchangeHost = "api.extscreen.com"
+    public static let ucTvClientId = "5acf882d27b74502b7040b0c65519aa7"
+    public static let ucTvSignKey = "l3srvtd7p42l0d0x1u8d7yc8ye9kki4d"
+    public static let ucTvAppVer = "1.6.8"
+    public static let ucTvChannel = "UCTVOFFICIALWEB"
+    public static let ucTvUserAgent =
+        "Mozilla/5.0 (Linux; U; Android 13; zh-cn; M2004J7AC Build/UKQ1.231108.001) AppleWebKit/533.1 (KHTML, like Gecko) Mobile Safari/533.1"
+
+    /// Structured dual-credential container for UC Netdisk combining PC browser cookie (`__pus`/`__puus`)
+    /// with UC TV OpenAPI OAuth token (`access_token`, `refresh_token`, `device_id`) for free original-quality acceleration.
+    public struct UcDualCredential: Equatable, Sendable {
+        public var pcCookie: String
+        public var tvAccessToken: String
+        public var tvRefreshToken: String
+        public var tvDeviceId: String
+        public var tvExpiresAtMs: Int64
+        public var tvRawTokenJson: String
+        public var hasPcCookie: Bool
+        public var hasTvToken: Bool
+        public var isDualReady: Bool
+
+        public init(
+            pcCookie: String = "",
+            tvAccessToken: String = "",
+            tvRefreshToken: String = "",
+            tvDeviceId: String = "",
+            tvExpiresAtMs: Int64 = 0,
+            tvRawTokenJson: String = "",
+            hasPcCookie: Bool? = nil,
+            hasTvToken: Bool? = nil,
+            isDualReady: Bool? = nil
+        ) {
+            self.pcCookie = pcCookie
+            self.tvAccessToken = tvAccessToken
+            self.tvRefreshToken = tvRefreshToken
+            self.tvDeviceId = tvDeviceId
+            self.tvExpiresAtMs = tvExpiresAtMs
+            self.tvRawTokenJson = tvRawTokenJson
+            let computedPc = !pcCookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let computedTv = !tvAccessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !tvRefreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            self.hasPcCookie = hasPcCookie ?? computedPc
+            self.hasTvToken = hasTvToken ?? computedTv
+            self.isDualReady = isDualReady ?? (self.hasPcCookie && self.hasTvToken)
+        }
+    }
+
+    public static func generateUcTvDeviceId() -> String {
+        let seed = "\(Int64(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString)"
+        let digest = Insecure.MD5.hash(data: Data(seed.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func buildUcTvSignedHeaders(
+        method: String,
+        pathname: String,
+        deviceId: String,
+        timestampMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) -> (headers: [String: String], reqId: String, timestamp: String) {
+        let normalizedMethod = method.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let timestamp = String(timestampMs)
+        let reqIdDigest = Insecure.MD5.hash(data: Data("\(deviceId)\(timestamp)".utf8))
+        let reqId = reqIdDigest.map { String(format: "%02x", $0) }.joined()
+        let signInput = "\(normalizedMethod)&\(pathname)&\(timestamp)&\(ucTvSignKey)"
+        let tokenDigest = SHA256.hash(data: Data(signInput.utf8))
+        let xPanToken = tokenDigest.map { String(format: "%02x", $0) }.joined()
+        let headers: [String: String] = [
+            "Accept": "application/json, text/plain, */*",
+            "User-Agent": ucTvUserAgent,
+            "x-pan-tm": timestamp,
+            "x-pan-token": xPanToken,
+            "x-pan-client-id": ucTvClientId,
+        ]
+        return (headers: headers, reqId: reqId, timestamp: timestamp)
+    }
+
+    public static func buildUcTvOpenApiUrl(pathname: String, queryItems: [URLQueryItem]) -> URL? {
+        var comps = URLComponents()
+        comps.scheme = "https"
+        comps.host = ucTvOpenApiHost
+        comps.path = pathname
+        comps.queryItems = queryItems
+        return comps.url
+    }
+
+    public static func buildUcTvTokenExchangeUrl() -> URL? {
+        var comps = URLComponents()
+        comps.scheme = "http"
+        comps.host = ucTvTokenExchangeHost
+        comps.path = "/ucdrive/token"
+        return comps.url
+    }
+
+    internal static func buildUcTvTokenRequestBody(
+        deviceId: String,
+        code: String? = nil,
+        refreshToken: String? = nil,
+        timestampMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) -> [String: Any] {
+        let timestamp = String(timestampMs)
+        let reqIdDigest = Insecure.MD5.hash(data: Data("\(deviceId)\(timestamp)".utf8))
+        let reqId = reqIdDigest.map { String(format: "%02x", $0) }.joined()
+        var body: [String: Any] = [
+            "req_id": reqId,
+            "app_ver": ucTvAppVer,
+            "device_id": deviceId,
+            "device_brand": "Xiaomi",
+            "platform": "tv",
+            "device_name": "M2004J7AC",
+            "device_model": "M2004J7AC",
+            "build_device": "M2004J7AC",
+            "build_product": "M2004J7AC",
+            "device_gpu": "Adreno (TM) 550",
+            "activity_rect": "{}",
+            "channel": ucTvChannel,
+        ]
+        if let code = code, !code.isEmpty {
+            body["code"] = code
+        }
+        if let refreshToken = refreshToken, !refreshToken.isEmpty {
+            body["refresh_token"] = refreshToken
+        }
+        return body
+    }
+
+    internal static func parseUcTvTokenExchangeResponse(
+        data: Data,
+        deviceId: String,
+        fallbackRefreshToken: String = ""
+    ) throws -> UcDualCredential {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw MarcoError.invalidFormat("UC TV 令牌服务响应不是有效的 JSON 对象")
+        }
+        let tokenData = (root["data"] as? [String: Any]) ?? root
+        func cleanStr(_ any: Any?) -> String {
+            guard let any = any, !(any is NSNull) else { return "" }
+            if let s = any as? String { return s.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if let n = any as? NSNumber { return n.stringValue }
+            return ""
+        }
+        func toInt64(_ any: Any?) -> Int64 {
+            if let i = any as? Int64 { return i }
+            if let i = any as? Int { return Int64(i) }
+            if let n = any as? NSNumber { return n.int64Value }
+            if let s = any as? String, let v = Int64(s.trimmingCharacters(in: .whitespacesAndNewlines)) { return v }
+            return 0
+        }
+
+        let accessToken = cleanStr(tokenData["access_token"] ?? tokenData["accessToken"])
+        let parsedRefresh = cleanStr(tokenData["refresh_token"] ?? tokenData["refreshToken"])
+        let refreshToken = parsedRefresh.isEmpty ? fallbackRefreshToken.trimmingCharacters(in: .whitespacesAndNewlines) : parsedRefresh
+        let expiresIn = toInt64(tokenData["expires_in"] ?? tokenData["expiresIn"])
+        let explicitExpiresAt = toInt64(tokenData["expires_at_ms"] ?? tokenData["expiresAtMs"])
+        let expiresAtMs: Int64 = expiresIn > 0
+            ? (Int64(Date().timeIntervalSince1970 * 1000) + expiresIn * 1000)
+            : explicitExpiresAt
+
+        guard !accessToken.isEmpty || !refreshToken.isEmpty else {
+            let errMsg = cleanStr(root["message"] ?? root["error_info"] ?? root["msg"])
+            throw MarcoError.netdiskSessionExpired(
+                driveKey: "uc",
+                message: errMsg.isEmpty ? "UC TV 令牌换取或刷新失败，请重新扫码授权" : errMsg
+            )
+        }
+
+        var rawTokenObj: [String: Any] = [:]
+        if !accessToken.isEmpty { rawTokenObj["access_token"] = accessToken }
+        if !refreshToken.isEmpty { rawTokenObj["refresh_token"] = refreshToken }
+        if !deviceId.isEmpty { rawTokenObj["device_id"] = deviceId }
+        if expiresAtMs > 0 { rawTokenObj["expires_at_ms"] = expiresAtMs }
+        let rawJson: String = {
+            if let serialized = try? JSONSerialization.data(withJSONObject: rawTokenObj, options: [.sortedKeys]),
+               let text = String(data: serialized, encoding: .utf8)
+            {
+                return text
+            }
+            return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        }()
+
+        return UcDualCredential(
+            pcCookie: "",
+            tvAccessToken: accessToken,
+            tvRefreshToken: refreshToken,
+            tvDeviceId: deviceId,
+            tvExpiresAtMs: expiresAtMs,
+            tvRawTokenJson: rawJson,
+            hasPcCookie: false,
+            hasTvToken: true,
+            isDualReady: false
+        )
+    }
+
+    public static func parseUcDualCredential(_ raw: String?) -> UcDualCredential {
+        guard let raw = raw else { return UcDualCredential() }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.utf8.count <= NetdiskSessionValidator.maxCredentialBytes,
+              !NetdiskSessionValidator.containsForbiddenControl(trimmed),
+              !NetdiskSessionValidator.isPlaceholderValue(trimmed)
+        else {
+            return UcDualCredential()
+        }
+
+        func validatedPcCookie(_ candidate: String) -> String {
+            let cleaned = NetdiskSessionValidator.stripCookieHeaderPrefix(candidate)
+            guard !cleaned.isEmpty,
+                  !cleaned.hasPrefix("{"),
+                  !NetdiskSessionValidator.containsForbiddenControl(cleaned),
+                  !NetdiskSessionValidator.isPlaceholderValue(cleaned)
+            else {
+                return ""
+            }
+            let pairs = NetdiskSessionValidator.parseCookiePairs(cleaned)
+            let pus = pairs["__pus"] ?? ""
+            let puus = pairs["__puus"] ?? ""
+            if pus.isEmpty && puus.isEmpty { return "" }
+            if (!pus.isEmpty && NetdiskSessionValidator.isPlaceholderValue(pus))
+                || (!puus.isEmpty && NetdiskSessionValidator.isPlaceholderValue(puus))
+            {
+                return ""
+            }
+            return cleaned
+        }
+
+        func validatedTvToken(_ candidate: String) -> String {
+            let s = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !s.isEmpty,
+                  !(s.hasPrefix("{") && s.hasSuffix("}")),
+                  !NetdiskSessionValidator.containsForbiddenControl(s),
+                  !NetdiskSessionValidator.isPlaceholderValue(s),
+                  !NetdiskSessionValidator.looksLikeUrlOrFilePath(s)
+            else {
+                return ""
+            }
+            return s
+        }
+
+        func firstString(in dicts: [[String: Any]], keys: [String]) -> String {
+            for dict in dicts {
+                for key in keys {
+                    if let s = dict[key] as? String {
+                        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !t.isEmpty { return t }
+                    }
+                }
+                for key in keys {
+                    let lk = key.lowercased()
+                    for (dk, dv) in dict where dk.lowercased() == lk {
+                        if let s = dv as? String {
+                            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !t.isEmpty { return t }
+                        }
+                    }
+                }
+            }
+            return ""
+        }
+
+        func firstInt64(in dicts: [[String: Any]], keys: [String]) -> Int64 {
+            for dict in dicts {
+                for key in keys {
+                    guard let val = dict[key], !(val is NSNull) else { continue }
+                    if let i = val as? Int64, i > 0 { return i }
+                    if let i = val as? Int, i > 0 { return Int64(i) }
+                    if let n = val as? NSNumber, n.int64Value > 0 { return n.int64Value }
+                    if let s = val as? String, let parsed = Int64(s.trimmingCharacters(in: .whitespacesAndNewlines)), parsed > 0 {
+                        return parsed
+                    }
+                }
+            }
+            return 0
+        }
+
+        if trimmed.hasPrefix("{"),
+           let data = trimmed.data(using: .utf8),
+           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        {
+            var searchDicts: [[String: Any]] = [json]
+            var explicitRawTvJson = ""
+            if let tvStr = (json["tv_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !tvStr.isEmpty {
+                explicitRawTvJson = tvStr
+                if tvStr.hasPrefix("{"),
+                   let tvData = tvStr.data(using: .utf8),
+                   let tvObj = (try? JSONSerialization.jsonObject(with: tvData)) as? [String: Any]
+                {
+                    searchDicts.append(tvObj)
+                }
+            } else if let tvObj = json["tv_token"] as? [String: Any] {
+                searchDicts.append(tvObj)
+                if let tvBytes = try? JSONSerialization.data(withJSONObject: tvObj, options: [.sortedKeys]),
+                   let tvStr = String(data: tvBytes, encoding: .utf8)
+                {
+                    explicitRawTvJson = tvStr
+                }
+            }
+            if let dataObj = json["data"] as? [String: Any] {
+                searchDicts.append(dataObj)
+            }
+
+            let pcCookie = validatedPcCookie(
+                firstString(in: [json], keys: ["cookie", "uc_cookie", "ucCookie", "pc_cookie", "pcCookie"])
+            )
+            let tvAccessToken = validatedTvToken(
+                firstString(in: searchDicts, keys: ["access_token", "accessToken", "tv_access_token", "tvAccessToken"])
+            )
+            let tvRefreshToken = validatedTvToken(
+                firstString(in: searchDicts, keys: ["refresh_token", "refreshToken", "tv_refresh_token", "tvRefreshToken", "uc_refresh_token"])
+            )
+            let tvDeviceId = validatedTvToken(
+                firstString(in: searchDicts, keys: ["device_id", "deviceId", "tv_device_id", "tvDeviceId", "Wex_ucpan_device_id"])
+            )
+            let tvExpiresAtMs = firstInt64(
+                in: searchDicts,
+                keys: ["expires_at_ms", "expiresAtMs", "expires_at", "expiresAt"]
+            )
+
+            let hasPc = !pcCookie.isEmpty
+            let hasTv = !tvAccessToken.isEmpty || !tvRefreshToken.isEmpty
+            var tvRawJson = ""
+            if hasTv {
+                if !explicitRawTvJson.isEmpty {
+                    tvRawJson = explicitRawTvJson
+                } else {
+                    var inner: [String: Any] = [:]
+                    if !tvAccessToken.isEmpty { inner["access_token"] = tvAccessToken }
+                    if !tvRefreshToken.isEmpty { inner["refresh_token"] = tvRefreshToken }
+                    if !tvDeviceId.isEmpty { inner["device_id"] = tvDeviceId }
+                    if tvExpiresAtMs > 0 { inner["expires_at_ms"] = tvExpiresAtMs }
+                    if let d = try? JSONSerialization.data(withJSONObject: inner, options: [.sortedKeys]),
+                       let s = String(data: d, encoding: .utf8)
+                    {
+                        tvRawJson = s
+                    }
+                }
+            }
+
+            return UcDualCredential(
+                pcCookie: pcCookie,
+                tvAccessToken: tvAccessToken,
+                tvRefreshToken: tvRefreshToken,
+                tvDeviceId: tvDeviceId,
+                tvExpiresAtMs: tvExpiresAtMs,
+                tvRawTokenJson: tvRawJson,
+                hasPcCookie: hasPc,
+                hasTvToken: hasTv,
+                isDualReady: hasPc && hasTv
+            )
+        }
+
+        let pc = validatedPcCookie(trimmed)
+        if !pc.isEmpty {
+            return UcDualCredential(
+                pcCookie: pc,
+                hasPcCookie: true,
+                hasTvToken: false,
+                isDualReady: false
+            )
+        }
+        return UcDualCredential()
+    }
+
+    public static func mergeUcDualCredential(
+        existing: String?,
+        pcCookie: String? = nil,
+        tvAccessToken: String? = nil,
+        tvRefreshToken: String? = nil,
+        tvDeviceId: String? = nil,
+        tvExpiresAtMs: Int64? = nil,
+        tvRawTokenJson: String? = nil
+    ) -> String {
+        let base = parseUcDualCredential(existing)
+        let nextPcCookie: String = {
+            if let pc = pcCookie {
+                return NetdiskSessionValidator.stripCookieHeaderPrefix(pc)
+            }
+            return base.pcCookie
+        }()
+        let nextAccess = tvAccessToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? base.tvAccessToken
+        let nextRefresh = tvRefreshToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? base.tvRefreshToken
+        let nextDevice = tvDeviceId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? base.tvDeviceId
+        let nextExpires = tvExpiresAtMs ?? base.tvExpiresAtMs
+        let tvScalarUpdated = (tvAccessToken != nil || tvRefreshToken != nil || tvDeviceId != nil || tvExpiresAtMs != nil)
+        let nextRaw: String = {
+            if let explicit = tvRawTokenJson {
+                return explicit.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return tvScalarUpdated ? "" : base.tvRawTokenJson
+        }()
+
+        let hasTvFields = !nextAccess.isEmpty || !nextRefresh.isEmpty || !nextRaw.isEmpty
+        if !hasTvFields {
+            return nextPcCookie
+        }
+
+        var payload: [String: Any] = [:]
+        if !nextPcCookie.isEmpty { payload["cookie"] = nextPcCookie }
+        if !nextAccess.isEmpty { payload["access_token"] = nextAccess }
+        if !nextRefresh.isEmpty { payload["refresh_token"] = nextRefresh }
+        if !nextDevice.isEmpty { payload["device_id"] = nextDevice }
+        if nextExpires > 0 { payload["expires_at_ms"] = nextExpires }
+
+        let effectiveRaw: String = {
+            if !nextRaw.isEmpty { return nextRaw }
+            var inner: [String: Any] = [:]
+            if !nextAccess.isEmpty { inner["access_token"] = nextAccess }
+            if !nextRefresh.isEmpty { inner["refresh_token"] = nextRefresh }
+            if !nextDevice.isEmpty { inner["device_id"] = nextDevice }
+            if nextExpires > 0 { inner["expires_at_ms"] = nextExpires }
+            if let data = try? JSONSerialization.data(withJSONObject: inner, options: [.sortedKeys]),
+               let str = String(data: data, encoding: .utf8)
+            {
+                return str
+            }
+            return ""
+        }()
+        if !effectiveRaw.isEmpty {
+            payload["tv_token"] = effectiveRaw
+        }
+
+        guard let serialized = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+              let jsonString = String(data: serialized, encoding: .utf8)
+        else {
+            return nextPcCookie
+        }
+        return jsonString
+    }
 
     private let session: URLSession
     private let redirectDelegate: RedirectCookieCapturingDelegate
@@ -871,6 +1313,8 @@ public final class NetdiskService: @unchecked Sendable {
     public static func canonicalDriveKey(_ driveKey: String) -> String {
         let rawKey = driveKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch rawKey {
+        case "uc_tv", "uctv":
+            return "uc_tv"
         case "drive115", "115", "pan115", "115pan":
             return "115"
         case "ali", "alipan", "aliyundrive", "aliyun":
@@ -1144,6 +1588,7 @@ public final class NetdiskService: @unchecked Sendable {
         switch key {
         case "quark": return try await startQuarkQrSession()
         case "uc": return try await startUcQrSession()
+        case "uc_tv": return try await startUcTvQrSession()
         case "baidu": return try await startBaiduQrSession()
         case "ali": return try await startAliQrSession()
         case "115": return try await start115QrSession()
@@ -1158,6 +1603,12 @@ public final class NetdiskService: @unchecked Sendable {
         switch key {
         case "quark": return await pollQuarkQrSession(qrSession)
         case "uc": return await pollUcQrSession(qrSession)
+        case "uc_tv":
+            do {
+                return try await pollUcTvQrSession(qrSession)
+            } catch {
+                return NetdiskPollResult(state: .error, message: "UC TV 扫码轮询异常：\(error.localizedDescription)")
+            }
         case "baidu": return await pollBaiduQrSession(qrSession)
         case "ali": return await pollAliQrSession(qrSession)
         case "115": return await poll115QrSession(qrSession)
@@ -1335,6 +1786,186 @@ public final class NetdiskService: @unchecked Sendable {
         } catch {
             return NetdiskPollResult(state: .error, message: "UC 扫码轮询异常：\(error.localizedDescription)")
         }
+    }
+
+    // MARK: - 2B. UC TV OpenAPI QR & Token Refresh
+
+    public func startUcTvQrSession(existingDeviceId: String? = nil) async throws -> NetdiskQrSession {
+        let trimmedExisting = (existingDeviceId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let deviceId = trimmedExisting.isEmpty ? Self.generateUcTvDeviceId() : trimmedExisting
+        let pathname = "/oauth/authorize"
+        let signed = Self.buildUcTvSignedHeaders(method: "GET", pathname: pathname, deviceId: deviceId)
+        let queryItems: [URLQueryItem] = [
+            URLQueryItem(name: "req_id", value: signed.reqId),
+            URLQueryItem(name: "access_token", value: ""),
+            URLQueryItem(name: "app_ver", value: Self.ucTvAppVer),
+            URLQueryItem(name: "device_id", value: deviceId),
+            URLQueryItem(name: "device_brand", value: "Xiaomi"),
+            URLQueryItem(name: "platform", value: "tv"),
+            URLQueryItem(name: "device_name", value: "M2004J7AC"),
+            URLQueryItem(name: "device_model", value: "M2004J7AC"),
+            URLQueryItem(name: "build_device", value: "M2004J7AC"),
+            URLQueryItem(name: "build_product", value: "M2004J7AC"),
+            URLQueryItem(name: "device_gpu", value: "Adreno (TM) 550"),
+            URLQueryItem(name: "activity_rect", value: "{}"),
+            URLQueryItem(name: "channel", value: Self.ucTvChannel),
+            URLQueryItem(name: "auth_type", value: "code"),
+            URLQueryItem(name: "client_id", value: Self.ucTvClientId),
+            URLQueryItem(name: "scope", value: "netdisk"),
+            URLQueryItem(name: "qrcode", value: "1"),
+            URLQueryItem(name: "qr_width", value: "460"),
+            URLQueryItem(name: "qr_height", value: "460"),
+        ]
+        guard let url = Self.buildUcTvOpenApiUrl(pathname: pathname, queryItems: queryItems) else {
+            throw MarcoError.invalidFormat("无法构造 UC TV 扫码授权地址")
+        }
+        let (data, resp, cookies) = try await sendRequestWithCookies(
+            urlString: url.absoluteString,
+            headers: signed.headers
+        )
+        if let http = resp, !(200...299).contains(http.statusCode) {
+            throw MarcoError.networkFailure("获取 UC TV 二维码失败（HTTP \(http.statusCode)）")
+        }
+        let root = try parseJsonObject(data)
+        let status = intValue(root["status"], defaultValue: -1)
+        let rawQr = stringValue(root["qr_data"])
+        let cleanQr = rawQr
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let queryToken = stringValue(root["query_token"])
+        guard status == 0, !cleanQr.isEmpty, !queryToken.isEmpty else {
+            let errMsg = stringValue(root["error_info"]).isEmpty ? stringValue(root["message"]) : stringValue(root["error_info"])
+            throw MarcoError.networkFailure(errMsg.isEmpty ? "获取 UC TV 扫码二维码失败" : errMsg)
+        }
+        let qrUrl = cleanQr.lowercased().hasPrefix("data:image/")
+            ? cleanQr
+            : "data:image/png;base64,\(cleanQr)"
+        return NetdiskQrSession(
+            driveKey: "uc_tv",
+            token: queryToken,
+            qrUrl: qrUrl,
+            ck: deviceId,
+            timestampToken: signed.reqId,
+            sessionCookies: cookies
+        )
+    }
+
+    public func pollUcTvQrSession(_ session: NetdiskQrSession) async throws -> NetdiskPollResult {
+        let trimmedDevice = session.ck.trimmingCharacters(in: .whitespacesAndNewlines)
+        let deviceId = trimmedDevice.isEmpty ? Self.generateUcTvDeviceId() : trimmedDevice
+        let pathname = "/oauth/code"
+        let signed = Self.buildUcTvSignedHeaders(method: "GET", pathname: pathname, deviceId: deviceId)
+        let queryItems: [URLQueryItem] = [
+            URLQueryItem(name: "req_id", value: signed.reqId),
+            URLQueryItem(name: "access_token", value: ""),
+            URLQueryItem(name: "app_ver", value: Self.ucTvAppVer),
+            URLQueryItem(name: "device_id", value: deviceId),
+            URLQueryItem(name: "device_brand", value: "Xiaomi"),
+            URLQueryItem(name: "platform", value: "tv"),
+            URLQueryItem(name: "device_name", value: "M2004J7AC"),
+            URLQueryItem(name: "device_model", value: "M2004J7AC"),
+            URLQueryItem(name: "build_device", value: "M2004J7AC"),
+            URLQueryItem(name: "build_product", value: "M2004J7AC"),
+            URLQueryItem(name: "device_gpu", value: "Adreno (TM) 550"),
+            URLQueryItem(name: "activity_rect", value: "{}"),
+            URLQueryItem(name: "channel", value: Self.ucTvChannel),
+            URLQueryItem(name: "client_id", value: Self.ucTvClientId),
+            URLQueryItem(name: "scope", value: "netdisk"),
+            URLQueryItem(name: "query_token", value: session.token),
+        ]
+        guard let pollUrl = Self.buildUcTvOpenApiUrl(pathname: pathname, queryItems: queryItems) else {
+            throw MarcoError.invalidFormat("无法构造 UC TV 扫码轮询地址")
+        }
+        let (data, resp, _) = try await sendRequestWithCookies(
+            urlString: pollUrl.absoluteString,
+            headers: signed.headers
+        )
+        if let http = resp, !(200...299).contains(http.statusCode) {
+            return NetdiskPollResult(state: .error, message: "UC TV 扫码状态查询失败（HTTP \(http.statusCode)）")
+        }
+        let root = try parseJsonObject(data)
+        let status = intValue(root["status"], defaultValue: -1)
+        let errno = intValue(root["errno"], defaultValue: -1)
+        let errorInfo = stringValue(root["error_info"]).isEmpty ? stringValue(root["message"]) : stringValue(root["error_info"])
+        let dataObj = root["data"] as? [String: Any]
+        let code = stringValue(root["code"]).isEmpty ? stringValue(dataObj?["code"]) : stringValue(root["code"])
+
+        if status == 0 && !code.isEmpty {
+            guard let tokenUrl = Self.buildUcTvTokenExchangeUrl() else {
+                throw MarcoError.invalidFormat("无法构造 UC TV 令牌换取地址")
+            }
+            let bodyObj = Self.buildUcTvTokenRequestBody(deviceId: deviceId, code: code)
+            let bodyData = try JSONSerialization.data(withJSONObject: bodyObj)
+            let (tokenData, tokenResp, _) = try await sendRequestWithCookies(
+                urlString: tokenUrl.absoluteString,
+                method: "POST",
+                headers: [
+                    "Accept": "application/json, text/plain, */*",
+                    "Content-Type": "application/json; charset=utf-8",
+                    "User-Agent": Self.ucTvUserAgent,
+                ],
+                body: bodyData
+            )
+            if let http = tokenResp, !(200...299).contains(http.statusCode) {
+                return NetdiskPollResult(state: .error, message: "UC TV 令牌换取失败（HTTP \(http.statusCode)）")
+            }
+            let exchanged = try Self.parseUcTvTokenExchangeResponse(data: tokenData, deviceId: deviceId)
+            let mergedCredential = Self.mergeUcDualCredential(
+                existing: nil,
+                pcCookie: nil,
+                tvAccessToken: exchanged.tvAccessToken,
+                tvRefreshToken: exchanged.tvRefreshToken,
+                tvDeviceId: deviceId,
+                tvExpiresAtMs: exchanged.tvExpiresAtMs,
+                tvRawTokenJson: exchanged.tvRawTokenJson
+            )
+            return NetdiskPollResult(
+                state: .confirmed,
+                message: "UC TV 原画极速令牌已授权",
+                credential: mergedCredential
+            )
+        }
+
+        if errno == 11003 || errorInfo.contains("未确认") {
+            return NetdiskPollResult(state: .waiting, message: "等待 UC App 扫码确认 TV 极速授权…")
+        }
+        if errorInfo.contains("过期") || errorInfo.contains("失效") {
+            return NetdiskPollResult(state: .expired, message: "UC TV 二维码已过期，请刷新重试")
+        }
+        return NetdiskPollResult(state: .error, message: errorInfo.isEmpty ? "UC TV 扫码授权失败" : errorInfo)
+    }
+
+    public func refreshUcTvToken(refreshToken: String, deviceId: String) async throws -> UcDualCredential {
+        let cleanRefresh = refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanRefresh.isEmpty else {
+            throw MarcoError.netdiskAuthRequired(driveKey: "uc", message: "缺少 UC TV 刷新令牌，请重新扫码授权")
+        }
+        let trimmedDevice = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveDeviceId = trimmedDevice.isEmpty ? Self.generateUcTvDeviceId() : trimmedDevice
+        guard let tokenUrl = Self.buildUcTvTokenExchangeUrl() else {
+            throw MarcoError.invalidFormat("无法构造 UC TV 令牌刷新地址")
+        }
+        let bodyObj = Self.buildUcTvTokenRequestBody(deviceId: effectiveDeviceId, refreshToken: cleanRefresh)
+        let bodyData = try JSONSerialization.data(withJSONObject: bodyObj)
+        let (tokenData, tokenResp, _) = try await sendRequestWithCookies(
+            urlString: tokenUrl.absoluteString,
+            method: "POST",
+            headers: [
+                "Accept": "application/json, text/plain, */*",
+                "Content-Type": "application/json; charset=utf-8",
+                "User-Agent": Self.ucTvUserAgent,
+            ],
+            body: bodyData
+        )
+        if let http = tokenResp, !(200...299).contains(http.statusCode) {
+            throw MarcoError.networkFailure("UC TV 令牌刷新失败（HTTP \(http.statusCode)）")
+        }
+        return try Self.parseUcTvTokenExchangeResponse(
+            data: tokenData,
+            deviceId: effectiveDeviceId,
+            fallbackRefreshToken: cleanRefresh
+        )
     }
 
     // MARK: - 3. Baidu

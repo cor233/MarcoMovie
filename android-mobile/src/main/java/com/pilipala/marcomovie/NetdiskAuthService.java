@@ -99,7 +99,12 @@ final class NetdiskAuthService {
             this(state, credential, ownerId, message, "");
         }
 
-        PollResult(String state, String credential, String ownerId, String message, String quarkServiceTicket) {
+        PollResult(
+                String state,
+                String credential,
+                String ownerId,
+                String message,
+                String quarkServiceTicket) {
             this.state = state;
             this.credential = credential == null ? "" : credential;
             this.ownerId = ownerId == null ? "" : ownerId;
@@ -317,14 +322,22 @@ final class NetdiskAuthService {
         }
     }
 
-    private String fetchQuarkMobileTicket(String scanTicket, Map<String, String> cookies, Map<String, String> headers) {
+    private String fetchQuarkMobileTicket(
+            String scanTicket, Map<String, String> cookies, Map<String, String> headers) {
         Map<String, String> requestHeaders = new LinkedHashMap<>(headers);
         for (String client : new String[] {"h5", "pc"}) {
             try {
                 requestHeaders.put("Cookie", formatCookieMap(cookies));
-                HttpResult response = httpGet(
-                        endpoints.quarkPanBase + "/account/mobileinfo?pr=ucpro&fr=" + client
-                                + "&st=" + urlEncode(scanTicket), requestHeaders, 6500, cookies);
+                HttpResult response =
+                        httpGet(
+                                endpoints.quarkPanBase
+                                        + "/account/mobileinfo?pr=ucpro&fr="
+                                        + client
+                                        + "&st="
+                                        + urlEncode(scanTicket),
+                                requestHeaders,
+                                6500,
+                                cookies);
                 if (response.code != 200) continue;
                 JSONObject json = parseJson(response.body);
                 JSONObject data = json.optJSONObject("data");

@@ -15,7 +15,31 @@ final class MediaContentProbe {
     static final int MAX_BYTES = 512, BUDGET_MS = 3000;
 
     static boolean disguisedPath(String path) {
-        return path != null && path.toLowerCase(Locale.ROOT).matches(".*\\.(iso|mp3)$");
+        if (path == null) return false;
+        String lower = path.trim().toLowerCase(Locale.ROOT);
+        return lower.endsWith(".iso") || lower.endsWith(".mp3");
+    }
+
+    static boolean needsSignature(String path, String episode, String fileName, String mime) {
+        return disguisedPath(path)
+                || disguisedPath(episode)
+                || disguisedPath(fileName)
+                || (mime != null && mime.toLowerCase(Locale.ROOT).contains("iso9660"));
+    }
+
+    /** Only used for file-backed descriptors. The caller skips non-seekable provider streams. */
+    static String probeFile(InputStream stream) throws java.io.IOException {
+        byte[] prefix = new byte[MAX_BYTES];
+        int count = 0;
+        while (count < prefix.length) {
+            RequestScope.checkCurrent();
+            int read = stream.read(prefix, count, prefix.length - count);
+            if (read <= 0) break;
+            count += read;
+            String mime = classify(prefix, count, null);
+            if (mime != null) return mime;
+        }
+        return null;
     }
 
     static boolean starts(byte[] b, int n, int... magic) {

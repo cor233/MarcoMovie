@@ -255,6 +255,9 @@ public final class Cms {
         public final Map<String, String> headers = new LinkedHashMap<>();
         public boolean requiresParser;
         public boolean searchable = true;
+        public boolean quickSearch = true;
+        public boolean changeable = true;
+        public int timeout;
         public Object ext;
         public boolean extTooLarge;
         public transient Config ownerConfig;
@@ -274,6 +277,9 @@ public final class Cms {
             copy.headers.putAll(headers);
             copy.requiresParser = requiresParser;
             copy.searchable = searchable;
+            copy.quickSearch = quickSearch;
+            copy.changeable = changeable;
+            copy.timeout = timeout;
             copy.ext = runtimeExt;
             copy.extTooLarge = extTooLarge;
             copy.ownerConfig = ownerConfig;
@@ -1261,6 +1267,10 @@ public final class Cms {
                 s.playUrl = defaultJsonParseUrl;
             }
             s.searchable = Json.integer(j, "searchable", 1) != 0;
+            s.quickSearch = Json.integer(j, "quickSearch", 1) != 0;
+            s.changeable = Json.integer(j, "changeable", 1) != 0;
+            int rawTimeout = Json.integer(j, "timeout", 0);
+            s.timeout = rawTimeout > 0 ? Math.min(60, rawTimeout) : 0;
             Object rawExt = j.isNull("ext") ? null : j.opt("ext");
             if (rawExt == JSONObject.NULL
                     || JSONObject.NULL.equals(rawExt)
@@ -2624,8 +2634,13 @@ public final class Cms {
         // Track whether a non-idempotent POST body has started transmission across direct, UA
         // fallback, and DoH phases. Once true, never resend on 403 or post-send read failures.
         final boolean[] bodyWritten = {false};
+        final boolean searchFast = RequestScope.isSearchFastFail();
+        final int directConnectTimeout =
+                searchFast ? RequestScope.boundedTimeoutMs(4500, 1500) : 12000;
         final int directReadTimeout =
-                directReadTimeoutMsOverride > 0 ? directReadTimeoutMsOverride : 18000;
+                directReadTimeoutMsOverride > 0
+                        ? directReadTimeoutMsOverride
+                        : (searchFast ? RequestScope.boundedTimeoutMs(6500, 2000) : 18000);
         try {
             String directRes =
                     fetchOnce(
@@ -2636,7 +2651,7 @@ public final class Cms {
                             false,
                             false,
                             null,
-                            12000,
+                            directConnectTimeout,
                             directReadTimeout,
                             null,
                             bodyWritten,
@@ -2676,11 +2691,20 @@ public final class Cms {
                                 || (!(firstFailure instanceof UnknownHostException)
                                         && !(firstFailure instanceof ConnectException)
                                         && !(firstFailure instanceof SocketTimeoutException)));
-        String[] fallbackUas = {MOBILE_USER_AGENT, TVBOX_USER_AGENT, SAFARI_USER_AGENT, USER_AGENT};
-        if (tryUaFallback) {
+        String[] fallbackUas =
+                searchFast
+                        ? new String[] {MOBILE_USER_AGENT}
+                        : new String[] {
+                            MOBILE_USER_AGENT, TVBOX_USER_AGENT, SAFARI_USER_AGENT, USER_AGENT
+                        };
+        if (tryUaFallback && (!searchFast || RequestScope.remainingBudgetMs() > 2500)) {
             for (String candidateUa : fallbackUas) {
                 if (candidateUa.equals(primaryUa)) continue;
                 RequestScope.checkCurrent();
+                int uaConnectTimeout =
+                        searchFast ? RequestScope.boundedTimeoutMs(3500, 1200) : 12000;
+                int uaReadTimeout =
+                        searchFast ? RequestScope.boundedTimeoutMs(4500, 1500) : directReadTimeout;
                 try {
                     String uaRes =
                             fetchOnce(
@@ -2691,8 +2715,8 @@ public final class Cms {
                                     true,
                                     false,
                                     null,
-                                    12000,
-                                    directReadTimeout,
+                                    uaConnectTimeout,
+                                    uaReadTimeout,
                                     null,
                                     bodyWritten,
                                     rejectHtml);
@@ -2723,15 +2747,22 @@ public final class Cms {
 
         // Phase B: DoH resolution fallback against DNS pollution / blackhole / edge resets.
         // GET requests race up to 4 IPs concurrently; POST requests stay strictly single-write.
+        boolean allowDohRetry =
+                !bodyWritten[0] && (!searchFast || RequestScope.remainingBudgetMs() > 2500);
         List<InetAddress> dohAddrs =
-                bodyWritten[0] ? Collections.emptyList() : resolveViaDoh(initialUrl.getHost());
+                allowDohRetry ? resolveViaDoh(initialUrl.getHost()) : Collections.emptyList();
         if (!dohAddrs.isEmpty()) {
             String[] dohUas =
-                    primaryUa.equals(MOBILE_USER_AGENT)
-                            ? new String[] {primaryUa, TVBOX_USER_AGENT, SAFARI_USER_AGENT}
-                            : new String[] {
-                                primaryUa, MOBILE_USER_AGENT, TVBOX_USER_AGENT, SAFARI_USER_AGENT
-                            };
+                    searchFast
+                            ? new String[] {primaryUa}
+                            : (primaryUa.equals(MOBILE_USER_AGENT)
+                                    ? new String[] {primaryUa, TVBOX_USER_AGENT, SAFARI_USER_AGENT}
+                                    : new String[] {
+                                        primaryUa,
+                                        MOBILE_USER_AGENT,
+                                        TVBOX_USER_AGENT,
+                                        SAFARI_USER_AGENT
+                                    });
             DohRaceOutcome raceOut;
             try {
                 raceOut =
@@ -3176,7 +3207,7 @@ public final class Cms {
         throw new NonRetryableFetchException("来源重定向次数过多");
     }
 
-    private static HttpURLConnection openConnectionWithOverride(
+    static HttpURLConnection openConnectionWithOverride(
             URL url, InetAddress overrideIp, boolean forceDirect) throws IOException {
         if (overrideIp == null) {
             return openHttpConnection(url, forceDirect);
@@ -3657,11 +3688,27 @@ public final class Cms {
         }
     }
 
+    static final String PLACEHOLDER_TITLE = "未命名影片";
+
+    static boolean isPlaceholderTitle(String title) {
+        if (title == null) return true;
+        String trimmed = title.trim();
+        return trimmed.isEmpty() || PLACEHOLDER_TITLE.equals(trimmed);
+    }
+
+    static String resolveBestTitle(String primary, String fallback) {
+        if (!isPlaceholderTitle(primary)) return primary.trim();
+        if (!isPlaceholderTitle(fallback)) return fallback.trim();
+        return primary != null && !primary.trim().isEmpty() ? primary.trim() : PLACEHOLDER_TITLE;
+    }
+
     private static Video video(JSONObject j) {
         Video v = new Video();
         v.id = optSafeString(j, "vod_id", "");
-        String vTitle = optSafeString(j, "vod_name", "");
-        v.title = vTitle.isEmpty() ? "未命名影片" : vTitle;
+        String vTitle = optSafeString(j, "vod_name", "").trim();
+        if (vTitle.isEmpty()) vTitle = optSafeString(j, "name", "").trim();
+        if (vTitle.isEmpty()) vTitle = optSafeString(j, "title", "").trim();
+        v.title = vTitle.isEmpty() ? PLACEHOLDER_TITLE : vTitle;
         v.poster = optSafeString(j, "vod_pic", "");
         if (v.poster.isEmpty()) v.poster = optSafeString(j, "vod_pic_thumb", "");
         if (v.poster.isEmpty()) v.poster = optSafeString(j, "vod_pic_slide", "");
@@ -3768,7 +3815,8 @@ public final class Cms {
         if (v.id.isEmpty()) v.id = xmlTagValue(block, "vod_id");
         v.title = xmlTagValue(block, "name");
         if (v.title.isEmpty()) v.title = xmlTagValue(block, "vod_name");
-        if (v.title.isEmpty()) v.title = "未命名影片";
+        if (v.title.isEmpty()) v.title = xmlTagValue(block, "title");
+        if (v.title.isEmpty()) v.title = PLACEHOLDER_TITLE;
         v.poster = xmlTagValue(block, "pic");
         if (v.poster.isEmpty()) v.poster = xmlTagValue(block, "vod_pic");
         v.remarks = xmlTagValue(block, "note");

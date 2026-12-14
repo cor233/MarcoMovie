@@ -9,6 +9,9 @@ import XCTest
 #if canImport(CoreGraphics)
 import CoreGraphics
 #endif
+#if canImport(CoreText)
+import CoreText
+#endif
 #if canImport(ImageIO)
 import ImageIO
 #endif
@@ -668,6 +671,42 @@ final class V8SourceManagerCascadingVaultAndSpeedTests: XCTestCase {
         let searchData = try JSONSerialization.data(withJSONObject: searchJson)
         let imagesData = try JSONSerialization.data(withJSONObject: imagesJson)
 
+        let santiWordmarkPng: Data = try {
+            #if canImport(CoreText)
+            let w = 520
+            let h = 180
+            let cs = CGColorSpaceCreateDeviceRGB()
+            let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+            let ctx = try XCTUnwrap(
+                CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: bitmapInfo)
+            )
+            ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+            let font = CTFontCreateWithName("PingFangSC-Semibold" as CFString, 104.0, nil)
+            let fg = try XCTUnwrap(CGColor(colorSpace: cs, components: [1.0, 1.0, 1.0, 1.0]))
+            let attrs: [NSAttributedString.Key: Any] = [
+                NSAttributedString.Key(rawValue: kCTFontAttributeName as String): font,
+                NSAttributedString.Key(rawValue: kCTForegroundColorAttributeName as String): fg,
+                NSAttributedString.Key(rawValue: kCTKernAttributeName as String): NSNumber(value: 28.0),
+            ]
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: "三体", attributes: attrs) as CFAttributedString)
+            var asc: CGFloat = 0
+            var desc: CGFloat = 0
+            var lead: CGFloat = 0
+            let lw = CGFloat(CTLineGetTypographicBounds(line, &asc, &desc, &lead))
+            ctx.textMatrix = .identity
+            ctx.textPosition = CGPoint(x: (CGFloat(w) - lw) * 0.5, y: (CGFloat(h) - (asc + desc)) * 0.5 + desc)
+            CTLineDraw(line, ctx)
+            let cg = try XCTUnwrap(ctx.makeImage())
+            let mutable = NSMutableData()
+            let dest = try XCTUnwrap(CGImageDestinationCreateWithData(mutable as CFMutableData, "public.png" as CFString, 1, nil))
+            CGImageDestinationAddImage(dest, cg, nil)
+            XCTAssertTrue(CGImageDestinationFinalize(dest))
+            return mutable as Data
+            #else
+            return smallPng
+            #endif
+        }()
+
         V8MockURLProtocol.setHandler { req in
             guard let url = req.url else { return .fail(.badURL) }
             if url.path.contains("/3/search/multi") {
@@ -677,7 +716,7 @@ final class V8SourceManagerCascadingVaultAndSpeedTests: XCTestCase {
                 return .reply(statusCode: 200, headers: ["Content-Type": "application/json"], body: imagesData, delaySeconds: 0)
             }
             if url.path.contains("/santi_zh_logo.png") {
-                return .reply(statusCode: 200, headers: ["Content-Type": "image/png"], body: smallPng, delaySeconds: 0)
+                return .reply(statusCode: 200, headers: ["Content-Type": "image/png"], body: santiWordmarkPng, delaySeconds: 0)
             }
             return .reply(statusCode: 404, headers: [:], body: Data(), delaySeconds: 0)
         }
@@ -705,15 +744,28 @@ final class V8SourceManagerCascadingVaultAndSpeedTests: XCTestCase {
         XCTAssertEqual(tmdbSearchHits.count, 1, "Key-Art and ClearLogo must share ONE /3/search/multi call")
         XCTAssertEqual(tmdbImageApiHits.count, 1, "Key-Art and ClearLogo must share ONE /images call")
 
-        // 5E. TCP timeout trips TMDB circuit breaker immediately without futile DoH
+        // 5E. V25 3-strike policy: 1-2 consecutive TCP timeouts leave TMDB breaker closed; 3rd opens it
         let isolatedCoord = TmdbNetworkCoordinator(enablePathMonitor: false)
         V8MockURLProtocol.setHandler { _ in .fail(.timedOut) }
-        let failedData = await isolatedCoord.fetchApiData(
-            urlString: "https://api.themoviedb.org/3/search/multi?api_key=k&query=test",
-            session: session
-        )
-        XCTAssertNil(failedData)
-        XCTAssertTrue(isolatedCoord.isCircuitOpen(for: .api), "TCP timeout must immediately open TMDB API circuit breaker")
+        for attempt in 1...TmdbNetworkCoordinator.circuitBreakerFailureThreshold {
+            let failedData = await isolatedCoord.fetchApiData(
+                urlString: "https://api.themoviedb.org/3/search/multi?api_key=k&query=test\(attempt)",
+                session: session
+            )
+            XCTAssertNil(failedData)
+            XCTAssertEqual(isolatedCoord.consecutiveFailureCount(for: .api), attempt)
+            if attempt < TmdbNetworkCoordinator.circuitBreakerFailureThreshold {
+                XCTAssertFalse(
+                    isolatedCoord.isCircuitOpen(for: .api),
+                    "TCP timeout #\(attempt) must NOT prematurely open TMDB API circuit breaker"
+                )
+            } else {
+                XCTAssertTrue(
+                    isolatedCoord.isCircuitOpen(for: .api),
+                    "3rd consecutive TCP timeout must open TMDB API circuit breaker"
+                )
+            }
+        }
         #endif
     }
 

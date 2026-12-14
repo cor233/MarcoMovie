@@ -355,7 +355,7 @@ public final class NativePythonEngine implements SourceEngine {
                 "init".equals(method)
                         ? INIT_TIMEOUT_MS
                         : ("searchContent".equals(method)
-                                ? SEARCH_TIMEOUT_MS
+                                ? RequestScope.boundedTimeoutMs((int) SEARCH_TIMEOUT_MS, 2500)
                                 : OPERATION_TIMEOUT_MS);
         return runBounded(
                 () -> {
@@ -424,7 +424,12 @@ public final class NativePythonEngine implements SourceEngine {
 
     @Override
     public String search(String keyword, int page) throws Exception {
-        JSONArray args = new JSONArray().put(keyword).put(false).put(String.valueOf(page));
+        return search(keyword, page, false);
+    }
+
+    @Override
+    public String search(String keyword, int page, boolean quick) throws Exception {
+        JSONArray args = new JSONArray().put(keyword).put(quick).put(String.valueOf(page));
         return callPython("searchContent", args);
     }
 

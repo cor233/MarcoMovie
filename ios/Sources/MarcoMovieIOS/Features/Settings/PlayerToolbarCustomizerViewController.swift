@@ -44,8 +44,8 @@ public struct PlayerToolbarItemDescriptor: Hashable, Sendable {
         ),
         PlayerToolbarItemDescriptor(
             id: "danmu_subtitle",
-            title: "弹幕 / 字幕",
-            subtitle: "弹幕开关、弹幕设置与内封/外挂字幕",
+            title: "字幕/弹幕",
+            subtitle: "内封/外挂字幕轨、AI 精译与弹幕开关设置",
             symbolName: "captions.bubble.fill",
             lockedRequired: false
         ),

@@ -39,7 +39,7 @@ public struct CinemaCascadingRouteSelection {
 /// 1. **仓库（Depot）** — all enabled subscriptions & visible multi-depot sub-depots (`AppStateStore.SelectableDepotOption`)
 /// 2. **本仓匹配片源（Source）** — strictly filtered to the selected depot (with bounded-concurrency-6 live search)
 /// 3. **当前源对应线路（Line）** — strictly belonging to the selected source (with inline spinner while loading detail)
-public final class CinemaCascadingRouteSheetController: UIViewController {
+public final class CinemaCascadingRouteSheetController: UIViewController, UIScrollViewDelegate {
     // MARK: - Dependencies & State
 
     private let store: AppStateStore
@@ -47,6 +47,8 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
     private let storage: IOSStorageManager
     private let demoPreviewMode: Bool
     private let onSelectRoute: (CinemaCascadingRouteSelection) -> Void
+    private let onDismiss: (() -> Void)?
+    private var didNotifyDismiss: Bool = false
 
     private var depotOptions: [AppStateStore.SelectableDepotOption] = []
     private var selectedDepotOptionId: String
@@ -73,6 +75,48 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
     private var depotSwitchTask: Task<Void, Never>?
     private var depotSearchTask: Task<Void, Never>?
     private var lineDetailTask: Task<Void, Never>?
+
+    // MARK: - Persistent View Maps & Incremental Render State
+
+    private var depotChipButtonsById: [String: UIButton] = [:]
+    private var renderedDepotIds: [String] = []
+    private var depotPlaceholderChip: UIButton?
+
+    private var sourceChipButtonsById: [String: UIButton] = [:]
+    private var renderedSourceIds: [String] = []
+    private var sourceRefsById: [String: WorkSourceRef] = [:]
+    private var sourcePlaceholderView: UIView?
+    private enum SourcePlaceholderKind: Equatable {
+        case none
+        case loading
+        case empty
+    }
+    private var sourcePlaceholderKind: SourcePlaceholderKind = .none
+
+    private var lineRowViewsByIndex: [Int: UIControl] = [:]
+    private var linePlaceholderView: UIView?
+    private enum LinePlaceholderKind: Equatable {
+        case none
+        case loading(String)
+        case empty
+    }
+    private var linePlaceholderKind: LinePlaceholderKind = .none
+
+    // MARK: - 350ms Coalesced Throttling & Scroll-State Deferral
+
+    private static let backgroundCoalesceInterval: TimeInterval = 0.35
+    private var backgroundUpdateCoalesceWorkItem: DispatchWorkItem?
+    private var hasPendingCoalescedSourceUpdate: Bool = false
+    private var hasPendingCoalescedLineUpdate: Bool = false
+    private var hasPendingScrollDeferredSourceUpdate: Bool = false
+    private var hasPendingScrollDeferredLineUpdate: Bool = false
+    private var pendingDeferredAutoSelectSource: WorkSourceRef?
+
+    private var isAnyScrollViewInteracting: Bool {
+        scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating
+            || depotScrollView.isTracking || depotScrollView.isDragging || depotScrollView.isDecelerating
+            || sourceScrollView.isTracking || sourceScrollView.isDragging || sourceScrollView.isDecelerating
+    }
 
     // MARK: - UI Hierarchy
 
@@ -124,12 +168,14 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
         aggregatedSources: [WorkSourceRef] = [],
         activeDepotIdentifier: String = "",
         demoPreviewMode: Bool = false,
+        onDismiss: (() -> Void)? = nil,
         onSelectRoute: @escaping (CinemaCascadingRouteSelection) -> Void
     ) {
         self.store = store
         self.cmsClient = cmsClient
         self.storage = storage
         self.demoPreviewMode = demoPreviewMode
+        self.onDismiss = onDismiss
         self.onSelectRoute = onSelectRoute
 
         var hydratedVideo = currentVideo
@@ -206,6 +252,7 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
         depotSwitchTask?.cancel()
         depotSearchTask?.cancel()
         lineDetailTask?.cancel()
+        backgroundUpdateCoalesceWorkItem?.cancel()
     }
 
     // MARK: - Testing Hooks
@@ -224,6 +271,26 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
 
     public var isShowingLineLoadingIndicatorForTesting: Bool {
         isLoadingLines && displayedLines.isEmpty
+    }
+
+    public var depotChipViewIdentityCountForTesting: Int {
+        depotChipButtonsById.count
+    }
+
+    public func depotChipObjectIdentifierForTesting(id: String) -> ObjectIdentifier? {
+        depotChipButtonsById[id].map(ObjectIdentifier.init)
+    }
+
+    public func sourceChipObjectIdentifierForTesting(id: String) -> ObjectIdentifier? {
+        sourceChipButtonsById[id].map(ObjectIdentifier.init)
+    }
+
+    public func lineRowObjectIdentifierForTesting(index: Int) -> ObjectIdentifier? {
+        lineRowViewsByIndex[index].map(ObjectIdentifier.init)
+    }
+
+    public var hasDeferredScrollUpdatesForTesting: Bool {
+        hasPendingScrollDeferredSourceUpdate || hasPendingScrollDeferredLineUpdate
     }
 
     public func selectDepotOptionForTesting(at index: Int) {
@@ -262,6 +329,21 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
         super.viewWillAppear(animated)
         overrideUserInterfaceStyle = .dark
         navigationController?.overrideUserInterfaceStyle = .dark
+    }
+
+    public override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || (navigationController?.isBeingDismissed ?? false) {
+            backgroundUpdateCoalesceWorkItem?.cancel()
+            backgroundUpdateCoalesceWorkItem = nil
+            notifyDismissIfNeeded()
+        }
+    }
+
+    private func notifyDismissIfNeeded() {
+        guard !didNotifyDismiss else { return }
+        didNotifyDismiss = true
+        onDismiss?()
     }
 
     // MARK: - Hierarchy Setup
@@ -326,6 +408,7 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
         scrollView.showsVerticalScrollIndicator = true
         scrollView.alwaysBounceVertical = true
         scrollView.backgroundColor = .clear
+        scrollView.delegate = self
         view.addSubview(scrollView)
 
         contentStack.translatesAutoresizingMaskIntoConstraints = false
@@ -437,6 +520,7 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
         depotScrollView.translatesAutoresizingMaskIntoConstraints = false
         depotScrollView.showsHorizontalScrollIndicator = false
         depotScrollView.alwaysBounceHorizontal = true
+        depotScrollView.delegate = self
 
         depotChipsStack.translatesAutoresizingMaskIntoConstraints = false
         depotChipsStack.axis = .horizontal
@@ -481,6 +565,7 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
         sourceScrollView.translatesAutoresizingMaskIntoConstraints = false
         sourceScrollView.showsHorizontalScrollIndicator = false
         sourceScrollView.alwaysBounceHorizontal = true
+        sourceScrollView.delegate = self
 
         sourceChipsStack.translatesAutoresizingMaskIntoConstraints = false
         sourceChipsStack.axis = .horizontal
@@ -642,10 +727,12 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
 
     private func handleSelectDepotOption(_ option: AppStateStore.SelectableDepotOption) {
         MarcoHaptics.selection()
+        let didChangeDepot = (selectedDepotOptionId != option.id)
         selectedDepotOptionId = option.id
         depotSwitchTask?.cancel()
         depotSearchTask?.cancel()
         lineDetailTask?.cancel()
+        cancelPendingBackgroundCoalescing(clearDeferred: true)
 
         let cachedSites = store.sitesInDepotOption(option)
         let existingSources = sourcesBelongingToSelectedDepot()
@@ -657,7 +744,9 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
             selectedSite = nil
             isLoadingLines = false
         }
-        renderAllSections()
+        renderDepotSection()
+        renderSourceSection(resetScrollPositionIfRebuilt: didChangeDepot)
+        renderLineSection()
 
         let storeRef = store
         depotSwitchTask = Task { [weak self] in
@@ -685,7 +774,8 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
                         if let first = scoped.first {
                             self.handleSelectSource(first)
                         } else {
-                            self.renderAllSections()
+                            self.renderSourceSection()
+                            self.renderLineSection()
                         }
                         return
                     }
@@ -701,7 +791,8 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
                         if !scoped.contains(where: { $0.id == self.selectedSourceId }), let first = scoped.first {
                             self.handleSelectSource(first)
                         } else {
-                            self.renderAllSections()
+                            self.renderSourceSection()
+                            self.renderLineSection()
                         }
                     }
                 }
@@ -711,7 +802,9 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
                     guard let self = self else { return }
                     self.isSwitchingDepot = false
                     self.isDiscoveringSources = false
-                    self.renderAllSections()
+                    self.renderDepotSection()
+                    self.renderSourceSection()
+                    self.renderLineSection()
                     let alert = UIAlertController(
                         title: "切换仓库失败",
                         message: error.localizedDescription,
@@ -732,7 +825,7 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
         let query = CspBridge.searchTitleForVideo(activeVideo)
         guard !query.isEmpty else {
             isDiscoveringSources = false
-            renderSourceSection()
+            renderSourceSectionIfNotScrolling()
             return
         }
 
@@ -752,12 +845,12 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
         guard !searchableSites.isEmpty else {
             searchedDepotOptionIds.insert(option.id)
             isDiscoveringSources = false
-            renderSourceSection()
+            renderSourceSectionIfNotScrolling()
             return
         }
 
         isDiscoveringSources = true
-        renderSourceSection()
+        renderSourceSectionIfNotScrolling()
 
         let cappedSites = Array(searchableSites.prefix(18))
         let client = cmsClient
@@ -804,18 +897,28 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
                         let shouldPickFirst = !didSelectInitial
                         let pickedNow: Bool = await MainActor.run { [weak self] in
                             guard let self = self, self.selectedDepotOptionId == targetDepotId else { return false }
+                            var addedAny = false
                             var firstNew: WorkSourceRef?
                             for ref in refs {
-                                if self.recordSourceIntoDepotPools(ref, preferredDepotOptionId: targetDepotId),
-                                   firstNew == nil
-                                {
-                                    firstNew = ref
+                                if self.recordSourceIntoDepotPools(ref, preferredDepotOptionId: targetDepotId) {
+                                    addedAny = true
+                                    if firstNew == nil {
+                                        firstNew = ref
+                                    }
                                 }
                             }
-                            self.renderSourceSection()
                             if shouldPickFirst, let candidate = firstNew ?? self.sourcesBelongingToSelectedDepot().first {
-                                self.handleSelectSource(candidate)
+                                if self.isAnyScrollViewInteracting {
+                                    self.hasPendingScrollDeferredSourceUpdate = true
+                                    self.hasPendingScrollDeferredLineUpdate = true
+                                    self.pendingDeferredAutoSelectSource = candidate
+                                } else {
+                                    self.handleSelectSource(candidate)
+                                }
                                 return true
+                            }
+                            if addedAny {
+                                self.scheduleCoalescedBackgroundUpdate(sourceChanged: true, lineChanged: false)
                             }
                             return false
                         }
@@ -834,7 +937,14 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
                 }
                 if self.selectedDepotOptionId == targetDepotId {
                     self.isDiscoveringSources = false
-                    self.renderSourceSection()
+                    if self.isAnyScrollViewInteracting {
+                        self.hasPendingScrollDeferredSourceUpdate = true
+                        self.hasPendingCoalescedSourceUpdate = false
+                    } else {
+                        self.hasPendingCoalescedSourceUpdate = false
+                        self.hasPendingScrollDeferredSourceUpdate = false
+                        self.renderSourceSection()
+                    }
                 }
             }
         }
@@ -843,6 +953,9 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
     private func handleSelectSource(_ ref: WorkSourceRef) {
         MarcoHaptics.selection()
         lineDetailTask?.cancel()
+        hasPendingCoalescedLineUpdate = false
+        hasPendingScrollDeferredLineUpdate = false
+        pendingDeferredAutoSelectSource = nil
 
         selectedSourceId = ref.id
         selectedSite = ref.site
@@ -893,8 +1006,7 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
                             self.selectedVideo = sortedVideo
                             self.displayedLines = sortedVideo.lines
                             self.isLoadingLines = false
-                            self.renderSourceSection()
-                            self.renderLineSection()
+                            self.scheduleCoalescedBackgroundUpdate(sourceChanged: true, lineChanged: true)
                         }
                     }
                 )
@@ -922,8 +1034,15 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
                     self.selectedVideo = hydrated
                     self.displayedLines = hydrated.lines
                 }
-                self.renderSourceSection()
-                self.renderLineSection()
+                if self.isAnyScrollViewInteracting {
+                    self.hasPendingScrollDeferredSourceUpdate = true
+                    self.hasPendingScrollDeferredLineUpdate = true
+                } else {
+                    self.hasPendingCoalescedLineUpdate = false
+                    self.hasPendingScrollDeferredLineUpdate = false
+                    self.renderSourceSection()
+                    self.renderLineSection()
+                }
             }
         }
     }
@@ -933,6 +1052,10 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
               let site = selectedSite ?? activeSite
         else { return }
         MarcoHaptics.medium()
+
+        activeSourceId = selectedSourceId
+        activeLineIndex = index
+        renderLineSection()
 
         var finalVideo = selectedVideo
         finalVideo.lines = displayedLines
@@ -947,6 +1070,116 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
         onSelectRoute(selection)
         if presentingViewController != nil {
             dismiss(animated: animatedDismiss)
+        }
+    }
+
+    // MARK: - 350ms Coalesced Throttling & UIScrollViewDelegate Deferral
+
+    private func cancelPendingBackgroundCoalescing(clearDeferred: Bool) {
+        backgroundUpdateCoalesceWorkItem?.cancel()
+        backgroundUpdateCoalesceWorkItem = nil
+        hasPendingCoalescedSourceUpdate = false
+        hasPendingCoalescedLineUpdate = false
+        if clearDeferred {
+            hasPendingScrollDeferredSourceUpdate = false
+            hasPendingScrollDeferredLineUpdate = false
+            pendingDeferredAutoSelectSource = nil
+        }
+    }
+
+    private func renderSourceSectionIfNotScrolling() {
+        if isAnyScrollViewInteracting {
+            hasPendingScrollDeferredSourceUpdate = true
+        } else {
+            renderSourceSection()
+        }
+    }
+
+    private func scheduleCoalescedBackgroundUpdate(sourceChanged: Bool, lineChanged: Bool) {
+        if sourceChanged {
+            hasPendingCoalescedSourceUpdate = true
+        }
+        if lineChanged {
+            hasPendingCoalescedLineUpdate = true
+        }
+        guard backgroundUpdateCoalesceWorkItem == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.backgroundUpdateCoalesceWorkItem = nil
+            self.flushCoalescedBackgroundUpdates()
+        }
+        backgroundUpdateCoalesceWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.backgroundCoalesceInterval, execute: work)
+    }
+
+    private func flushCoalescedBackgroundUpdates() {
+        let pendingSource = hasPendingCoalescedSourceUpdate || hasPendingScrollDeferredSourceUpdate
+        let pendingLine = hasPendingCoalescedLineUpdate || hasPendingScrollDeferredLineUpdate
+        guard pendingSource || pendingLine || pendingDeferredAutoSelectSource != nil else { return }
+
+        if isAnyScrollViewInteracting {
+            if pendingSource {
+                hasPendingScrollDeferredSourceUpdate = true
+            }
+            if pendingLine {
+                hasPendingScrollDeferredLineUpdate = true
+            }
+            hasPendingCoalescedSourceUpdate = false
+            hasPendingCoalescedLineUpdate = false
+            return
+        }
+
+        hasPendingCoalescedSourceUpdate = false
+        hasPendingCoalescedLineUpdate = false
+        hasPendingScrollDeferredSourceUpdate = false
+        hasPendingScrollDeferredLineUpdate = false
+
+        if let deferredPick = pendingDeferredAutoSelectSource {
+            pendingDeferredAutoSelectSource = nil
+            handleSelectSource(deferredPick)
+            return
+        }
+
+        if pendingSource {
+            renderSourceSection()
+        }
+        if pendingLine {
+            renderLineSection()
+        }
+    }
+
+    private func flushScrollDeferredUpdatesIfReady() {
+        guard !isAnyScrollViewInteracting else { return }
+        guard hasPendingScrollDeferredSourceUpdate
+            || hasPendingScrollDeferredLineUpdate
+            || pendingDeferredAutoSelectSource != nil
+        else { return }
+        let needSource = hasPendingScrollDeferredSourceUpdate
+        let needLine = hasPendingScrollDeferredLineUpdate
+        hasPendingScrollDeferredSourceUpdate = false
+        hasPendingScrollDeferredLineUpdate = false
+        if let deferredPick = pendingDeferredAutoSelectSource {
+            pendingDeferredAutoSelectSource = nil
+            handleSelectSource(deferredPick)
+            return
+        }
+        if needSource {
+            renderSourceSection()
+        }
+        if needLine {
+            renderLineSection()
+        }
+    }
+
+    public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate && !isAnyScrollViewInteracting {
+            flushScrollDeferredUpdatesIfReady()
+        }
+    }
+
+    public func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        if !isAnyScrollViewInteracting {
+            flushScrollDeferredUpdatesIfReady()
         }
     }
 
@@ -977,7 +1210,7 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
         }
     }
 
-    // MARK: - Section Rendering
+    // MARK: - In-Place Incremental Section Rendering
 
     private func renderAllSections() {
         renderDepotSection()
@@ -986,160 +1219,497 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
     }
 
     private func renderDepotSection() {
-        for sub in depotChipsStack.arrangedSubviews {
-            depotChipsStack.removeArrangedSubview(sub)
-            sub.removeFromSuperview()
+        let nextCountText = depotOptions.isEmpty ? "默认" : "\(depotOptions.count) 仓"
+        if depotCountLabel.text != nextCountText {
+            depotCountLabel.text = nextCountText
         }
-
-        depotCountLabel.text = depotOptions.isEmpty ? "默认" : "\(depotOptions.count) 仓"
         if isSwitchingDepot {
-            depotSpinner.startAnimating()
-        } else {
+            if !depotSpinner.isAnimating { depotSpinner.startAnimating() }
+        } else if depotSpinner.isAnimating {
             depotSpinner.stopAnimating()
         }
 
-        if depotOptions.isEmpty {
-            let fallbackName = activeSite?.group.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let chip = makeGlassChip(
-                title: fallbackName.isEmpty ? "默认仓库" : fallbackName,
-                isSelected: true,
-                accentColor: MarcoColors.accentTint
-            ) {}
-            depotChipsStack.addArrangedSubview(chip)
-            return
-        }
-
-        for (idx, option) in depotOptions.prefix(40).enumerated() {
-            let isSelected = option.id == selectedDepotOptionId
-            let chip = makeGlassChip(
-                title: option.title.isEmpty ? "默认仓库" : option.title,
-                isSelected: isSelected,
-                accentColor: MarcoColors.accentTint
-            ) { [weak self] in
-                self?.handleSelectDepotOption(option)
+        UIView.performWithoutAnimation {
+            if depotOptions.isEmpty {
+                if !renderedDepotIds.isEmpty {
+                    for id in renderedDepotIds {
+                        if let btn = depotChipButtonsById[id] {
+                            depotChipsStack.removeArrangedSubview(btn)
+                            btn.removeFromSuperview()
+                        }
+                    }
+                    depotChipButtonsById.removeAll()
+                    renderedDepotIds.removeAll()
+                }
+                let fallbackName = activeSite?.group.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let fallbackTitle = fallbackName.isEmpty ? "默认仓库" : fallbackName
+                if let existingPlaceholder = depotPlaceholderChip {
+                    applyChipAppearance(
+                        button: existingPlaceholder,
+                        isSelected: true,
+                        isEnabled: true,
+                        title: fallbackTitle
+                    )
+                } else {
+                    let chip = makeGlassChip(
+                        title: fallbackTitle,
+                        isSelected: true,
+                        isEnabled: true
+                    ) {}
+                    depotPlaceholderChip = chip
+                    depotChipsStack.addArrangedSubview(chip)
+                }
+                return
             }
-            chip.accessibilityIdentifier = "marco.player.cascading_route_sheet.depot.\(idx)"
-            chip.isEnabled = !isSwitchingDepot
-            depotChipsStack.addArrangedSubview(chip)
+
+            if let placeholder = depotPlaceholderChip {
+                depotChipsStack.removeArrangedSubview(placeholder)
+                placeholder.removeFromSuperview()
+                depotPlaceholderChip = nil
+            }
+
+            let visibleOptions = Array(depotOptions.prefix(40))
+            let targetIds = visibleOptions.map(\.id)
+
+            if targetIds == renderedDepotIds {
+                // Pure in-place visual update — zero view teardown or recreation.
+                for (idx, option) in visibleOptions.enumerated() {
+                    guard let chip = depotChipButtonsById[option.id] else { continue }
+                    applyChipAppearance(
+                        button: chip,
+                        isSelected: option.id == selectedDepotOptionId,
+                        isEnabled: !isSwitchingDepot,
+                        title: option.title.isEmpty ? "默认仓库" : option.title
+                    )
+                    let targetA11y = "marco.player.cascading_route_sheet.depot.\(idx)"
+                    if chip.accessibilityIdentifier != targetA11y {
+                        chip.accessibilityIdentifier = targetA11y
+                    }
+                }
+                return
+            }
+
+            if targetIds.count > renderedDepotIds.count && targetIds.starts(with: renderedDepotIds) {
+                // Incremental tail-append path.
+                for idx in 0..<renderedDepotIds.count {
+                    let option = visibleOptions[idx]
+                    if let chip = depotChipButtonsById[option.id] {
+                        applyChipAppearance(
+                            button: chip,
+                            isSelected: option.id == selectedDepotOptionId,
+                            isEnabled: !isSwitchingDepot,
+                            title: option.title.isEmpty ? "默认仓库" : option.title
+                        )
+                    }
+                }
+                for idx in renderedDepotIds.count..<visibleOptions.count {
+                    let option = visibleOptions[idx]
+                    let optionId = option.id
+                    let chip = makeGlassChip(
+                        title: option.title.isEmpty ? "默认仓库" : option.title,
+                        isSelected: optionId == selectedDepotOptionId,
+                        isEnabled: !isSwitchingDepot
+                    ) { [weak self] in
+                        guard let self = self,
+                              let resolved = self.depotOptions.first(where: { $0.id == optionId })
+                        else { return }
+                        self.handleSelectDepotOption(resolved)
+                    }
+                    chip.accessibilityIdentifier = "marco.player.cascading_route_sheet.depot.\(idx)"
+                    depotChipButtonsById[optionId] = chip
+                    renderedDepotIds.append(optionId)
+                    depotChipsStack.addArrangedSubview(chip)
+                }
+                return
+            }
+
+            // Structural reconciliation when depot list order/membership changed.
+            let targetIdSet = Set(targetIds)
+            for (oldId, oldBtn) in depotChipButtonsById where !targetIdSet.contains(oldId) {
+                depotChipsStack.removeArrangedSubview(oldBtn)
+                oldBtn.removeFromSuperview()
+                depotChipButtonsById.removeValue(forKey: oldId)
+            }
+            for sub in depotChipsStack.arrangedSubviews {
+                depotChipsStack.removeArrangedSubview(sub)
+            }
+            renderedDepotIds.removeAll(keepingCapacity: true)
+            for (idx, option) in visibleOptions.enumerated() {
+                let optionId = option.id
+                let title = option.title.isEmpty ? "默认仓库" : option.title
+                let chip: UIButton
+                if let reused = depotChipButtonsById[optionId] {
+                    applyChipAppearance(
+                        button: reused,
+                        isSelected: optionId == selectedDepotOptionId,
+                        isEnabled: !isSwitchingDepot,
+                        title: title
+                    )
+                    chip = reused
+                } else {
+                    chip = makeGlassChip(
+                        title: title,
+                        isSelected: optionId == selectedDepotOptionId,
+                        isEnabled: !isSwitchingDepot
+                    ) { [weak self] in
+                        guard let self = self,
+                              let resolved = self.depotOptions.first(where: { $0.id == optionId })
+                        else { return }
+                        self.handleSelectDepotOption(resolved)
+                    }
+                    depotChipButtonsById[optionId] = chip
+                }
+                chip.accessibilityIdentifier = "marco.player.cascading_route_sheet.depot.\(idx)"
+                renderedDepotIds.append(optionId)
+                depotChipsStack.addArrangedSubview(chip)
+            }
         }
     }
 
-    private func renderSourceSection() {
-        for sub in sourceChipsStack.arrangedSubviews {
-            sourceChipsStack.removeArrangedSubview(sub)
-            sub.removeFromSuperview()
+    private func sourceChipTitle(for ref: WorkSourceRef) -> String {
+        var title = ref.sourceLabel
+        if let cached = sourceDetailCache[ref.id], !cached.lines.isEmpty {
+            title += " · \(cached.lines.count)线"
         }
+        return title
+    }
 
+    private func renderSourceSection(resetScrollPositionIfRebuilt: Bool = false) {
         let scopedSources = sourcesBelongingToSelectedDepot()
-        if isDiscoveringSources || isSwitchingDepot {
-            sourceSpinner.startAnimating()
-            sourceCountLabel.text = scopedSources.isEmpty ? "检索中…" : "\(scopedSources.count) 源 · 检索中…"
+        let isBusy = isDiscoveringSources || isSwitchingDepot
+        if isBusy {
+            if !sourceSpinner.isAnimating { sourceSpinner.startAnimating() }
+            let nextText = scopedSources.isEmpty ? "检索中…" : "\(scopedSources.count) 源 · 检索中…"
+            if sourceCountLabel.text != nextText { sourceCountLabel.text = nextText }
         } else {
-            sourceSpinner.stopAnimating()
-            sourceCountLabel.text = "\(scopedSources.count) 源"
+            if sourceSpinner.isAnimating { sourceSpinner.stopAnimating() }
+            let nextText = "\(scopedSources.count) 源"
+            if sourceCountLabel.text != nextText { sourceCountLabel.text = nextText }
         }
 
-        if scopedSources.isEmpty {
-            if isDiscoveringSources || isSwitchingDepot {
-                let loadingPill = makeInlineLoadingPill(text: "正在当前仓库检索片源…")
-                sourceChipsStack.addArrangedSubview(loadingPill)
-            } else {
-                let emptyChip = makeGlassChip(
-                    title: "当前仓库暂无匹配片源",
-                    isSelected: false,
-                    accentColor: MarcoColors.accentTint
-                ) {}
-                emptyChip.isEnabled = false
-                sourceChipsStack.addArrangedSubview(emptyChip)
+        UIView.performWithoutAnimation {
+            if scopedSources.isEmpty {
+                if !renderedSourceIds.isEmpty {
+                    for id in renderedSourceIds {
+                        if let btn = sourceChipButtonsById[id] {
+                            sourceChipsStack.removeArrangedSubview(btn)
+                            btn.removeFromSuperview()
+                        }
+                    }
+                    sourceChipButtonsById.removeAll()
+                    renderedSourceIds.removeAll()
+                }
+                let desiredKind: SourcePlaceholderKind = isBusy ? .loading : .empty
+                if sourcePlaceholderKind != desiredKind {
+                    if let existing = sourcePlaceholderView {
+                        sourceChipsStack.removeArrangedSubview(existing)
+                        existing.removeFromSuperview()
+                        sourcePlaceholderView = nil
+                    }
+                    let placeholder: UIView
+                    if desiredKind == .loading {
+                        placeholder = makeInlineLoadingPill(text: "正在当前仓库检索片源…")
+                    } else {
+                        placeholder = makeGlassChip(
+                            title: "当前仓库暂无匹配片源",
+                            isSelected: false,
+                            isEnabled: false
+                        ) {}
+                    }
+                    sourcePlaceholderView = placeholder
+                    sourcePlaceholderKind = desiredKind
+                    sourceChipsStack.addArrangedSubview(placeholder)
+                }
+                if resetScrollPositionIfRebuilt {
+                    sourceScrollView.setContentOffset(.zero, animated: false)
+                }
+                return
             }
-            return
-        }
 
-        for (idx, ref) in scopedSources.enumerated() {
-            let isSelected = ref.id == selectedSourceId
-            var title = ref.sourceLabel
-            if let cached = sourceDetailCache[ref.id], !cached.lines.isEmpty {
-                title += " · \(cached.lines.count)线"
+            if let placeholder = sourcePlaceholderView {
+                sourceChipsStack.removeArrangedSubview(placeholder)
+                placeholder.removeFromSuperview()
+                sourcePlaceholderView = nil
+                sourcePlaceholderKind = .none
             }
-            let chip = makeGlassChip(
-                title: title,
-                isSelected: isSelected,
-                accentColor: MarcoColors.accentTint
-            ) { [weak self] in
-                self?.handleSelectSource(ref)
+
+            for ref in scopedSources {
+                sourceRefsById[ref.id] = ref
             }
-            chip.accessibilityIdentifier = "marco.player.cascading_route_sheet.source.\(idx)"
-            sourceChipsStack.addArrangedSubview(chip)
+            let targetIds = scopedSources.map(\.id)
+
+            if targetIds == renderedSourceIds {
+                // Pure in-place update on tap / line-count refresh — zero view teardown.
+                for (idx, ref) in scopedSources.enumerated() {
+                    guard let chip = sourceChipButtonsById[ref.id] else { continue }
+                    applyChipAppearance(
+                        button: chip,
+                        isSelected: ref.id == selectedSourceId,
+                        isEnabled: true,
+                        title: sourceChipTitle(for: ref)
+                    )
+                    let targetA11y = "marco.player.cascading_route_sheet.source.\(idx)"
+                    if chip.accessibilityIdentifier != targetA11y {
+                        chip.accessibilityIdentifier = targetA11y
+                    }
+                }
+                return
+            }
+
+            if targetIds.count > renderedSourceIds.count && targetIds.starts(with: renderedSourceIds) {
+                // Incremental tail-append path — preserves contentOffset and existing chip identities.
+                for idx in 0..<renderedSourceIds.count {
+                    let ref = scopedSources[idx]
+                    if let chip = sourceChipButtonsById[ref.id] {
+                        applyChipAppearance(
+                            button: chip,
+                            isSelected: ref.id == selectedSourceId,
+                            isEnabled: true,
+                            title: sourceChipTitle(for: ref)
+                        )
+                    }
+                }
+                for idx in renderedSourceIds.count..<scopedSources.count {
+                    let ref = scopedSources[idx]
+                    let sourceId = ref.id
+                    let chip = makeGlassChip(
+                        title: sourceChipTitle(for: ref),
+                        isSelected: sourceId == selectedSourceId,
+                        isEnabled: true
+                    ) { [weak self] in
+                        guard let self = self, let resolved = self.sourceRefsById[sourceId] else { return }
+                        self.handleSelectSource(resolved)
+                    }
+                    chip.accessibilityIdentifier = "marco.player.cascading_route_sheet.source.\(idx)"
+                    sourceChipButtonsById[sourceId] = chip
+                    renderedSourceIds.append(sourceId)
+                    sourceChipsStack.addArrangedSubview(chip)
+                }
+                return
+            }
+
+            // Structural reconciliation when switching to a genuinely different depot.
+            let targetIdSet = Set(targetIds)
+            for (oldId, oldBtn) in sourceChipButtonsById where !targetIdSet.contains(oldId) {
+                sourceChipsStack.removeArrangedSubview(oldBtn)
+                oldBtn.removeFromSuperview()
+                sourceChipButtonsById.removeValue(forKey: oldId)
+            }
+            for sub in sourceChipsStack.arrangedSubviews {
+                sourceChipsStack.removeArrangedSubview(sub)
+            }
+            renderedSourceIds.removeAll(keepingCapacity: true)
+            for (idx, ref) in scopedSources.enumerated() {
+                let sourceId = ref.id
+                let chip: UIButton
+                if let reused = sourceChipButtonsById[sourceId] {
+                    applyChipAppearance(
+                        button: reused,
+                        isSelected: sourceId == selectedSourceId,
+                        isEnabled: true,
+                        title: sourceChipTitle(for: ref)
+                    )
+                    chip = reused
+                } else {
+                    chip = makeGlassChip(
+                        title: sourceChipTitle(for: ref),
+                        isSelected: sourceId == selectedSourceId,
+                        isEnabled: true
+                    ) { [weak self] in
+                        guard let self = self, let resolved = self.sourceRefsById[sourceId] else { return }
+                        self.handleSelectSource(resolved)
+                    }
+                    sourceChipButtonsById[sourceId] = chip
+                }
+                chip.accessibilityIdentifier = "marco.player.cascading_route_sheet.source.\(idx)"
+                renderedSourceIds.append(sourceId)
+                sourceChipsStack.addArrangedSubview(chip)
+            }
+            if resetScrollPositionIfRebuilt {
+                sourceScrollView.setContentOffset(.zero, animated: false)
+            }
         }
     }
 
     private func renderLineSection() {
-        for sub in lineListStack.arrangedSubviews {
-            lineListStack.removeArrangedSubview(sub)
-            sub.removeFromSuperview()
-        }
-
         let sourceTitle = loadingSourceName.isEmpty
             ? (selectedSite?.name ?? activeSite?.name ?? "当前片源")
             : loadingSourceName
 
-        if isLoadingLines && displayedLines.isEmpty {
-            lineSpinner.startAnimating()
-            lineCountLabel.text = "正在加载「\(sourceTitle)」线路…"
-            let loadingCard = makeLineLoadingCard(text: "正在加载「\(sourceTitle)」线路…")
-            loadingCard.accessibilityIdentifier = "marco.player.cascading_route_sheet.line_loading"
-            lineListStack.addArrangedSubview(loadingCard)
-            return
-        }
+        UIView.performWithoutAnimation {
+            if isLoadingLines && displayedLines.isEmpty {
+                if !lineSpinner.isAnimating { lineSpinner.startAnimating() }
+                let loadingText = "正在加载「\(sourceTitle)」线路…"
+                if lineCountLabel.text != loadingText { lineCountLabel.text = loadingText }
 
-        lineSpinner.stopAnimating()
-        lineCountLabel.text = displayedLines.isEmpty ? "0 条" : "\(displayedLines.count) 条"
-
-        if displayedLines.isEmpty {
-            let emptyCard = makeEmptyLineCard(text: "当前片源暂未返回可用播放线路，可切换上方片源或仓库")
-            lineListStack.addArrangedSubview(emptyCard)
-            return
-        }
-
-        let loggedInDrives = Set(storage.loggedInNetdiskDrives().map { $0.lowercased() })
-        let isSameSourceAsActive = (selectedSourceId == activeSourceId)
-
-        for (idx, line) in displayedLines.enumerated() {
-            let isCurrentPlaying = isSameSourceAsActive && (idx == activeLineIndex)
-            let row = makeLineRowButton(
-                line: line,
-                isPlaying: isCurrentPlaying,
-                loggedInDrives: loggedInDrives
-            ) { [weak self] in
-                self?.handleSelectLine(at: idx, animatedDismiss: true)
+                clearRenderedLineRows()
+                let desiredKind = LinePlaceholderKind.loading(loadingText)
+                if linePlaceholderKind != desiredKind {
+                    clearLinePlaceholder()
+                    let loadingCard = makeLineLoadingCard(text: loadingText)
+                    loadingCard.accessibilityIdentifier = "marco.player.cascading_route_sheet.line_loading"
+                    linePlaceholderView = loadingCard
+                    linePlaceholderKind = desiredKind
+                    lineListStack.addArrangedSubview(loadingCard)
+                }
+                return
             }
-            row.accessibilityIdentifier = "marco.player.cascading_route_sheet.line.\(idx)"
-            lineListStack.addArrangedSubview(row)
+
+            if lineSpinner.isAnimating { lineSpinner.stopAnimating() }
+            let nextCountText = displayedLines.isEmpty ? "0 条" : "\(displayedLines.count) 条"
+            if lineCountLabel.text != nextCountText { lineCountLabel.text = nextCountText }
+
+            if displayedLines.isEmpty {
+                clearRenderedLineRows()
+                if linePlaceholderKind != .empty {
+                    clearLinePlaceholder()
+                    let emptyCard = makeEmptyLineCard(text: "当前片源暂未返回可用播放线路，可切换上方片源或仓库")
+                    linePlaceholderView = emptyCard
+                    linePlaceholderKind = .empty
+                    lineListStack.addArrangedSubview(emptyCard)
+                }
+                return
+            }
+
+            clearLinePlaceholder()
+
+            let loggedInDrives = Set(storage.loggedInNetdiskDrives().map { $0.lowercased() })
+            let isSameSourceAsActive = (selectedSourceId == activeSourceId)
+
+            // Reuse existing row controls in-place; only tail-append new rows when count grows.
+            for (idx, line) in displayedLines.enumerated() {
+                let isCurrentPlaying = isSameSourceAsActive && (idx == activeLineIndex)
+                let isLoggedIn = line.netdiskDriveKey.map { loggedInDrives.contains($0.lowercased()) } ?? true
+                let rowControl: CinemaCascadingLineRowControl
+                if let existing = lineRowViewsByIndex[idx] as? CinemaCascadingLineRowControl {
+                    existing.rowIndex = idx
+                    rowControl = existing
+                } else {
+                    let created = CinemaCascadingLineRowControl()
+                    created.rowIndex = idx
+                    created.onTap = { [weak self] tappedIdx in
+                        self?.handleSelectLine(at: tappedIdx, animatedDismiss: true)
+                    }
+                    lineRowViewsByIndex[idx] = created
+                    lineListStack.addArrangedSubview(created)
+                    rowControl = created
+                }
+                let targetA11y = "marco.player.cascading_route_sheet.line.\(idx)"
+                if rowControl.accessibilityIdentifier != targetA11y {
+                    rowControl.accessibilityIdentifier = targetA11y
+                }
+                applyLineRowAppearance(
+                    row: rowControl,
+                    line: line,
+                    isSelected: isCurrentPlaying,
+                    isLoggedIn: isLoggedIn
+                )
+            }
+
+            // Trim only excess tail rows if a newly selected source has fewer lines than before.
+            let staleIndices = lineRowViewsByIndex.keys.filter { $0 >= displayedLines.count }.sorted(by: >)
+            for idx in staleIndices {
+                if let row = lineRowViewsByIndex.removeValue(forKey: idx) {
+                    lineListStack.removeArrangedSubview(row)
+                    row.removeFromSuperview()
+                }
+            }
         }
     }
 
-    // MARK: - Obsidian Glass Component Builders
+    private func clearRenderedLineRows() {
+        guard !lineRowViewsByIndex.isEmpty else { return }
+        for idx in lineRowViewsByIndex.keys.sorted(by: >) {
+            if let row = lineRowViewsByIndex.removeValue(forKey: idx) {
+                lineListStack.removeArrangedSubview(row)
+                row.removeFromSuperview()
+            }
+        }
+    }
+
+    private func clearLinePlaceholder() {
+        if let placeholder = linePlaceholderView {
+            lineListStack.removeArrangedSubview(placeholder)
+            placeholder.removeFromSuperview()
+            linePlaceholderView = nil
+            linePlaceholderKind = .none
+        }
+    }
+
+    // MARK: - In-Place Appearance Helpers & Obsidian Glass Component Builders
+
+    private func applyChipAppearance(
+        button: UIButton,
+        isSelected: Bool,
+        isEnabled: Bool,
+        title: String,
+        accentColor: UIColor = MarcoColors.accentTint
+    ) {
+        if button.title(for: .normal) != title {
+            button.setTitle(title, for: .normal)
+        }
+        let targetFont = UIFont.systemFont(ofSize: 12.5, weight: isSelected ? .bold : .medium)
+        if button.titleLabel?.font != targetFont {
+            button.titleLabel?.font = targetFont
+        }
+        if isSelected {
+            button.backgroundColor = accentColor
+            button.setTitleColor(.white, for: .normal)
+            button.layer.borderWidth = 0
+            button.layer.borderColor = nil
+        } else {
+            button.backgroundColor = UIColor.white.withAlphaComponent(0.11)
+            button.setTitleColor(UIColor.white.withAlphaComponent(0.92), for: .normal)
+            button.applyHairlineBorder(color: UIColor.white.withAlphaComponent(0.20))
+        }
+        if button.isEnabled != isEnabled {
+            button.isEnabled = isEnabled
+        }
+    }
+
+    private func applyLineRowAppearance(
+        row: CinemaCascadingLineRowControl,
+        line: CmsLine,
+        isSelected: Bool,
+        isLoggedIn: Bool
+    ) {
+        let driveKey = line.netdiskDriveKey
+        var displayTitle = line.name.isEmpty ? "默认线路" : line.name
+        if let dk = driveKey {
+            let shortDrive = IOSDrivePrioritySheetViewController.driveShortName(for: dk)
+            if !displayTitle.contains(shortDrive) {
+                displayTitle = "\(shortDrive) · \(displayTitle)"
+            }
+        }
+        row.applyAppearance(
+            lineId: line.id,
+            displayTitle: displayTitle,
+            subtitleText: nil,
+            episodeCount: line.episodes.count,
+            driveKey: driveKey,
+            isSelected: isSelected,
+            isLoggedIn: isLoggedIn
+        )
+    }
 
     private func makeGlassChip(
         title: String,
         isSelected: Bool,
-        accentColor: UIColor,
+        isEnabled: Bool = true,
+        accentColor: UIColor = MarcoColors.accentTint,
         action: @escaping () -> Void
     ) -> UIButton {
         let chip = UIButton(type: .system)
-        chip.setTitle(title, for: .normal)
-        chip.titleLabel?.font = UIFont.systemFont(ofSize: 12.5, weight: isSelected ? .bold : .medium)
-        if isSelected {
-            chip.backgroundColor = accentColor
-            chip.setTitleColor(.white, for: .normal)
-        } else {
-            chip.backgroundColor = UIColor.white.withAlphaComponent(0.11)
-            chip.setTitleColor(UIColor.white.withAlphaComponent(0.92), for: .normal)
-            chip.applyHairlineBorder(color: UIColor.white.withAlphaComponent(0.20))
-        }
         chip.applyContinuousCorners(16)
         chip.contentEdgeInsets = UIEdgeInsets(top: 7, left: 13, bottom: 7, right: 13)
         chip.addAction(UIAction { _ in action() }, for: .touchUpInside)
+        applyChipAppearance(
+            button: chip,
+            isSelected: isSelected,
+            isEnabled: isEnabled,
+            title: title,
+            accentColor: accentColor
+        )
         return chip
     }
 
@@ -1239,108 +1809,184 @@ public final class CinemaCascadingRouteSheetController: UIViewController {
         return card
     }
 
-    private func makeLineRowButton(
-        line: CmsLine,
-        isPlaying: Bool,
-        loggedInDrives: Set<String>,
-        action: @escaping () -> Void
-    ) -> UIControl {
-        let control = UIControl()
-        control.translatesAutoresizingMaskIntoConstraints = false
-        control.applyContinuousCorners(14)
-        let driveKey = line.netdiskDriveKey
-        let brandColor = driveKey.map { IOSDrivePrioritySheetViewController.driveBrandColor(for: $0) }
-            ?? MarcoColors.accentTint
+    @objc private func handleCloseTapped() {
+        MarcoHaptics.light()
+        dismiss(animated: true)
+    }
+}
 
-        if isPlaying {
-            control.backgroundColor = brandColor.withAlphaComponent(0.26)
-            control.applyHairlineBorder(color: brandColor.withAlphaComponent(0.75), width: 1.0)
-        } else {
-            control.backgroundColor = UIColor.white.withAlphaComponent(0.08)
-            control.applyHairlineBorder(color: UIColor.white.withAlphaComponent(0.14))
-        }
+// MARK: - Persistent In-Place Line Row Control
 
-        let dotLabel = UILabel()
+private final class CinemaCascadingLineRowControl: UIControl {
+    let dotLabel = UILabel()
+    let titleLabel = UILabel()
+    let subtitleLabel = UILabel()
+    let epBadgeLabel = UILabel()
+    let statusIconView = UIImageView()
+
+    var rowIndex: Int = 0
+    var onTap: ((Int) -> Void)?
+
+    private var renderedLineId: String?
+    private var renderedDisplayTitle: String?
+    private var renderedSubtitleText: String?
+    private var renderedEpisodeCount: Int = -1
+    private var renderedDriveKey: String?
+    private var renderedIsSelected: Bool?
+    private var renderedIsLoggedIn: Bool?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        translatesAutoresizingMaskIntoConstraints = false
+        applyContinuousCorners(14)
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+
         dotLabel.translatesAutoresizingMaskIntoConstraints = false
         dotLabel.font = UIFont.systemFont(ofSize: 10, weight: .bold)
         dotLabel.isUserInteractionEnabled = false
-        if let dk = driveKey {
-            let logged = loggedInDrives.contains(dk.lowercased())
-            dotLabel.text = logged ? "●" : "○"
-            dotLabel.textColor = logged ? MarcoColors.success : .systemOrange
-        } else {
-            dotLabel.text = "●"
-            dotLabel.textColor = MarcoColors.success
-        }
         dotLabel.setContentHuggingPriority(.required, for: .horizontal)
         dotLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let titleLabel = UILabel()
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.font = UIFont.systemFont(ofSize: 14.0, weight: isPlaying ? .bold : .semibold)
+        titleLabel.font = UIFont.systemFont(ofSize: 14.0, weight: .semibold)
         titleLabel.textColor = .white
         titleLabel.numberOfLines = 1
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.isUserInteractionEnabled = false
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        var displayTitle = line.name.isEmpty ? "默认线路" : line.name
-        if let dk = driveKey {
-            let shortDrive = IOSDrivePrioritySheetViewController.driveShortName(for: dk)
-            if !displayTitle.contains(shortDrive) {
-                displayTitle = "\(shortDrive) · \(displayTitle)"
-            }
+        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        subtitleLabel.font = UIFont.systemFont(ofSize: 11.5, weight: .regular)
+        subtitleLabel.textColor = UIColor.white.withAlphaComponent(0.62)
+        subtitleLabel.numberOfLines = 1
+        subtitleLabel.lineBreakMode = .byTruncatingTail
+        subtitleLabel.isUserInteractionEnabled = false
+        subtitleLabel.isHidden = true
+
+        let textColumn = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel])
+        textColumn.translatesAutoresizingMaskIntoConstraints = false
+        textColumn.axis = .vertical
+        textColumn.alignment = .fill
+        textColumn.spacing = 2
+        textColumn.isUserInteractionEnabled = false
+        textColumn.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        epBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        epBadgeLabel.font = MarcoTypography.monospacedDigits(size: 11.5, weight: .semibold)
+        epBadgeLabel.textColor = UIColor.white.withAlphaComponent(0.78)
+        epBadgeLabel.isUserInteractionEnabled = false
+        epBadgeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        epBadgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        statusIconView.translatesAutoresizingMaskIntoConstraints = false
+        statusIconView.contentMode = .scaleAspectFit
+        statusIconView.isUserInteractionEnabled = false
+        statusIconView.setContentHuggingPriority(.required, for: .horizontal)
+
+        let rowStack = UIStackView(arrangedSubviews: [dotLabel, textColumn, epBadgeLabel, statusIconView])
+        rowStack.translatesAutoresizingMaskIntoConstraints = false
+        rowStack.axis = .horizontal
+        rowStack.alignment = .center
+        rowStack.spacing = 9
+        rowStack.isUserInteractionEnabled = false
+        addSubview(rowStack)
+
+        addTarget(self, action: #selector(handleTouchUpInside), for: .touchUpInside)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(greaterThanOrEqualToConstant: 46),
+            rowStack.topAnchor.constraint(equalTo: topAnchor, constant: 11),
+            rowStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -11),
+            rowStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            rowStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            statusIconView.widthAnchor.constraint(equalToConstant: 18),
+            statusIconView.heightAnchor.constraint(equalToConstant: 18),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isHighlighted: Bool {
+        didSet {
+            alpha = isHighlighted ? 0.72 : 1.0
         }
+    }
+
+    func applyAppearance(
+        lineId: String,
+        displayTitle: String,
+        subtitleText: String?,
+        episodeCount: Int,
+        driveKey: String?,
+        isSelected: Bool,
+        isLoggedIn: Bool
+    ) {
+        guard renderedLineId != lineId
+            || renderedDisplayTitle != displayTitle
+            || renderedSubtitleText != subtitleText
+            || renderedEpisodeCount != episodeCount
+            || renderedDriveKey != driveKey
+            || renderedIsSelected != isSelected
+            || renderedIsLoggedIn != isLoggedIn
+        else {
+            return
+        }
+
+        renderedLineId = lineId
+        renderedDisplayTitle = displayTitle
+        renderedSubtitleText = subtitleText
+        renderedEpisodeCount = episodeCount
+        renderedDriveKey = driveKey
+        renderedIsSelected = isSelected
+        renderedIsLoggedIn = isLoggedIn
+
+        let brandColor = driveKey.map { IOSDrivePrioritySheetViewController.driveBrandColor(for: $0) }
+            ?? MarcoColors.accentTint
+
+        if isSelected {
+            backgroundColor = brandColor.withAlphaComponent(0.26)
+            applyHairlineBorder(color: brandColor.withAlphaComponent(0.75), width: 1.0)
+        } else {
+            backgroundColor = UIColor.white.withAlphaComponent(0.08)
+            applyHairlineBorder(color: UIColor.white.withAlphaComponent(0.14))
+        }
+
+        if driveKey != nil {
+            dotLabel.text = isLoggedIn ? "●" : "○"
+            dotLabel.textColor = isLoggedIn ? MarcoColors.success : .systemOrange
+        } else {
+            dotLabel.text = "●"
+            dotLabel.textColor = MarcoColors.success
+        }
+
+        titleLabel.font = UIFont.systemFont(ofSize: 14.0, weight: isSelected ? .bold : .semibold)
         titleLabel.text = displayTitle
 
-        let epBadge = UILabel()
-        epBadge.translatesAutoresizingMaskIntoConstraints = false
-        epBadge.font = MarcoTypography.monospacedDigits(size: 11.5, weight: .semibold)
-        epBadge.textColor = UIColor.white.withAlphaComponent(0.78)
-        epBadge.text = "\(line.episodes.count) 集"
-        epBadge.isUserInteractionEnabled = false
-        epBadge.setContentHuggingPriority(.required, for: .horizontal)
-        epBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+        if let sub = subtitleText, !sub.isEmpty {
+            subtitleLabel.text = sub
+            subtitleLabel.isHidden = false
+        } else {
+            subtitleLabel.text = nil
+            subtitleLabel.isHidden = true
+        }
 
-        let statusIcon = UIImageView()
-        statusIcon.translatesAutoresizingMaskIntoConstraints = false
-        statusIcon.image = MarcoSymbols.image(
-            isPlaying ? "checkmark.circle.fill" : "play.circle.fill",
+        epBadgeLabel.text = "\(episodeCount) 集"
+
+        statusIconView.image = MarcoSymbols.image(
+            isSelected ? "checkmark.circle.fill" : "play.circle.fill",
             pointSize: 16,
             weight: .semibold
         )?.withRenderingMode(.alwaysTemplate)
-        statusIcon.tintColor = isPlaying ? brandColor : UIColor.white.withAlphaComponent(0.45)
-        statusIcon.contentMode = .scaleAspectFit
-        statusIcon.isUserInteractionEnabled = false
-        statusIcon.setContentHuggingPriority(.required, for: .horizontal)
+        statusIconView.tintColor = isSelected ? brandColor : UIColor.white.withAlphaComponent(0.45)
 
-        let row = UIStackView(arrangedSubviews: [dotLabel, titleLabel, epBadge, statusIcon])
-        row.translatesAutoresizingMaskIntoConstraints = false
-        row.axis = .horizontal
-        row.alignment = .center
-        row.spacing = 9
-        row.isUserInteractionEnabled = false
-        control.addSubview(row)
-
-        control.isAccessibilityElement = true
-        control.accessibilityTraits = .button
-        control.accessibilityLabel = "\(displayTitle)，共 \(line.episodes.count) 集"
-        control.addAction(UIAction { _ in action() }, for: .touchUpInside)
-
-        NSLayoutConstraint.activate([
-            control.heightAnchor.constraint(greaterThanOrEqualToConstant: 46),
-            row.topAnchor.constraint(equalTo: control.topAnchor, constant: 11),
-            row.bottomAnchor.constraint(equalTo: control.bottomAnchor, constant: -11),
-            row.leadingAnchor.constraint(equalTo: control.leadingAnchor, constant: 14),
-            row.trailingAnchor.constraint(equalTo: control.trailingAnchor, constant: -14),
-            statusIcon.widthAnchor.constraint(equalToConstant: 18),
-            statusIcon.heightAnchor.constraint(equalToConstant: 18),
-        ])
-        return control
+        accessibilityLabel = "\(displayTitle)，共 \(episodeCount) 集"
     }
 
-    @objc private func handleCloseTapped() {
-        MarcoHaptics.light()
-        dismiss(animated: true)
+    @objc private func handleTouchUpInside() {
+        onTap?(rowIndex)
     }
 }

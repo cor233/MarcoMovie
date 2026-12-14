@@ -845,6 +845,7 @@ final class UpdateScreen {
                                 + "• 平台独立演进：手机端与电视端按各自平台节奏独立发布版本号\n"
                                 + "• 完整性与签名保护：安装前严格校验 SHA-256 与应用签名，覆盖升级保留全部片源配置与历史记录");
         TextView body = a.text("", 14f, 0xffe5e7eb);
+        body.setTag("update-full-notes");
         body.setText(fullNotes);
         body.setLineSpacing(a.dp(5), 1f);
         body.setFocusable(a.isTvDevice());
@@ -853,7 +854,7 @@ final class UpdateScreen {
         new AppDialog.Builder(a)
                 .setTitle(versionTitle)
                 .setWide(true)
-                .setView(body)
+                .setReadingView(body)
                 .setPositiveButton("关闭", null)
                 .show();
     }

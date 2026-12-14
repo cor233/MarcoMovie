@@ -10,7 +10,6 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from android_build_common import (
-    ANDROID,
     DIST,
     ENV,
     JDK,
@@ -21,9 +20,10 @@ from android_build_common import (
     resolve_signing_key,
     run,
 )
+from prepare_android_tv_platform import prepare as tv_compile_sdk
 from android_package_names import compatibility_alias, package_name
-from build_catpaw_android import assets_for_package, build as build_catpaw
-from build_python_android import build_for_module as build_python_module
+from build_catpaw_android import assets_for_package, build as build_catpaw, toolchain
+from build_python_android import TARGETS as PYTHON_TARGETS, build_for_module as build_python_module
 from build_quickjs_deadline import build as build_quickjs_deadline
 
 MODULE = ROOT / 'android-tv'
@@ -32,17 +32,40 @@ BUILD = MODULE / 'build'
 ABIS = ('armeabi-v7a',)
 
 
+def build_tv_python_runtime():
+    native_libs, assets = build_python_module(MODULE, abis=ABIS)
+    ndk = toolchain()
+    for abi in ABIS:
+        unpack = BUILD / 'python/unpack' / abi
+        bridge = BUILD / 'python/so' / abi / 'libmarco_python.so'
+        # The packaged CPython library has no SONAME. Link by basename so Android
+        # can resolve it in the app's native library directory on every device.
+        subprocess.run([
+            exe(ndk / 'bin', 'clang'), '--target=' + PYTHON_TARGETS[abi][2],
+            '--sysroot=' + str(ndk / 'sysroot'), '-shared', '-fPIC', '-O2',
+            '-I' + str(unpack / 'include/python3.11'), '-Wl,--no-undefined',
+            '-Wl,-z,max-page-size=16384', '-Wl,-soname,libmarco_python.so',
+            SRC / 'cpp/python_bridge.c', '-L' + str(unpack / 'jniLibs' / abi),
+            '-l:libpython3.11.so', '-llog', '-o', bridge,
+        ], check=True)
+        dynamic = subprocess.check_output([exe(ndk / 'bin', 'llvm-readelf'), '-d', bridge])
+        needed = re.findall(rb'\(NEEDED\)[^\n]*?\[([^\]\r\n]+)\]', dynamic)
+        if b'libpython3.11.so' not in needed or any(b'/' in name or b'\\' in name for name in needed):
+            raise RuntimeError(f'Invalid TV CPython bridge dependencies for {abi}: {needed}')
+        native_libs[f'lib/{abi}/{bridge.name}'] = bridge.read_bytes()
+    return native_libs, assets
+
+
 def main():
     from prepare_python_html import verify as verify_python_html
     verify_python_html()
     from prepare_python_modules import verify as verify_python_modules
     verify_python_modules()
-    if 'MARCOMOVIE_ANDROID_JAR' not in os.environ:
-        from prepare_android_platform import prepare
-        prepare()
+    android_jar = tv_compile_sdk()
 
     dependencies = []
     native_files = {}
+    java_resources = {}
     resource_dirs = []
     packages = []
 
@@ -88,6 +111,11 @@ def main():
         else:
             if item.get('java_classes', True):
                 dependencies.append(jar)
+            if item['name'] == 'OkHttp':
+                # Loaded with Class.getResourceAsStream for domain cookies. D8 only packages code.
+                suffix_list = 'okhttp3/internal/publicsuffix/publicsuffixes.gz'
+                with zipfile.ZipFile(jar) as z:
+                    java_resources[suffix_list] = z.read(suffix_list)
             if item.get('native_members'):
                 with zipfile.ZipFile(jar) as z:
                     for name in item['native_members']:
@@ -96,6 +124,11 @@ def main():
                         if name.startswith('lib/armeabi-v7a/'):
                             native_files[name] = z.read(name)
 
+    import sys
+    sys.path.insert(0, str(MODULE))
+    from build_media3_video_jni import build as build_video_jni
+    native_files.update(build_video_jni(toolchain(), native_files))
+
     deadline_files = build_quickjs_deadline(module_dir=MODULE, abis=ABIS)
     native_files.update(deadline_files)
 
@@ -103,7 +136,7 @@ def main():
     native_files.update(catpaw_files)
     catpaw_tv_assets = assets_for_package(catpaw_assets, native_files, BUILD / 'catpaw/assets-tv')
 
-    python_tv_libs, python_tv_assets = build_python_module(MODULE, abis=ABIS)
+    python_tv_libs, python_tv_assets = build_tv_python_runtime()
     native_files.update(python_tv_libs)
 
     ui_spec_assets = BUILD / 'ui-spec-assets'
@@ -113,7 +146,7 @@ def main():
         (ui_spec_assets / 'ui-spec/badge-rules.json').write_bytes(badge_rules_src.read_bytes())
     ui_spec_asset_args = ['-A', ui_spec_assets] if (ui_spec_assets / 'ui-spec/badge-rules.json').exists() else []
 
-    for p in (exe(JDK / 'bin', 'java'), exe(SDK, 'aapt2'), ANDROID):
+    for p in (exe(JDK / 'bin', 'java'), exe(SDK, 'aapt2'), android_jar):
         if not p.exists():
             raise RuntimeError(f'Required existing tool missing: {p}')
 
@@ -158,7 +191,7 @@ def main():
         exe(SDK, 'aapt2'), 'link',
         '-o', BUILD / 'resources.apk',
         '--manifest', tv_manifest,
-        '-I', ANDROID,
+        '-I', android_jar,
         '-A', SRC / 'assets',
         '-A', catpaw_tv_assets,
         '-A', python_tv_assets,
@@ -176,7 +209,7 @@ def main():
     run(
         exe(JDK / 'bin', 'javac'),
         '-encoding', 'UTF-8', '-source', '8', '-target', '8', '-Xlint:-options',
-        '-classpath', os.pathsep.join(str(p) for p in [ANDROID, *dependencies]),
+        '-classpath', os.pathsep.join(str(p) for p in [android_jar, *dependencies]),
         '-d', BUILD / 'classes',
         '@' + str(argfile),
     )
@@ -189,7 +222,7 @@ def main():
         exe(JDK / 'bin', 'java'),
         '-cp', SDK / 'lib/d8.jar', 'com.android.tools.r8.D8',
         '--release', '--min-api', '23',
-        '--lib', ANDROID,
+        '--lib', android_jar,
         '--output', BUILD / 'dex',
         BUILD / 'classes.jar', *dependencies,
     )
@@ -199,6 +232,8 @@ def main():
             dest.writestr(entry, source.read(entry.filename))
         for dex in (BUILD / 'dex').glob('*.dex'):
             dest.write(dex, dex.name)
+        for name, data in java_resources.items():
+            dest.writestr(name, data)
         for name, data in native_files.items():
             dest.writestr(name, data)
 

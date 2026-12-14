@@ -396,6 +396,42 @@ public enum EpisodeScraperService {
         pattern: #"https?://baike\.so\.com/doc/\d+-\d+\.html"#,
         options: [.caseInsensitive]
     )
+    private static let baikeH1Regex = try! NSRegularExpression(
+        pattern: #"<h1\b[^>]*>([\s\S]*?)</h1>"#,
+        options: [.caseInsensitive]
+    )
+    private static let baikeTitleTagRegex = try! NSRegularExpression(
+        pattern: #"<title\b[^>]*>([\s\S]*?)</title>"#,
+        options: [.caseInsensitive]
+    )
+    private static let baikeMetaDescRegex = try! NSRegularExpression(
+        pattern: #"<meta\b[^>]+name\s*=\s*["']description["'][^>]+content\s*=\s*["']([^"']+)["']|<meta\b[^>]+content\s*=\s*["']([^"']+)["'][^>]+name\s*=\s*["']description["']"#,
+        options: [.caseInsensitive]
+    )
+    private static let baikeSubtitleSpanRegex = try! NSRegularExpression(
+        pattern: #"<span\b[^>]*class\s*=\s*["'][^"']*sub[^"']*["'][^>]*>[\s\S]*?</span>"#,
+        options: [.caseInsensitive]
+    )
+    private static let baikeTitleSuffixRegex = try! NSRegularExpression(
+        pattern: #"(?:[\s_\-–—|]+(?:360百科|百度百科|分集剧情).*$)"#,
+        options: [.caseInsensitive]
+    )
+    private static let baikeDisambigSuffixRegex = try! NSRegularExpression(
+        pattern: #"\s*[\(（][^\)）]*(?:电视剧|电影|动画|动漫|剧集|连续剧|网剧|美剧|英剧|澳剧|日剧|韩剧|剧|年|版|主演|执导)[^\)）]*[\)）]\s*$"#,
+        options: [.caseInsensitive]
+    )
+    private static let baikeReleaseYearContextRegex = try! NSRegularExpression(
+        pattern: #"(?:首播时间|上映时间|播出时间|开播时间|出品时间|出品年份|发行时间|首播|上映|年份)[^0-9]{0,24}((?:19[5-9]\d|20[0-3]\d))"#,
+        options: []
+    )
+    private static let baikeFourDigitYearRegex = try! NSRegularExpression(
+        pattern: #"(?<!\d)((?:19[5-9]\d|20[0-3]\d))(?!\d)"#,
+        options: []
+    )
+    private static let baikeRegionFieldRegex = try! NSRegularExpression(
+        pattern: #"(?:制片国家/地区|制片地区|出品地区|国家/地区|产地|发行地区|出品国家)[\s\S]{0,140}"#,
+        options: []
+    )
     private static let baikeImgUrlRegex = try! NSRegularExpression(
         pattern: #"<img\b[^>]*?(?:data-src|src)\s*=\s*["']((?:https?:)?//[^"'\s>]+)["']"#,
         options: [.caseInsensitive]
@@ -471,7 +507,6 @@ public enum EpisodeScraperService {
     private enum DomesticStillsRaceEvent: Sendable {
         case bilibili([String])
         case douban([String])
-        case baike([String])
         case fastPathTimeout
     }
 
@@ -724,6 +759,7 @@ public enum EpisodeScraperService {
         season: Int = 1,
         year: String = "",
         tmdbApiKey: String,
+        wantMotionComic: Bool = false,
         session: URLSession? = nil
     ) async -> [Int: EpisodeRichMetadata] {
         let cleaned = cleanSeriesTitle(title)
@@ -734,10 +770,11 @@ public enum EpisodeScraperService {
         let safeSeason = max(1, season)
         let activeSession = session ?? sharedDefaultSession
         let trimmedYear = year.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveMotionComic = wantMotionComic || SeriesScraperService.isMotionComicText(title)
         let dedupKey = normalizedDedupKey(
             title: cleaned,
             season: safeSeason,
-            extra: "tmdb|\(trimmedYear)|\(cleanKey.hashValue)",
+            extra: "tmdb|\(trimmedYear)|mc\(effectiveMotionComic ? "1" : "0")|\(cleanKey.hashValue)",
             session: activeSession
         )
 
@@ -750,7 +787,12 @@ public enum EpisodeScraperService {
             let searchUrlString = "https://api.themoviedb.org/3/search/tv?api_key=\(encKey)&query=\(encQuery)&language=zh-CN"
 
             guard let searchData = await coordinator.fetchApiData(urlString: searchUrlString, session: activeSession),
-                  let tvId = Self.pickBestTmdbTvId(data: searchData, title: cleaned, year: trimmedYear)
+                  let tvId = Self.pickBestTmdbTvId(
+                      data: searchData,
+                      title: cleaned,
+                      year: trimmedYear,
+                      wantMotionComic: effectiveMotionComic
+                  )
             else {
                 return [:]
             }
@@ -768,6 +810,9 @@ public enum EpisodeScraperService {
         season: Int = 1,
         year: String = "",
         tmdbApiKey: String = "",
+        area: String = "",
+        tag: String = "",
+        wantMotionComic: Bool = false,
         session: URLSession? = nil
     ) async -> [EpisodeRichMetadata] {
         let cleaned = cleanSeriesTitle(title)
@@ -776,11 +821,15 @@ public enum EpisodeScraperService {
         let activeSession = session ?? sharedDefaultSession
         let trimmedYear = year.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedTmdbKey = tmdbApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedArea = area.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTag = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveMotionComic = wantMotionComic
+            || SeriesScraperService.isMotionComicText(title, extraContext: trimmedTag)
 
         let dedupKey = normalizedDedupKey(
             title: cleaned,
             season: safeSeason,
-            extra: "meta|\(trimmedYear)|\(trimmedTmdbKey.isEmpty ? "0" : "1")",
+            extra: "meta|\(trimmedYear)|\(trimmedArea)|\(trimmedTag)|mc\(effectiveMotionComic ? "1" : "0")|\(trimmedTmdbKey.isEmpty ? "0" : "1")",
             session: activeSession
         )
 
@@ -797,18 +846,24 @@ public enum EpisodeScraperService {
                     async let baikeTask = Self.fetch360BaikeEpisodes(
                         title: cleaned,
                         season: safeSeason,
+                        year: trimmedYear,
+                        area: trimmedArea,
+                        tag: trimmedTag,
+                        wantMotionComic: effectiveMotionComic,
                         session: activeSession
                     )
                     async let bilibiliTask = Self.coalescedBilibiliPgcEpisodes(
                         title: cleaned,
                         season: safeSeason,
                         year: trimmedYear,
+                        wantMotionComic: effectiveMotionComic,
                         session: activeSession
                     )
                     async let bangumiTask = Self.fetchBangumiEpisodes(
                         title: cleaned,
                         season: safeSeason,
                         year: trimmedYear,
+                        wantMotionComic: effectiveMotionComic,
                         session: activeSession
                     )
                     let (b, bi, bg) = await (baikeTask, bilibiliTask, bangumiTask)
@@ -822,6 +877,7 @@ public enum EpisodeScraperService {
                             season: safeSeason,
                             year: trimmedYear,
                             tmdbApiKey: trimmedTmdbKey,
+                            wantMotionComic: effectiveMotionComic,
                             session: activeSession
                         )
                         return .tmdb(map)
@@ -884,11 +940,6 @@ public enum EpisodeScraperService {
                 }
             }
             for ep in bangumiEps where ep.episodeNumber > 0 && !ep.stillUrl.isEmpty {
-                if domesticStillByEp[ep.episodeNumber] == nil {
-                    domesticStillByEp[ep.episodeNumber] = ep.stillUrl
-                }
-            }
-            for ep in baikeEps where ep.episodeNumber > 0 && !ep.stillUrl.isEmpty {
                 if domesticStillByEp[ep.episodeNumber] == nil {
                     domesticStillByEp[ep.episodeNumber] = ep.stillUrl
                 }
@@ -973,7 +1024,7 @@ public enum EpisodeScraperService {
         }
     }
 
-    // MARK: - Live 16:9 Widescreen Episode Stills (Domestic-First Race: Bilibili + Douban + 360 Baike -> TMDB -> Bing)
+    // MARK: - Live 16:9 Widescreen Episode Stills (Verified Authoritative Only: Bilibili PGC + Douban Official + TMDB)
 
     public static func fetchEpisodeStills(
         title: String,
@@ -981,6 +1032,9 @@ public enum EpisodeScraperService {
         year: String = "",
         tmdbApiKey: String = "",
         season: Int = 1,
+        area: String = "",
+        tag: String = "",
+        wantMotionComic: Bool = false,
         session: URLSession? = nil
     ) async -> [String] {
         let cleaned = cleanSeriesTitle(title)
@@ -990,11 +1044,15 @@ public enum EpisodeScraperService {
         let activeSession = session ?? sharedDefaultSession
         let trimmedYear = year.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedTmdbKey = tmdbApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedArea = area.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTag = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveMotionComic = wantMotionComic
+            || SeriesScraperService.isMotionComicText(title, extraContext: trimmedTag)
 
         let dedupKey = normalizedDedupKey(
             title: cleaned,
             season: safeSeason,
-            extra: "stills|\(targetCount)|\(trimmedYear)|\(trimmedTmdbKey.isEmpty ? "0" : "1")",
+            extra: "stills|\(targetCount)|\(trimmedYear)|\(trimmedArea)|\(trimmedTag)|mc\(effectiveMotionComic ? "1" : "0")|\(trimmedTmdbKey.isEmpty ? "0" : "1")",
             session: activeSession
         )
 
@@ -1010,14 +1068,15 @@ public enum EpisodeScraperService {
                 }
             }
 
-            // Tier 1 (Domestic Fast Path): Race Bilibili PGC + Douban Official Stills + 360 Baike concurrently.
-            let domesticResult: (bilibili: [String], douban: [String], baike: [String]) =
+            // Tier 1 (Domestic Authoritative Fast Path): Race verified Bilibili PGC + Douban Official Stills concurrently.
+            let domesticResult: (bilibili: [String], douban: [String]) =
                 await withTaskGroup(of: DomesticStillsRaceEvent.self) { group in
                     group.addTask {
                         let eps = await Self.coalescedBilibiliPgcEpisodes(
                             title: cleaned,
                             season: safeSeason,
                             year: trimmedYear,
+                            wantMotionComic: effectiveMotionComic,
                             session: activeSession
                         )
                         let urls = eps
@@ -1031,23 +1090,14 @@ public enum EpisodeScraperService {
                             title: cleaned,
                             year: trimmedYear,
                             count: targetCount,
+                            wantMotionComic: effectiveMotionComic,
                             session: activeSession
                         )
                         return .douban(urls)
                     }
-                    group.addTask {
-                        let urls = await Self.fetch360BaikeStills(
-                            title: cleaned,
-                            season: safeSeason,
-                            count: targetCount,
-                            session: activeSession
-                        )
-                        return .baike(urls)
-                    }
 
                     var bilibiliStills: [String] = []
                     var doubanStills: [String] = []
-                    var baikeStills: [String] = []
                     var finishedSources = 0
                     var bilibiliFinished = false
                     var graceScheduled = false
@@ -1061,27 +1111,23 @@ public enum EpisodeScraperService {
                         case .douban(let urls):
                             doubanStills = urls
                             finishedSources += 1
-                        case .baike(let urls):
-                            baikeStills = urls
-                            finishedSources += 1
                         case .fastPathTimeout:
                             group.cancelAll()
-                            return (bilibiliStills, doubanStills, baikeStills)
+                            return (bilibiliStills, doubanStills)
                         }
 
-                        if finishedSources >= 3 {
+                        if finishedSources >= 2 {
                             group.cancelAll()
-                            return (bilibiliStills, doubanStills, baikeStills)
+                            return (bilibiliStills, doubanStills)
                         }
                         if bilibiliFinished && bilibiliStills.count >= targetCount {
                             group.cancelAll()
-                            return (bilibiliStills, doubanStills, baikeStills)
+                            return (bilibiliStills, doubanStills)
                         }
 
                         var uniqueSoFar = Set<String>()
                         for u in bilibiliStills { uniqueSoFar.insert(u) }
                         for u in doubanStills { uniqueSoFar.insert(u) }
-                        for u in baikeStills { uniqueSoFar.insert(u) }
                         let fastThreshold = min(targetCount, 4)
                         if !graceScheduled && uniqueSoFar.count >= fastThreshold {
                             graceScheduled = true
@@ -1091,15 +1137,14 @@ public enum EpisodeScraperService {
                             }
                         }
                     }
-                    return (bilibiliStills, doubanStills, baikeStills)
+                    return (bilibiliStills, doubanStills)
                 }
 
             appendUnique(domesticResult.bilibili)
             appendUnique(domesticResult.douban)
-            appendUnique(domesticResult.baike)
             if collected.count >= targetCount { return collected }
 
-            // Tier 2 Fallback: Personal TMDB API Key (only if API can be attempted AND images are likely reachable)
+            // Tier 2 (Authoritative Overseas): Personal TMDB API Key (exact title+year verified episode stills only).
             if !trimmedTmdbKey.isEmpty
                 && TmdbNetworkCoordinator.shared.canAttemptApi()
                 && TmdbNetworkCoordinator.shared.isImageLikelyReachable()
@@ -1109,6 +1154,7 @@ public enum EpisodeScraperService {
                     season: safeSeason,
                     year: trimmedYear,
                     tmdbApiKey: trimmedTmdbKey,
+                    wantMotionComic: effectiveMotionComic,
                     session: activeSession
                 )
                 let tmdbStills = tmdbMap.keys.sorted().compactMap { key -> String? in
@@ -1116,20 +1162,9 @@ public enum EpisodeScraperService {
                     return TmdbNetworkCoordinator.shared.normalizeTmdbImageUrl(raw, preferredSize: .still)
                 }
                 appendUnique(tmdbStills)
-                if collected.count >= targetCount { return collected }
             }
 
-            // Tier 3 Fallback: Bing Widescreen Stills with ephemeral in-memory cookie session
-            let bingSession = session ?? Self.sharedBingSession
-            let bingStills = await Self.fetchBingWidescreenStills(
-                cleanedTitle: cleaned,
-                year: trimmedYear,
-                count: targetCount - collected.count,
-                session: bingSession,
-                allowWarmupRetry: session == nil
-            )
-            appendUnique(bingStills)
-
+            // Zero-Hallucination Policy: NEVER fall back to unverified Bing web image search or 360 Baike stills.
             return collected
         }
     }
@@ -1500,27 +1535,78 @@ public enum EpisodeScraperService {
         return out.sorted { $0.episodeNumber < $1.episodeNumber }
     }
 
-    private static func matchBilibiliSearchItem(data: Data, title: String) -> [String: Any]? {
+    private static func matchBilibiliSearchItem(
+        data: Data,
+        title: String,
+        year: String = "",
+        wantMotionComic: Bool = false
+    ) -> [String: Any]? {
         guard let decoded = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let dataMap = decoded["data"] as? [String: Any],
               let list = dataMap["result"] as? [[String: Any]],
               !list.isEmpty
         else { return nil }
         let targetKey = CuratedDiscoveryService.normalizeMatchKey(title)
-        return list.first { item in
+        guard !targetKey.isEmpty else { return nil }
+        let targetYearInt = extractFourDigitYearInt(year)
+
+        for item in list {
             let rawTitle = stringVal(item["title"])
-            let raw = htmlTagRegex.stringByReplacingMatches(
+            let cleanTitle = htmlTagRegex.stringByReplacingMatches(
                 in: rawTitle,
                 range: NSRange(location: 0, length: (rawTitle as NSString).length),
                 withTemplate: ""
-            )
-            let candKey = CuratedDiscoveryService.normalizeMatchKey(raw)
-            return !candKey.isEmpty && (candKey == targetKey || candKey.contains(targetKey) || targetKey.contains(candKey))
-        } ?? list.first
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawOrg = stringVal(item["org_title"])
+            let cleanOrg = htmlTagRegex.stringByReplacingMatches(
+                in: rawOrg,
+                range: NSRange(location: 0, length: (rawOrg as NSString).length),
+                withTemplate: ""
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+
+            let candKey = CuratedDiscoveryService.normalizeMatchKey(cleanTitle)
+            let orgKey = CuratedDiscoveryService.normalizeMatchKey(cleanOrg)
+            let exactTitleMatch = (!candKey.isEmpty && candKey == targetKey)
+                || (!orgKey.isEmpty && orgKey == targetKey)
+            guard exactTitleMatch else { continue }
+
+            let styles = stringVal(item["styles"])
+            let desc = stringVal(item["desc"])
+            guard SeriesScraperService.isCompatibleWorkForm(
+                targetIsMotionComic: wantMotionComic,
+                candidateTitle: cleanTitle,
+                candidateContext: "\(cleanOrg) \(styles) \(desc)"
+            ) else {
+                continue
+            }
+
+            if let ty = targetYearInt,
+               let pubtime = (item["pubtime"] as? NSNumber)?.doubleValue,
+               pubtime > 0
+            {
+                let cal = Calendar(identifier: .gregorian)
+                let candYear = cal.component(.year, from: Date(timeIntervalSince1970: pubtime))
+                guard abs(candYear - ty) <= 1 else { continue }
+            }
+
+            return item
+        }
+        return nil
     }
 
-    public static func parseBilibiliPgcEpisodes(data: Data, title: String, season: Int = 1) -> [EpisodeRichMetadata] {
-        guard let matched = matchBilibiliSearchItem(data: data, title: title),
+    public static func parseBilibiliPgcEpisodes(
+        data: Data,
+        title: String,
+        season: Int = 1,
+        year: String = "",
+        wantMotionComic: Bool = false
+    ) -> [EpisodeRichMetadata] {
+        guard let matched = matchBilibiliSearchItem(
+            data: data,
+            title: title,
+            year: year,
+            wantMotionComic: wantMotionComic
+        ),
               let eps = matched["eps"] as? [[String: Any]]
         else { return [] }
         return parseBilibiliEpisodeArray(eps, season: season)
@@ -1782,36 +1868,71 @@ public enum EpisodeScraperService {
         return out
     }
 
-    private static func pickBestTmdbTvId(data: Data, title: String, year: String) -> Int? {
+    private static func extractFourDigitYearInt(_ raw: String) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let range = NSRange(trimmed.startIndex..., in: trimmed)
+        guard let m = baikeFourDigitYearRegex.firstMatch(in: trimmed, range: range),
+              let r = Range(m.range(at: 1), in: trimmed)
+        else {
+            return nil
+        }
+        return Int(trimmed[r])
+    }
+
+    private static func pickBestTmdbTvId(
+        data: Data,
+        title: String,
+        year: String,
+        wantMotionComic: Bool = false
+    ) -> Int? {
         guard let decoded = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let results = decoded["results"] as? [[String: Any]],
               !results.isEmpty
         else {
             return nil
         }
-        let targetYearInt = Int(year.trimmingCharacters(in: .whitespacesAndNewlines).prefix(4))
+        let targetKey = CuratedDiscoveryService.normalizeMatchKey(title)
+        guard !targetKey.isEmpty else { return nil }
+        let targetYearInt = extractFourDigitYearInt(year)
         var best: (id: Int, score: Double)?
 
         for item in results {
             guard let tvId = (item["id"] as? NSNumber)?.intValue, tvId > 0 else { continue }
             let names = [stringVal(item["name"]), stringVal(item["original_name"])].filter { !$0.isEmpty }
+            let exactTitleMatch = names.contains { cand in
+                let rawKey = CuratedDiscoveryService.normalizeMatchKey(cand)
+                let cleanedKey = CuratedDiscoveryService.normalizeMatchKey(cleanSeriesTitle(cand))
+                return (!rawKey.isEmpty && rawKey == targetKey)
+                    || (!cleanedKey.isEmpty && cleanedKey == targetKey)
+            }
+            guard exactTitleMatch else { continue }
+
+            let overview = stringVal(item["overview"])
+            guard SeriesScraperService.isCompatibleWorkForm(
+                targetIsMotionComic: wantMotionComic,
+                candidateTitle: names.joined(separator: " "),
+                candidateContext: overview
+            ) else {
+                continue
+            }
+
+            var yearBonus = 0.0
+            if let ty = targetYearInt {
+                let airDate = stringVal(item["first_air_date"])
+                if let cy = extractFourDigitYearInt(airDate) {
+                    let delta = abs(cy - ty)
+                    guard delta <= 1 else { continue }
+                    yearBonus = delta == 0 ? 50.0 : 15.0
+                }
+            }
+
             var titleScore = 0
             for cand in names {
                 titleScore = max(
                     titleScore,
                     CuratedDiscoveryService.titleMatchScore(targetTitle: title, candidateTitle: cand)
                 )
-            }
-            var yearBonus = 0.0
-            if let ty = targetYearInt {
-                let airDate = stringVal(item["first_air_date"])
-                if let cy = Int(airDate.prefix(4)) {
-                    if cy == ty {
-                        yearBonus = 50.0
-                    } else if abs(cy - ty) == 1 {
-                        yearBonus = 15.0
-                    }
-                }
             }
             let popularity = (item["popularity"] as? NSNumber)?.doubleValue ?? 0
             let score = Double(titleScore) + yearBonus + min(popularity, 200.0) * 0.05
@@ -1826,9 +1947,12 @@ public enum EpisodeScraperService {
         title: String,
         year: String,
         count: Int,
+        wantMotionComic: Bool = false,
         session: URLSession
     ) async -> [String] {
         guard count > 0 else { return [] }
+        let normTarget = CuratedDiscoveryService.normalizeMatchKey(title)
+        guard !normTarget.isEmpty else { return [] }
         let q = encodeQueryParam(title)
         guard let searchUrl = URL(string: "https://m.douban.com/rexxar/api/v2/search/weixin?q=\(q)&count=8") else {
             return []
@@ -1850,13 +1974,35 @@ public enum EpisodeScraperService {
 
         let candidates = parseDoubanCandidates(data: searchData)
         guard !candidates.isEmpty else { return [] }
-        let yearHint = year.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetYearInt = extractFourDigitYearInt(year)
 
         var bestCandidate: SeriesMetadataCandidate?
         var bestScore = -1
         for cand in candidates {
+            let normCand = CuratedDiscoveryService.normalizeMatchKey(cand.title)
+            let normCleanCand = CuratedDiscoveryService.normalizeMatchKey(cleanSeriesTitle(cand.title))
+            let exactTitleMatch = (!normCand.isEmpty && normCand == normTarget)
+                || (!normCleanCand.isEmpty && normCleanCand == normTarget)
+            guard exactTitleMatch else { continue }
+
+            guard cand.isMotionComic == wantMotionComic,
+                  SeriesScraperService.isCompatibleWorkForm(
+                      targetIsMotionComic: wantMotionComic,
+                      candidateTitle: cand.title,
+                      candidateContext: "\(cand.subtitle) \(cand.mediaBadge)"
+                  )
+            else {
+                continue
+            }
+
+            var yearBonus = 0
+            if let ty = targetYearInt, let cy = extractFourDigitYearInt(cand.year) {
+                let delta = abs(cy - ty)
+                guard delta <= 1 else { continue }
+                yearBonus = delta == 0 ? 40 : 15
+            }
+
             let matchScore = CuratedDiscoveryService.titleMatchScore(targetTitle: title, candidateTitle: cand.title)
-            let yearBonus = (!yearHint.isEmpty && cand.year == yearHint) ? 40 : 0
             let tvBonus = cand.isTv ? 10 : 0
             let total = matchScore + yearBonus + tvBonus
             if total > bestScore {
@@ -1865,14 +2011,7 @@ public enum EpisodeScraperService {
             }
         }
 
-        let normTarget = CuratedDiscoveryService.normalizeMatchKey(title)
-        guard let picked = bestCandidate,
-              (CuratedDiscoveryService.titleMatchScore(targetTitle: title, candidateTitle: picked.title) > 0
-                  || (!normTarget.isEmpty && {
-                      let normPicked = CuratedDiscoveryService.normalizeMatchKey(picked.title)
-                      return !normPicked.isEmpty && (normPicked.contains(normTarget) || normTarget.contains(normPicked))
-                  }()))
-        else {
+        guard let picked = bestCandidate else {
             return []
         }
 
@@ -2045,12 +2184,178 @@ public enum EpisodeScraperService {
         return out
     }
 
+    /// Strictly verifies that a fetched 360 Baike document actually describes `targetTitle`
+    /// (exact normalized `<h1>`/`<title>` title match, release year within ±1 when present,
+    /// compatible work-form, and no Mainland China entry mismatched to an overseas drama).
+    public static func verify360BaikeDocumentMatches(
+        html: String,
+        targetTitle: String,
+        year: String = "",
+        area: String = "",
+        tag: String = "",
+        wantMotionComic: Bool = false
+    ) -> Bool {
+        guard !html.isEmpty else { return false }
+        let targetCleaned = cleanSeriesTitle(targetTitle)
+        let targetKey = CuratedDiscoveryService.normalizeMatchKey(
+            targetCleaned.isEmpty ? targetTitle : targetCleaned
+        )
+        guard !targetKey.isEmpty else { return false }
+
+        let fullRange = NSRange(html.startIndex..., in: html)
+
+        func stripHtml(_ raw: String) -> String {
+            let noTags = htmlTagRegex.stringByReplacingMatches(
+                in: raw,
+                range: NSRange(raw.startIndex..., in: raw),
+                withTemplate: " "
+            )
+            return decodeHtmlEntities(noTags)
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        func stripBaikeDecorations(_ raw: String) -> String {
+            var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            s = baikeTitleSuffixRegex.stringByReplacingMatches(
+                in: s,
+                range: NSRange(s.startIndex..., in: s),
+                withTemplate: ""
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            s = baikeDisambigSuffixRegex.stringByReplacingMatches(
+                in: s,
+                range: NSRange(s.startIndex..., in: s),
+                withTemplate: ""
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            return s
+        }
+
+        var h1MainTitle = ""
+        var h1FullContext = ""
+        if let m = baikeH1Regex.firstMatch(in: html, range: fullRange),
+           let r = Range(m.range(at: 1), in: html)
+        {
+            let h1Inner = String(html[r])
+            h1FullContext = stripHtml(h1Inner)
+            let h1NoSub = baikeSubtitleSpanRegex.stringByReplacingMatches(
+                in: h1Inner,
+                range: NSRange(h1Inner.startIndex..., in: h1Inner),
+                withTemplate: ""
+            )
+            h1MainTitle = stripHtml(h1NoSub)
+        }
+
+        var titleTagText = ""
+        if let m = baikeTitleTagRegex.firstMatch(in: html, range: fullRange),
+           let r = Range(m.range(at: 1), in: html)
+        {
+            titleTagText = stripHtml(String(html[r]))
+        }
+
+        var metaDesc = ""
+        if let m = baikeMetaDescRegex.firstMatch(in: html, range: fullRange) {
+            if m.range(at: 1).location != NSNotFound, let r = Range(m.range(at: 1), in: html) {
+                metaDesc = decodeHtmlEntities(String(html[r])).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if m.range(at: 2).location != NSNotFound, let r = Range(m.range(at: 2), in: html) {
+                metaDesc = decodeHtmlEntities(String(html[r])).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
+        let primaryRawTitle = !h1MainTitle.isEmpty ? h1MainTitle : titleTagText
+        guard !primaryRawTitle.isEmpty else { return false }
+
+        let strippedDocTitle = stripBaikeDecorations(primaryRawTitle)
+        let docKey = CuratedDiscoveryService.normalizeMatchKey(strippedDocTitle)
+        let cleanedDocKey = CuratedDiscoveryService.normalizeMatchKey(cleanSeriesTitle(strippedDocTitle))
+        let exactTitleMatch = (!docKey.isEmpty && docKey == targetKey)
+            || (!cleanedDocKey.isEmpty && cleanedDocKey == targetKey)
+        guard exactTitleMatch else { return false }
+
+        // Enforce bidirectional work-form consistency (motion-comic vs standard drama/anime).
+        let workFormContext = "\(h1FullContext) \(titleTagText) \(metaDesc)"
+        guard SeriesScraperService.isCompatibleWorkForm(
+            targetIsMotionComic: wantMotionComic,
+            candidateTitle: primaryRawTitle,
+            candidateContext: workFormContext
+        ) else {
+            return false
+        }
+
+        // Inspect header / infobox window (first 25k chars) so footer "related entries" cannot pollute checks.
+        let headerSlice = String(html.prefix(25_000))
+        let headerPlainText = stripHtml(headerSlice)
+
+        // Release year compatibility (±1 year when both target and Baike entry specify years).
+        if let targetYearInt = extractFourDigitYearInt(year) {
+            var docYears: [Int] = []
+            let headerRange = NSRange(headerPlainText.startIndex..., in: headerPlainText)
+            for m in baikeReleaseYearContextRegex.matches(in: headerPlainText, range: headerRange) {
+                if let r = Range(m.range(at: 1), in: headerPlainText), let y = Int(headerPlainText[r]) {
+                    docYears.append(y)
+                }
+            }
+            let titleAndMeta = "\(h1FullContext) \(titleTagText) \(metaDesc)"
+            let metaRange = NSRange(titleAndMeta.startIndex..., in: titleAndMeta)
+            for m in baikeFourDigitYearRegex.matches(in: titleAndMeta, range: metaRange) {
+                if let r = Range(m.range(at: 1), in: titleAndMeta), let y = Int(titleAndMeta[r]) {
+                    docYears.append(y)
+                }
+            }
+            if !docYears.isEmpty {
+                let yearMatches = docYears.contains { abs($0 - targetYearInt) <= 1 }
+                guard yearMatches else { return false }
+            }
+        }
+
+        // Overseas vs Mainland China region verification: never attach a Mainland Baike entry to an overseas drama.
+        let targetAreaCombined = "\(area) \(tag)".trimmingCharacters(in: .whitespacesAndNewlines)
+        let mainlandCues = ["中国大陆", "中国内地", "内地", "国产", "大陆剧", "大陆"]
+        let overseasCues = [
+            "澳大利亚", "澳洲", "澳剧", "美国", "美剧", "英国", "英剧", "欧美",
+            "日本", "日剧", "韩国", "韩剧", "泰国", "泰剧", "法国", "德国",
+            "加拿大", "西班牙", "意大利", "印度", "新加坡", "海外", "新西兰",
+            "瑞典", "丹麦", "挪威", "俄罗斯", "墨西哥", "巴西",
+        ]
+        let targetIsMainland = mainlandCues.contains { targetAreaCombined.contains($0) }
+        let targetIsOverseas = !targetIsMainland && overseasCues.contains { targetAreaCombined.contains($0) }
+        if targetIsOverseas {
+            var regionText = ""
+            let headerRange = NSRange(headerPlainText.startIndex..., in: headerPlainText)
+            if let rm = baikeRegionFieldRegex.firstMatch(in: headerPlainText, range: headerRange),
+               let rr = Range(rm.range, in: headerPlainText)
+            {
+                regionText = String(headerPlainText[rr])
+            } else {
+                regionText = "\(h1FullContext) \(titleTagText) \(metaDesc)"
+            }
+            let docSaysMainland = mainlandCues.contains { regionText.contains($0) }
+            let docSaysOverseas = overseasCues.contains { regionText.contains($0) } || regionText.contains("合拍")
+            if docSaysMainland && !docSaysOverseas {
+                return false
+            }
+        }
+
+        return true
+    }
+
     private static func coalesced360BaikeBundle(
         title: String,
         season: Int,
+        year: String = "",
+        area: String = "",
+        tag: String = "",
+        wantMotionComic: Bool = false,
         session: URLSession
     ) async -> BaikeDocBundle {
-        let dedupKey = normalizedDedupKey(title: title, season: season, extra: "baike", session: session)
+        let trimmedYear = year.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedArea = area.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTag = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dedupKey = normalizedDedupKey(
+            title: title,
+            season: season,
+            extra: "baike|\(trimmedYear)|\(trimmedArea)|\(trimmedTag)|mc\(wantMotionComic ? "1" : "0")",
+            session: session
+        )
         return await inFlightBaikeBundle.run(key: dedupKey) {
             var bestEpisodes: [EpisodeRichMetadata] = []
             var collectedStills: [String] = []
@@ -2086,6 +2391,16 @@ public enum EpisodeScraperService {
                           let docHttp = docResp as? HTTPURLResponse, (200...299).contains(docHttp.statusCode)
                     else { continue }
                     let docHtml = String(decoding: docData, as: UTF8.self)
+                    guard Self.verify360BaikeDocumentMatches(
+                        html: docHtml,
+                        targetTitle: title,
+                        year: trimmedYear,
+                        area: trimmedArea,
+                        tag: trimmedTag,
+                        wantMotionComic: wantMotionComic
+                    ) else {
+                        continue
+                    }
                     let docStills = Self.parse360BaikeStills(html: docHtml, count: 20)
                     for still in docStills where seenStills.insert(still).inserted {
                         collectedStills.append(still)
@@ -2105,24 +2420,97 @@ public enum EpisodeScraperService {
         }
     }
 
-    private static func fetch360BaikeEpisodes(title: String, season: Int, session: URLSession) async -> [EpisodeRichMetadata] {
-        await coalesced360BaikeBundle(title: title, season: season, session: session).episodes
+    private static func fetch360BaikeEpisodes(
+        title: String,
+        season: Int,
+        year: String = "",
+        area: String = "",
+        tag: String = "",
+        wantMotionComic: Bool = false,
+        session: URLSession
+    ) async -> [EpisodeRichMetadata] {
+        await coalesced360BaikeBundle(
+            title: title,
+            season: season,
+            year: year,
+            area: area,
+            tag: tag,
+            wantMotionComic: wantMotionComic,
+            session: session
+        ).episodes
     }
 
     private static func fetch360BaikeStills(
         title: String,
         season: Int,
         count: Int,
+        year: String = "",
+        area: String = "",
+        tag: String = "",
+        wantMotionComic: Bool = false,
         session: URLSession
     ) async -> [String] {
         guard count > 0 else { return [] }
-        let stills = await coalesced360BaikeBundle(title: title, season: season, session: session).stills
+        let stills = await coalesced360BaikeBundle(
+            title: title,
+            season: season,
+            year: year,
+            area: area,
+            tag: tag,
+            wantMotionComic: wantMotionComic,
+            session: session
+        ).stills
         return Array(stills.prefix(count))
     }
 
-    private static func fetchBangumiEpisodes(title: String, season: Int, year: String, session: URLSession) async -> [EpisodeRichMetadata] {
+    private static func fetchBangumiEpisodes(
+        title: String,
+        season: Int,
+        year: String,
+        wantMotionComic: Bool = false,
+        session: URLSession
+    ) async -> [EpisodeRichMetadata] {
+        let targetKey = CuratedDiscoveryService.normalizeMatchKey(title)
+        guard !targetKey.isEmpty else { return [] }
+        let targetYearInt = extractFourDigitYearInt(year)
         let candidates = await fetchBangumiCandidates(query: title, session: session)
-        guard let best = candidates.first(where: { year.isEmpty || $0.year == year }) ?? candidates.first,
+
+        var bestCandidate: SeriesMetadataCandidate?
+        var bestScore = -1.0
+        for cand in candidates {
+            let titleKey = CuratedDiscoveryService.normalizeMatchKey(cand.title)
+            let cleanedTitleKey = CuratedDiscoveryService.normalizeMatchKey(cleanSeriesTitle(cand.title))
+            let subtitleKey = CuratedDiscoveryService.normalizeMatchKey(cand.subtitle)
+            let exactTitleMatch = (!titleKey.isEmpty && titleKey == targetKey)
+                || (!cleanedTitleKey.isEmpty && cleanedTitleKey == targetKey)
+                || (!subtitleKey.isEmpty && subtitleKey == targetKey)
+            guard exactTitleMatch else { continue }
+
+            guard cand.isMotionComic == wantMotionComic,
+                  SeriesScraperService.isCompatibleWorkForm(
+                      targetIsMotionComic: wantMotionComic,
+                      candidateTitle: cand.title,
+                      candidateContext: "\(cand.subtitle) \(cand.mediaBadge) \(cand.synopsis)"
+                  )
+            else {
+                continue
+            }
+
+            var yearBonus = 0.0
+            if let ty = targetYearInt, let cy = extractFourDigitYearInt(cand.year) {
+                let delta = abs(cy - ty)
+                guard delta <= 1 else { continue }
+                yearBonus = delta == 0 ? 40.0 : 15.0
+            }
+
+            let score = yearBonus + (cand.rating ?? 0.0)
+            if score > bestScore {
+                bestScore = score
+                bestCandidate = cand
+            }
+        }
+
+        guard let best = bestCandidate,
               let epUrl = URL(string: "https://api.bgm.tv/v0/episodes?subject_id=\(best.subjectId)&limit=100&offset=0")
         else { return [] }
         var req = URLRequest(url: epUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
@@ -2139,21 +2527,34 @@ public enum EpisodeScraperService {
         title: String,
         season: Int,
         year: String,
+        wantMotionComic: Bool = false,
         session: URLSession
     ) async -> [EpisodeRichMetadata] {
         let trimmedYear = year.trimmingCharacters(in: .whitespacesAndNewlines)
         let dedupKey = normalizedDedupKey(
             title: title,
             season: season,
-            extra: "bili|\(trimmedYear)",
+            extra: "bili|\(trimmedYear)|mc\(wantMotionComic ? "1" : "0")",
             session: session
         )
         return await inFlightBilibiliPgc.run(key: dedupKey) {
-            await Self.fetchBilibiliPgcEpisodes(title: title, season: season, year: trimmedYear, session: session)
+            await Self.fetchBilibiliPgcEpisodes(
+                title: title,
+                season: season,
+                year: trimmedYear,
+                wantMotionComic: wantMotionComic,
+                session: session
+            )
         }
     }
 
-    private static func fetchBilibiliPgcEpisodes(title: String, season: Int, year: String, session: URLSession) async -> [EpisodeRichMetadata] {
+    private static func fetchBilibiliPgcEpisodes(
+        title: String,
+        season: Int,
+        year: String,
+        wantMotionComic: Bool = false,
+        session: URLSession
+    ) async -> [EpisodeRichMetadata] {
         let q = encodeQueryParam(title)
         for stype in ["media_bangumi", "media_ft"] {
             guard let url = URL(string: "https://api.bilibili.com/x/web-interface/search/type?search_type=\(stype)&keyword=\(q)") else {
@@ -2170,13 +2571,24 @@ public enum EpisodeScraperService {
                   let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode)
             else { continue }
 
-            let inlineEps = parseBilibiliPgcEpisodes(data: data, title: title, season: season)
+            let inlineEps = parseBilibiliPgcEpisodes(
+                data: data,
+                title: title,
+                season: season,
+                year: year,
+                wantMotionComic: wantMotionComic
+            )
             let hasCovers = inlineEps.contains { !$0.stillUrl.isEmpty }
             if !inlineEps.isEmpty && hasCovers {
                 return inlineEps
             }
 
-            if let matched = matchBilibiliSearchItem(data: data, title: title) {
+            if let matched = matchBilibiliSearchItem(
+                data: data,
+                title: title,
+                year: year,
+                wantMotionComic: wantMotionComic
+            ) {
                 let seasonId = !stringVal(matched["season_id"]).isEmpty
                     ? stringVal(matched["season_id"])
                     : stringVal(matched["media_id"])
@@ -2281,7 +2693,7 @@ public enum EpisodeScraperService {
 /// cross-line deterministic episode matcher, and cover URL upgrader.
 public enum SeriesScraperService {
     private static let motionComicRe = try! NSRegularExpression(
-        pattern: #"动态漫画|动态漫|漫动画|有声漫画|有声漫|条漫|沙雕动画|动画漫画|国产动态漫"#,
+        pattern: #"动态漫画|动态漫|漫动画|漫剧|有声漫画|有声漫|条漫|沙雕动画|动画漫画|国产动态漫"#,
         options: [.caseInsensitive]
     )
     private static let audioBookRe = try! NSRegularExpression(
@@ -2516,8 +2928,35 @@ public enum SeriesScraperService {
         return .standard
     }
 
+    public static let countdownSpamTokens: [String] = [
+        "距离上线", "倒计时", "开播倒计时", "上线倒计时", "定档倒计时",
+    ]
+
+    public static func containsCountdownOrPromotionalNoise(_ text: String) -> Bool {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        if countdownSpamTokens.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        if lower.contains("距上线") || lower.contains("countdown") {
+            return true
+        }
+        return false
+    }
+
     public static func isMotionComicText(_ title: String, extraContext: String = "") -> Bool {
         detectWorkForm(title: title, tag: extraContext) == .motionComic
+    }
+
+    public static func isMotionComic(
+        video: CmsVideo,
+        override: SeriesScrapeOverride? = nil
+    ) -> Bool {
+        if override?.isMotionComic == true {
+            return true
+        }
+        let extra = "\(video.tag) \(video.remarks) \(override?.matchedTitle ?? "")"
+        return isMotionComicText(video.title, extraContext: extra)
     }
 
     public static func isCompatibleWorkForm(
@@ -2527,6 +2966,32 @@ public enum SeriesScraperService {
     ) -> Bool {
         let candForm = detectWorkForm(title: candidateTitle, tag: candidateContext)
         return targetIsMotionComic ? (candForm == .motionComic) : (candForm == .standard)
+    }
+
+    /// Unified artwork candidate gate:
+    /// 1. Always rejects countdown / promotional spam (e.g. `距离上线`, `倒计时`, `开播倒计时`).
+    /// 2. Always rejects audio books, recaps, and game assets.
+    /// 3. Strictly enforces bidirectional hard isolation between motion comics (`动态漫画/动态漫/漫剧`)
+    ///    and standard 3D/2D anime / live-action works.
+    public static func isAllowedArtworkCandidate(
+        wantMotionComic: Bool,
+        candidateTitle: String,
+        candidateContext: String = "",
+        candidateUrl: String = ""
+    ) -> Bool {
+        let combined = "\(candidateTitle) \(candidateContext) \(candidateUrl)"
+        if containsCountdownOrPromotionalNoise(combined) {
+            return false
+        }
+        let candForm = detectWorkForm(
+            title: candidateTitle,
+            tag: candidateContext,
+            remarks: candidateUrl
+        )
+        if candForm == .audioBook || candForm == .recap || candForm == .game {
+            return false
+        }
+        return wantMotionComic ? (candForm == .motionComic) : (candForm == .standard)
     }
 
     /// Normalizes full-width Roman numerals (`Ⅰ..Ⅹ`), ASCII sequel Roman numerals (`II..VI`)

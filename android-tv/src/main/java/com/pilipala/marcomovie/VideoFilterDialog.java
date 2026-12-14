@@ -51,8 +51,10 @@ final class VideoFilterDialog {
                         int checked = 0;
                         for (int n = 0; n < options.length; n++) {
                             options[n] = def.choices.get(n).label;
-                            if (def.choices.get(n).value.equals(activeSelections.get(def.dimension)))
-                                checked = n;
+                            if (def.choices
+                                    .get(n)
+                                    .value
+                                    .equals(activeSelections.get(def.dimension))) checked = n;
                         }
                         MobileShell.showDrawerPicker(
                                 a,
@@ -185,7 +187,8 @@ final class VideoFilterDialog {
                     if (rowCount > 0) {
                         List<TextView> firstPills = pillGrid.get(0);
                         if (!firstPills.isEmpty()) {
-                            int sel0 = Math.max(0, Math.min(selectedCols[0], firstPills.size() - 1));
+                            int sel0 =
+                                    Math.max(0, Math.min(selectedCols[0], firstPills.size() - 1));
                             clearAllBtn.setNextFocusDownId(firstPills.get(sel0).getId());
                         }
                         Button done =
@@ -396,8 +399,7 @@ final class VideoFilterDialog {
                         if (event.getAction() == KeyEvent.ACTION_DOWN
                                 && keyCode == KeyEvent.KEYCODE_DPAD_UP
                                 && rowCount > 0) {
-                            focusSelectedInRow(
-                                    pillGrid, rowScrolls, selectedCols, rowCount - 1, a);
+                            focusSelectedInRow(pillGrid, rowScrolls, selectedCols, rowCount - 1, a);
                             return true;
                         }
                         return false;

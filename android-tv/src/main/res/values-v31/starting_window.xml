@@ -1,0 +1,7 @@
+<resources>
+  <style name="TvStartingWindowModern" parent="@style/TvStartingWindowBase">
+    <item name="android:windowSplashScreenBackground">@color/window_background</item>
+    <item name="android:windowSplashScreenAnimatedIcon">@android:color/transparent</item>
+  </style>
+  <style name="TvStartingWindow" parent="@style/TvStartingWindowModern" />
+</resources>

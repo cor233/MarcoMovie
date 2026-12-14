@@ -121,6 +121,7 @@ final class CloudMediaProxy implements Closeable {
         final Object bufferLock = new Object();
         volatile long knownTotalSize = -1L;
         volatile String knownContentType = "application/octet-stream";
+        volatile boolean discImageHint;
         volatile boolean revoked;
 
         Lease(

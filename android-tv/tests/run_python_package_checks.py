@@ -2,7 +2,10 @@
 
 This is a desktop JVM/Node integration test, not a JNI or Android-device test.
 """
+import json
 import os
+import runpy
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -29,3 +32,33 @@ with tempfile.TemporaryDirectory(prefix='python-package-native-') as temporary:
     subprocess.run([jdk / 'java', '-Dfile.encoding=UTF-8', '-cp', str(classes) + os.pathsep + str(parser),
                     'com.pilipala.marcomovie.PythonPackageChecks', imports, fixtures / 'python_package_fixture.json', extracted], check=True)
     subprocess.run([node, '--jitless', root / 'android-tv/tests/python_package_bridge.cjs', extracted, fixtures / 'python_package_expected.json'], check=True)
+
+
+# Native CPython imports must keep eager, relative and lazy helper modules per package.
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(root / "android-tv/src/main/assets/python-native"))
+
+with tempfile.TemporaryDirectory() as temp:
+    import_root = Path(temp) / "source-packages"
+    runner = runpy.run_path(str(root / "android-tv/src/main/assets/python-native/android_runner.py"))
+    entry_points = []
+    for title in ("first", "second"):
+        package = import_root / title
+        package.mkdir(parents=True)
+        (package / "helper.py").write_text("from .more import NAME", encoding="utf-8")
+        (package / "more.py").write_text(f"NAME = {title!r}", encoding="utf-8")
+        entry = package / "main.py"
+        entry.write_text(
+            "import helper\n"
+            "class Spider:\n"
+            "    def homeContent(self):\n"
+            "        from more import NAME\n"
+            "        return helper.NAME + '/' + NAME\n",
+            encoding="utf-8",
+        )
+        entry_points.append((title, entry))
+    for title, entry in entry_points + entry_points[::-1]:
+        result = json.loads(runner["call_spider"](title, str(entry), "", "", "homeContent", "[]"))
+        if not result.get("ok") or result.get("data") != f"{title}/{title}":
+            raise AssertionError(result)
+    print("PASS native CPython keeps eager, relative and lazy same-name helpers isolated across two packages")

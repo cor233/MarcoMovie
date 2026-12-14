@@ -67,6 +67,8 @@ public struct MarcoMediaTrack: Equatable, Hashable, Identifiable, Sendable {
     public let isSelected: Bool
     public let isBitmapSubtitle: Bool
     public let codec: String
+    public let isExternal: Bool
+    public let externalFilename: String
 
     public init(
         id: String,
@@ -74,7 +76,9 @@ public struct MarcoMediaTrack: Equatable, Hashable, Identifiable, Sendable {
         language: String = "",
         isSelected: Bool = false,
         isBitmapSubtitle: Bool = false,
-        codec: String = ""
+        codec: String = "",
+        isExternal: Bool = false,
+        externalFilename: String = ""
     ) {
         self.id = id
         self.title = title
@@ -82,6 +86,8 @@ public struct MarcoMediaTrack: Equatable, Hashable, Identifiable, Sendable {
         self.isSelected = isSelected
         self.isBitmapSubtitle = isBitmapSubtitle
         self.codec = codec
+        self.isExternal = isExternal
+        self.externalFilename = externalFilename
     }
 
     public var displayLabel: String {
@@ -218,6 +224,8 @@ public protocol MarcoAvPlayerEngineDelegate: AnyObject {
     func avPlayerEngine(_ engine: MarcoAvPlayerEngine, onThermalStateChanged state: ProcessInfo.ThermalState)
     func avPlayerEngine(_ engine: MarcoAvPlayerEngine, onSystemVolumeChanged volume: Float)
     func avPlayerEngine(_ engine: MarcoAvPlayerEngine, onTrackSpecUpdated spec: MediaTrackSpec)
+    func avPlayerEngineDidBecomeReady(_ engine: MarcoAvPlayerEngine)
+    func avPlayerEngineDidRenderFirstFrame(_ engine: MarcoAvPlayerEngine)
 }
 
 public extension MarcoAvPlayerEngineDelegate {
@@ -227,6 +235,8 @@ public extension MarcoAvPlayerEngineDelegate {
     func avPlayerEngine(_ engine: MarcoAvPlayerEngine, onThermalStateChanged state: ProcessInfo.ThermalState) {}
     func avPlayerEngine(_ engine: MarcoAvPlayerEngine, onSystemVolumeChanged volume: Float) {}
     func avPlayerEngine(_ engine: MarcoAvPlayerEngine, onTrackSpecUpdated spec: MediaTrackSpec) {}
+    func avPlayerEngineDidBecomeReady(_ engine: MarcoAvPlayerEngine) {}
+    func avPlayerEngineDidRenderFirstFrame(_ engine: MarcoAvPlayerEngine) {}
 }
 
 // MARK: - AVPlayerLayer Host View
@@ -252,6 +262,9 @@ public final class MarcoAvPlayerLayerView: UIView {
         isOpaque = true
         playerLayer.videoGravity = .resizeAspect
         playerLayer.needsDisplayOnBoundsChange = true
+        if #available(iOS 17.0, *) {
+            playerLayer.wantsExtendedDynamicRangeContent = true
+        }
         layer.addSublayer(playerLayer)
     }
 
@@ -281,6 +294,7 @@ public final class MarcoAvPlayerEngine: NSObject,
 {
     public weak var delegate: MarcoAvPlayerEngineDelegate?
     public private(set) var state = MarcoAvPlayerState()
+    public var hasRenderedFirstFrameForDisplay: Bool { hasRenderedFirstFrame }
 
     private enum LegibleTrackFormatKind {
         case text
@@ -374,6 +388,7 @@ public final class MarcoAvPlayerEngine: NSObject,
     private var legibleTrackConfirmedNonText = false
     private var suppressNativeSubtitleRenderingRequested = false
     private var allowNativeNonTextSubtitleRendering = true
+    private var pendingSubtitleSelectionId: String?
 
     private var lastProgressPositionMs: Int64 = -1
     private var lastProgressBufferedMs: Int64 = -1
@@ -446,6 +461,22 @@ public final class MarcoAvPlayerEngine: NSObject,
         return screen.traitCollection.displayGamut == .P3 ? 1.25 : 1.0
     }
 
+    /// Returns the display's LIVE current EDR headroom (`UIScreen.currentEDRHeadroom`, iOS 16+),
+    /// which dynamically reflects screen brightness and EDR ramp-up so Metal BT.2390 tone-mapping
+    /// never hard-clips highlights above the real instantaneous headroom.
+    public static func currentEdrHeadroom(for screen: UIScreen? = nil) -> Double {
+        let targetScreen = screen ?? activeWindowScene()?.screen ?? UIScreen.main
+        if #available(iOS 16.0, *) {
+            let live = Double(targetScreen.currentEDRHeadroom)
+            if live.isFinite && live >= 1.0 {
+                return live
+            }
+            let potential = Double(targetScreen.potentialEDRHeadroom)
+            return (potential.isFinite && potential >= 1.0) ? potential : 1.0
+        }
+        return 1.0
+    }
+
     public static func thermalStateString(_ state: ProcessInfo.ThermalState) -> String {
         switch state {
         case .nominal: return "nominal"
@@ -508,6 +539,9 @@ public final class MarcoAvPlayerEngine: NSObject,
             // with zero playback interruption and zero pause.
             CATransaction.begin()
             CATransaction.setDisableActions(true)
+            if #available(iOS 17.0, *) {
+                layer.wantsExtendedDynamicRangeContent = true
+            }
             if layer.player !== player {
                 layer.player = player
             }
@@ -642,6 +676,7 @@ public final class MarcoAvPlayerEngine: NSObject,
             self.legibleTrackConfirmedNonText = false
             self.lastLegibleLines = []
             self.lastLegibleHasNativeSamples = false
+            self.pendingSubtitleSelectionId = nil
 
             let output = AVPlayerItemLegibleOutput()
             output.setDelegate(self, queue: .main)
@@ -654,6 +689,9 @@ public final class MarcoAvPlayerEngine: NSObject,
             player.volume = self.effectivePlayerVolume()
             player.isMuted = self.requestedMuted
             if let layer = self.visiblePlayerLayer {
+                if #available(iOS 17.0, *) {
+                    layer.wantsExtendedDynamicRangeContent = true
+                }
                 if layer.player !== player {
                     layer.player = player
                 }
@@ -1124,6 +1162,7 @@ public final class MarcoAvPlayerEngine: NSObject,
             let wasActivePip = self.pipController?.isPictureInPictureActive == true
             self.pipStarting = false
             self.currentSessionId += 1
+            self.hasRenderedFirstFrame = false
             self.lastProgressPositionMs = -1
             self.lastProgressBufferedMs = -1
             self.lastProgressPlaying = false
@@ -1132,6 +1171,7 @@ public final class MarcoAvPlayerEngine: NSObject,
             self.selectedLegibleStaticFormat = .unknown
             self.legibleTrackConfirmedText = false
             self.legibleTrackConfirmedNonText = false
+            self.pendingSubtitleSelectionId = nil
             self.legibleOutput?.suppressesPlayerRendering = false
             self.cancelFirstFrameWatchdog()
             self.cleanupItemObservers()
@@ -1677,6 +1717,7 @@ public final class MarcoAvPlayerEngine: NSObject,
                     self.state.positionMs = self.currentPositionMs()
                     self.state.videoSize = observedItem.presentationSize
                     self.state.potentialEdrHeadroom = Self.potentialEdrHeadroom()
+                    self.delegate?.avPlayerEngineDidBecomeReady(self)
                     if observedItem.presentationSize.width > 0 || self.queuePlayer?.timeControlStatus == .playing {
                         self.promoteSteadyStateForwardBufferIfNeeded(for: observedItem)
                     }
@@ -1691,13 +1732,18 @@ public final class MarcoAvPlayerEngine: NSObject,
                     }
 
                     if selectionLoaded {
-                        self.refreshSelectedLegibleTrackCapability(for: observedItem)
-                        self.applyEffectiveLegibleSuppression()
-                        self.delegate?.avPlayerEngine(
-                            self,
-                            onTracksUpdated: self.readMediaSelectionTracks(characteristic: .audible),
-                            subtitleTracks: self.readMediaSelectionTracks(characteristic: .legible)
-                        )
+                        if let pendingId = self.pendingSubtitleSelectionId {
+                            self.pendingSubtitleSelectionId = nil
+                            self.selectMediaTrack(characteristic: .legible, trackId: pendingId)
+                        } else {
+                            self.refreshSelectedLegibleTrackCapability(for: observedItem)
+                            self.applyEffectiveLegibleSuppression()
+                            self.delegate?.avPlayerEngine(
+                                self,
+                                onTracksUpdated: self.readMediaSelectionTracks(characteristic: .audible),
+                                subtitleTracks: self.readMediaSelectionTracks(characteristic: .legible)
+                            )
+                        }
                     } else {
                         self.applyEffectiveLegibleSuppression()
                     }
@@ -1865,6 +1911,7 @@ public final class MarcoAvPlayerEngine: NSObject,
             hasRenderedFirstFrame = true
             cancelFirstFrameWatchdog()
             promoteSteadyStateForwardBufferIfNeeded(for: item)
+            delegate?.avPlayerEngineDidRenderFirstFrame(self)
         }
     }
 
@@ -1926,13 +1973,18 @@ public final class MarcoAvPlayerEngine: NSObject,
                     error: nil
                 ) == .loaded
                 if selectionLoaded {
-                    self.refreshSelectedLegibleTrackCapability(for: item)
-                    self.applyEffectiveLegibleSuppression()
-                    self.delegate?.avPlayerEngine(
-                        self,
-                        onTracksUpdated: self.readMediaSelectionTracks(characteristic: .audible),
-                        subtitleTracks: self.readMediaSelectionTracks(characteristic: .legible)
-                    )
+                    if let pendingId = self.pendingSubtitleSelectionId {
+                        self.pendingSubtitleSelectionId = nil
+                        self.selectMediaTrack(characteristic: .legible, trackId: pendingId)
+                    } else {
+                        self.refreshSelectedLegibleTrackCapability(for: item)
+                        self.applyEffectiveLegibleSuppression()
+                        self.delegate?.avPlayerEngine(
+                            self,
+                            onTracksUpdated: self.readMediaSelectionTracks(characteristic: .audible),
+                            subtitleTracks: self.readMediaSelectionTracks(characteristic: .legible)
+                        )
+                    }
                     if tracksLoaded {
                         self.collectAndEmitTrackSpec(for: item)
                     }
@@ -2249,8 +2301,10 @@ public final class MarcoAvPlayerEngine: NSObject,
         if option.mediaType == .closedCaption || option.mediaType == .text {
             return .text
         }
+        // Note: `stpp` (IMSC1 / SMPTE-TT) is intentionally omitted here because it can carry
+        // PNG graphic subtitle bitmaps; leave it as `.unknown` for live legibleOutput classification.
         let textSubTypes: Set<FourCharCode> = [
-            0x74783367, 0x77767474, 0x74657874, 0x73747070,
+            0x74783367, 0x77767474, 0x74657874,
             0x63363038, 0x63373038, 0x61743638, 0x73727420,
             0x73736120, 0x61737320,
         ]
@@ -2373,10 +2427,21 @@ public final class MarcoAvPlayerEngine: NSObject,
               item.asset.statusOfValue(
                   forKey: "availableMediaCharacteristicsWithMediaSelectionOptions",
                   error: nil
-              ) == .loaded,
-              let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: characteristic)
+              ) == .loaded
         else {
+            if characteristic == .legible {
+                pendingSubtitleSelectionId = (trackId == nil || trackId == "off" || trackId == "no") ? "off" : trackId
+            }
             return
+        }
+        guard let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: characteristic) else {
+            if characteristic == .legible {
+                pendingSubtitleSelectionId = nil
+            }
+            return
+        }
+        if characteristic == .legible {
+            pendingSubtitleSelectionId = nil
         }
         if trackId == nil || trackId == "off" || trackId == "no" {
             if group.allowsEmptySelection {
@@ -2427,11 +2492,10 @@ public final class MarcoAvPlayerEngine: NSObject,
             return
         }
         if allowNativeNonTextSubtitleRendering {
-            // Suppress native rendering only for extractable text tracks so bitmap/PGS/graphical
-            // subtitle tracks remain visible natively while text cues render cleanly via UIKit.
-            let isNonTextTrack = legibleTrackConfirmedNonText || selectedLegibleStaticFormat == .bitmap
-            let liveTextTrackReady = !isNonTextTrack
-                && (legibleTrackConfirmedText || selectedLegibleStaticFormat == .text)
+            // Suppress native rendering ONLY after live legibleOutput has confirmed extractable
+            // attributed text cues without native graphic/WebVTT sample buffers. Never eagerly
+            // suppress solely from static track metadata.
+            let liveTextTrackReady = legibleTrackConfirmedText && !legibleTrackConfirmedNonText
             legibleOutput?.suppressesPlayerRendering = liveTextTrackReady
         } else {
             // Suppress all inline native subtitle rendering (e.g. external SRT overriding embedded tracks).
@@ -2462,13 +2526,13 @@ public final class MarcoAvPlayerEngine: NSObject,
         let hasNativeSamples = !nativeSamples.isEmpty
         let prevText = legibleTrackConfirmedText
         let prevNonText = legibleTrackConfirmedNonText
-        if !lines.isEmpty {
-            legibleTrackConfirmedText = true
-            legibleTrackConfirmedNonText = false
-            applyEffectiveLegibleSuppression()
-        } else if hasNativeSamples {
+        if hasNativeSamples {
             legibleTrackConfirmedNonText = true
             legibleTrackConfirmedText = false
+            applyEffectiveLegibleSuppression()
+        } else if !lines.isEmpty {
+            legibleTrackConfirmedText = true
+            legibleTrackConfirmedNonText = false
             applyEffectiveLegibleSuppression()
         }
         if legibleTrackConfirmedText != prevText || legibleTrackConfirmedNonText != prevNonText {

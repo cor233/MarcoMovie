@@ -379,8 +379,12 @@ public final class DanmuSettingsPanel {
     }
 
     public static DanmuConfig loadConfig(Context context, boolean isTv) {
+        return loadConfig(context, isTv, "");
+    }
+
+    static DanmuConfig loadConfig(Context context, boolean isTv, String series) {
         if (context == null) return DanmuConfig.defaults(isTv);
-        SharedPreferences prefs = context.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE);
+        SharedPreferences prefs = preferences(context);
         DanmuConfig def = DanmuConfig.defaults(isTv);
         String rawRules = prefs.getString(KEY_BLOCK_RULES, "");
         List<String> rules = new ArrayList<>();
@@ -390,7 +394,9 @@ public final class DanmuSettingsPanel {
             }
         }
         return new DanmuConfig(
-                prefs.getBoolean(KEY_ENABLED, def.enabled),
+                !series.isEmpty() && prefs.contains(SERIES_PREFIX + series)
+                        ? prefs.getBoolean(SERIES_PREFIX + series, false)
+                        : prefs.getBoolean(KEY_ENABLED, def.enabled),
                 prefs.getString(KEY_SERVER_URLS, def.serverUrls),
                 prefs.getString(KEY_APP_ID, def.appId),
                 prefs.getString(KEY_APP_SECRET, def.appSecret),
@@ -407,16 +413,44 @@ public final class DanmuSettingsPanel {
                 isTv);
     }
 
+    private interface ScopeChoice { void accept(String series); }
+
+    private static final String SERIES_PREFIX = "danmu_series_enabled:";
+
+    private static SharedPreferences preferences(Context context) {
+        return context.getSharedPreferences(context instanceof MainActivity && ((MainActivity) context).privateMode
+                ? "movie-private" : PREFS_FILE, Context.MODE_PRIVATE);
+    }
+
+    static void setEnabled(Context context, String series, boolean enabled) {
+        SharedPreferences prefs = preferences(context);
+        SharedPreferences.Editor editor = prefs.edit();
+        if (series.isEmpty()) {
+            for (String key : prefs.getAll().keySet()) {
+                if (key.startsWith(SERIES_PREFIX)) editor.remove(key);
+            }
+            editor.putBoolean(KEY_ENABLED, enabled);
+        } else {
+            editor.putBoolean(SERIES_PREFIX + series, enabled);
+        }
+        editor.apply();
+    }
+
     public static void saveConfig(Context context, DanmuConfig config) {
+        saveConfig(context, config, true);
+    }
+
+    private static void saveConfig(Context context, DanmuConfig config, boolean saveEnabled) {
         if (context == null || config == null) return;
-        SharedPreferences prefs = context.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE);
+        SharedPreferences prefs = preferences(context);
         StringBuilder rulesJoined = new StringBuilder();
         for (int i = 0; i < config.blockRules.size(); i++) {
             if (i > 0) rulesJoined.append('\n');
             rulesJoined.append(config.blockRules.get(i));
         }
-        prefs.edit()
-                .putBoolean(KEY_ENABLED, config.enabled)
+        SharedPreferences.Editor editor = prefs.edit();
+        if (saveEnabled) editor.putBoolean(KEY_ENABLED, config.enabled);
+        editor
                 .putString(KEY_SERVER_URLS, config.serverUrls)
                 .putString(KEY_APP_ID, config.appId)
                 .putString(KEY_APP_SECRET, config.appSecret)
@@ -443,6 +477,11 @@ public final class DanmuSettingsPanel {
             boolean isTv,
             OnConfigChangedListener listener,
             DialogInterface.OnDismissListener afterDismiss) {
+        return showAppDialog(ma, isTv, "", listener, afterDismiss);
+    }
+
+    static AppDialog showAppDialog(final MainActivity ma, boolean isTv, String series,
+            OnConfigChangedListener listener, DialogInterface.OnDismissListener afterDismiss) {
         DisplayMetrics dm = ma.getResources().getDisplayMetrics();
         Rect visibleRect = new Rect();
         if (ma.getWindow() != null && ma.getWindow().getDecorView() != null) {
@@ -471,16 +510,14 @@ public final class DanmuSettingsPanel {
                 Math.max(
                         dp(d, 96),
                         AppDialog.computeMaxContentHeight(
-                                visibleH,
-                                dp(d, isTv ? 116 : 158),
-                                bounds.outerMarginY,
-                                dp(d, 96)));
+                                visibleH, dp(d, isTv ? 116 : 158), bounds.outerMarginY, dp(d, 96)));
         final AppDialog[] dialogRef = new AppDialog[1];
         final View[] initialFocusRef = new View[1];
         final View panel =
                 buildPanelView(
                         ma,
                         isTv,
+                        series,
                         listener,
                         () -> {
                             if (dialogRef[0] != null) dialogRef[0].dismiss();
@@ -531,6 +568,7 @@ public final class DanmuSettingsPanel {
                 buildPanelView(
                         context,
                         isTv,
+                        "",
                         listener,
                         new Runnable() {
                             @Override
@@ -562,7 +600,8 @@ public final class DanmuSettingsPanel {
                         .setView(bounded)
                         .create();
         if (isTv && context instanceof MainActivity)
-            dialog.setOnKeyListener((window, key, event) -> ((MainActivity) context).handleQuickExit(event));
+            dialog.setOnKeyListener(
+                    (window, key, event) -> ((MainActivity) context).handleQuickExit(event));
         dialogRef[0] = dialog;
         dialog.show();
         if (dialog.getWindow() != null) {
@@ -574,7 +613,8 @@ public final class DanmuSettingsPanel {
             win.setDimAmount(isTv ? 0.48f : 0.54f);
             win.setLayout(targetW, WindowManager.LayoutParams.WRAP_CONTENT);
             win.setGravity(Gravity.CENTER);
-            if (isTv && context instanceof MainActivity) TvGlassTier.frostWindow((MainActivity) context, win);
+            if (isTv && context instanceof MainActivity)
+                TvGlassTier.frostWindow((MainActivity) context, win);
         }
         if (isTv && initialFocusRef[0] != null) {
             final View target = initialFocusRef[0];
@@ -591,21 +631,22 @@ public final class DanmuSettingsPanel {
 
     public static View createPanelView(
             final Context context, final boolean isTv, final OnConfigChangedListener listener) {
-        return buildPanelView(context, isTv, listener, null, new View[1], 0);
+        return buildPanelView(context, isTv, "", listener, null, new View[1], 0);
     }
 
     private static View buildPanelView(
             final Context context,
             final boolean isTv,
+            final String series,
             final OnConfigChangedListener listener,
             final Runnable onClose,
             final View[] initialFocusOut,
             final int maxScrollHeightPx) {
-        final DanmuConfig[] state = new DanmuConfig[] {loadConfig(context, isTv)};
+        final DanmuConfig[] state = new DanmuConfig[] {loadConfig(context, isTv, series)};
         final int[] activeTab = new int[] {0};
         final float d = context.getResources().getDisplayMetrics().density;
         final SharedPreferences prefs =
-                context.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE);
+                preferences(context);
         final boolean reducedMotion = prefs.getBoolean(Prefs.REDUCED, false);
         final boolean reducedTransparency = prefs.getBoolean(Prefs.REDUCED_TRANSPARENCY, false);
 
@@ -622,7 +663,9 @@ public final class DanmuSettingsPanel {
                         Math.max(1, dp(d, 1))));
         if (isTv && context instanceof MainActivity) {
             MainActivity host = (MainActivity) context;
-            shell.setBackground(TvGlassTier.createLiquidPanel(host, host.dp(24), TvGlassTier.currentTier(host)));
+            shell.setBackground(
+                    TvGlassTier.createLiquidPanel(
+                            host, host.dp(24), TvGlassTier.currentTier(host)));
         }
         int hPad = dp(d, isTv ? 18 : 16);
         int topPad = dp(d, isTv ? 12 : 14);
@@ -1295,11 +1338,19 @@ public final class DanmuSettingsPanel {
                 new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
-                        DanmuConfig.Builder b = state[0].toBuilder();
-                        b.enabled = !state[0].enabled;
-                        state[0] = b.build();
-                        persistAndNotify(context, state[0], listener);
-                        refreshAll.run();
+                        final boolean enable = !state[0].enabled;
+                        ScopeChoice apply = scope -> {
+                            setEnabled(context, scope, enable);
+                            state[0] = loadConfig(context, isTv, series);
+                            if (listener != null) listener.onDanmuConfigChanged(state[0]);
+                            refreshAll.run();
+                        };
+                        if (series.isEmpty()) apply.accept("");
+                        else new AppDialog.Builder((MainActivity) context)
+                                .setTitle(enable ? "开启弹幕" : "关闭弹幕")
+                                .setItems(new String[] {"本剧集", "全局"},
+                                        (dialog, index) -> apply.accept(index == 0 ? series : ""))
+                                .setNegativeButton("取消", null).show();
                     }
                 });
 
@@ -1520,7 +1571,7 @@ public final class DanmuSettingsPanel {
 
     private static void persistAndNotify(
             Context context, DanmuConfig config, OnConfigChangedListener listener) {
-        saveConfig(context, config);
+        saveConfig(context, config, false);
         if (listener != null) {
             listener.onDanmuConfigChanged(config);
         }

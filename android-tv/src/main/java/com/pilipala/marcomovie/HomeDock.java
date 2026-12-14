@@ -52,6 +52,7 @@ final class HomeDock {
 
     final boolean bottomMode, topMode, horizontal, tvLeft, tvTopLabeled;
     final TvV17Navigation navigation = new TvV17Navigation();
+    final HorizontalPress horizontalPress = new HorizontalPress();
     boolean expanded;
     private int lastScrollY;
     private boolean topFocused;
@@ -115,7 +116,8 @@ final class HomeDock {
         int sideMargin = Math.max(20, Math.min(52, Math.round(widthDp * 0.045f)));
         int topMargin = Math.max(10, Math.min(22, Math.round(heightDp * 0.029f)));
 
-        // Conservative width budget at scale=1.0: official horizontal brand asset + labeled items + gap.
+        // Conservative width budget at scale=1.0: official horizontal brand asset + labeled items +
+        // gap.
         float brandAtOneDp = 158f;
         float itemAtOneDp = 22f + 15f + 4f + 27f * Math.max(1f, safeFont * 0.96f) + 4f;
         float railAtOneDp = 16f + count * itemAtOneDp;
@@ -239,6 +241,29 @@ final class HomeDock {
         if (count <= 0) return 0;
         int cur = ((current % count) + count) % count;
         return left ? ((cur - 1 + count) % count) : ((cur + 1) % count);
+    }
+
+    /** A distinct press may wrap. A held key traverses the remaining items at a readable pace. */
+    static final class HorizontalPress {
+        private static final long REPEAT_INTERVAL_MS = 200;
+        private long started = -1;
+        private long lastMove;
+        private int direction;
+
+        int target(int index, int count, boolean left, int repeat, long downTime, long now) {
+            int step = left ? -1 : 1;
+            if (repeat == 0) {
+                started = downTime;
+                lastMove = now;
+                direction = step;
+                return wrapHorizontalIndex(index, count, left);
+            }
+            if (downTime != started || step != direction || now - lastMove < REPEAT_INTERVAL_MS)
+                return index;
+            lastMove = now;
+            int next = index + step;
+            return next >= 0 && next < count ? next : index;
+        }
     }
 
     HomeDock(MainActivity host) {
@@ -391,13 +416,7 @@ final class HomeDock {
             GradientDrawable scrimBg =
                     new GradientDrawable(
                             GradientDrawable.Orientation.TOP_BOTTOM,
-                            new int[] {
-                                0xe80d0f14,
-                                0xb80d0f14,
-                                0x740d0f14,
-                                0x2c0d0f14,
-                                0x000d0f14
-                            });
+                            new int[] {0xe80d0f14, 0xb80d0f14, 0x740d0f14, 0x2c0d0f14, 0x000d0f14});
             topScrim.setBackground(scrimBg);
             topScrim.setAlpha(computeTopScrimAlpha(0f));
             a.root.addView(
@@ -563,10 +582,7 @@ final class HomeDock {
                 pillItem.setClickable(true);
                 pillItem.setSelected(isHomeSlot);
                 pillItem.setPadding(
-                        a.dp(Math.round(11f * fitScale)),
-                        0,
-                        a.dp(Math.round(11.5f * fitScale)),
-                        0);
+                        a.dp(Math.round(11f * fitScale)), 0, a.dp(Math.round(11.5f * fitScale)), 0);
                 a.pressFeedback(pillItem);
 
                 Icon glyph = new Icon(i, iconKinds[i]);
@@ -610,7 +626,8 @@ final class HomeDock {
                                             pillItem.isSelected() ? MainActivity.WHITE : 0xbce2ebf7;
                                     int next = FocusMotion.lerpColor(base, MainActivity.WHITE, p);
                                     if (lbl.getCurrentTextColor() != next) lbl.setTextColor(next);
-                                    glyph.setAlpha(pillItem.isSelected() ? 1f : (0.72f + 0.28f * p));
+                                    glyph.setAlpha(
+                                            pillItem.isSelected() ? 1f : (0.72f + 0.28f * p));
                                     glyph.invalidate();
                                 });
                 pillItem.setOnFocusChangeListener(
@@ -694,8 +711,7 @@ final class HomeDock {
                     if (newFocus != null
                             && !inDock
                             && contains(oldFocus)
-                            && isDescendantOfOwnerRoot(newFocus))
-                        selectLens(items[homeIndex]);
+                            && isDescendantOfOwnerRoot(newFocus)) selectLens(items[homeIndex]);
                 };
         rail.addOnAttachStateChangeListener(
                 new View.OnAttachStateChangeListener() {
@@ -948,7 +964,10 @@ final class HomeDock {
             topScrim.setAlpha(scrimAlpha);
         }
         if (topBrandPill != null) {
-            float brandScale = topFocused ? Math.min(targetScale * 1.07f, runtimeOverflowScale * 1.07f) : targetScale;
+            float brandScale =
+                    topFocused
+                            ? Math.min(targetScale * 1.07f, runtimeOverflowScale * 1.07f)
+                            : targetScale;
             if (Math.abs(topBrandPill.getScaleX() - brandScale) > 0.001f) {
                 topBrandPill.setScaleX(brandScale);
             }
@@ -1065,8 +1084,7 @@ final class HomeDock {
                     railLp.width = Math.round(startRailW + (targetRailW - startRailW) * f);
                     rail.setLayoutParams(railLp);
                     if (edgeShade != null && shadeLp != null) {
-                        shadeLp.width =
-                                Math.round(startShadeW + (targetShadeW - startShadeW) * f);
+                        shadeLp.width = Math.round(startShadeW + (targetShadeW - startShadeW) * f);
                         edgeShade.setLayoutParams(shadeLp);
                         edgeShade.setAlpha(value ? (0.72f + 0.28f * f) : (1f - 0.28f * f));
                     }
@@ -1176,8 +1194,14 @@ final class HomeDock {
                 int index = 0;
                 while (index < items.length - 1 && items[index] != focused) index++;
                 int next =
-                        wrapHorizontalIndex(index, items.length, key == KeyEvent.KEYCODE_DPAD_LEFT);
-                items[next].requestFocus();
+                        horizontalPress.target(
+                                index,
+                                items.length,
+                                key == KeyEvent.KEYCODE_DPAD_LEFT,
+                                event.getRepeatCount(),
+                                event.getDownTime(),
+                                android.os.SystemClock.uptimeMillis());
+                if (next != index) items[next].requestFocus();
             }
             return true;
         }

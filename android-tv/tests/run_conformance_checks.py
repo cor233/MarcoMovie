@@ -8,6 +8,7 @@ from pathlib import Path
 import os
 import subprocess
 import sys
+from android_compile_support import ensure_android_jar
 
 ROOT = Path(__file__).resolve().parents[2]
 JDK = Path(os.environ.get('MARCOMOVIE_JDK', os.environ.get('JAVA_HOME', 'missing-jdk')))
@@ -31,17 +32,6 @@ def compile_aosp_json(javac: str, aosp_classes_dir: Path) -> Path:
         check=True,
     )
     return aosp_classes_dir
-
-def ensure_android_jar() -> Path:
-    override = os.environ.get('MARCOMOVIE_ANDROID_JAR')
-    if override and Path(override).is_file():
-        return Path(override)
-    local_jar = ROOT / 'tools/android-35/android.jar'
-    if local_jar.is_file():
-        return local_jar
-    sys.path.insert(0, str(ROOT / 'scripts'))
-    from prepare_android_platform import prepare
-    return prepare()
 
 def main() -> None:
     android_jar = ensure_android_jar()

@@ -1,0 +1,190 @@
+name: Build Native iOS 15+ IPAs
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build iOS & iPadOS IPA (Xcode ${{ matrix.xcode }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - xcode: "27"
+            runner: xcode-27
+            package: ios
+            artifact: MarcoMovie-iOS-iPadOS-IPA
+          - xcode: "26"
+            runner: macos-26
+            package: ios26
+            artifact: MarcoMovie-iOS26-IPA
+    env:
+      MARCOMOVIE_IOS_MIN_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Select installed Xcode toolchain
+        env:
+          XCODE_MAJOR: ${{ matrix.xcode }}
+        run: |
+          SELECTED=""
+          while IFS= read -r candidate; do
+            developer_dir="$candidate/Contents/Developer"
+            if [[ ! -x "$developer_dir/usr/bin/xcodebuild" ]]; then
+              continue
+            fi
+            version=$(DEVELOPER_DIR="$developer_dir" xcodebuild -version | head -n 1)
+            case "$version" in
+              "Xcode $XCODE_MAJOR"|"Xcode $XCODE_MAJOR."*) SELECTED="$developer_dir" ;;
+            esac
+          done < <(printf '%s\n' /Applications/Xcode.app; printf '%s\n' /Applications/Xcode_"${XCODE_MAJOR}"*.app | sort -V)
+          if [[ -z "$SELECTED" ]]; then
+            echo "Xcode $XCODE_MAJOR is required on this runner." >&2
+            exit 1
+          fi
+          export DEVELOPER_DIR="$SELECTED"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          SDK_VERSION=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iPhoneOS SDK: $SDK_VERSION"
+          if [[ "$XCODE_MAJOR" == "27" ]]; then
+            python3 - "$SDK_VERSION" <<'PYTHON'
+          import sys
+          from ios.patch_ios_ipa import DUO_MIN_SDK, parse_min_ios
+
+          sdk_version = sys.argv[1]
+          if parse_min_ios(sdk_version)[0] < parse_min_ios(DUO_MIN_SDK)[0]:
+              raise SystemExit(f"iPhoneOS SDK {sdk_version} is below required {DUO_MIN_SDK}")
+          PYTHON
+          fi
+      - name: Fetch verified iOS native runtime inputs (CPython + CatPaw + libmpv v0.6.0)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, subprocess
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from scripts.ios_cpython.run_cpython_probe import URL, SHA256
+          from scripts.prepare_catpaw_runtime import ASSETS
+          for url, expected, folder in [(URL, SHA256, Path('tools/python-ios')), (*ASSETS['ios'], Path('tools/catpaw'))]:
+              parts = urlsplit(url).path.strip('/').split('/')
+              if urlsplit(url).hostname != 'github.com' or len(parts) != 6 or parts[2:4] != ['releases', 'download']:
+                  raise ValueError('Expected a pinned GitHub release asset')
+              folder.mkdir(parents=True, exist_ok=True)
+              target = folder / parts[-1]
+              if not target.exists():
+                  subprocess.run(['gh', 'release', 'download', parts[4], '--repo', '/'.join(parts[:2]),
+                                  '--pattern', parts[-1], '--dir', str(folder)], check=True, timeout=180)
+              if hashlib.sha256(target.read_bytes()).hexdigest() != expected:
+                  raise ValueError('Runtime asset SHA-256 mismatch')
+          PY
+          python3 ios/prepare_ios.py --fetch-mpv-dir ios/Stage/mpv-xcframeworks
+      - name: Identify iOS Python stage inputs and toolchain
+        id: ios-python-cache-key
+        run: |
+          python3 -m unittest scripts.test_ios_runtime_cache
+          python3 scripts/ios_runtime_cache.py key --target device --arch arm64 --github-output "$GITHUB_OUTPUT"
+      - name: Restore exact iOS Python stage
+        id: ios-python-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ios/Stage/python-runtime
+          key: ${{ steps.ios-python-cache-key.outputs.key }}
+      - name: Prepare verified iOS Python stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/ios_runtime_cache.py validate --stage-dir ios/Stage/python-runtime --target device --arch arm64
+          python3 scripts/prepare_ios_python_runtime.py prepare --stage-dir ios/Stage/python-runtime --frameworks ios/Stage/python-frameworks
+      - name: Save verified iOS Python stage
+        if: steps.ios-python-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ios/Stage/python-runtime
+          key: ${{ steps.ios-python-cache-key.outputs.key }}
+      - name: Stage CatPaw NodeMobile
+        run: python3 scripts/prepare_catpaw_runtime.py --platform ios --destination ios/Stage/catpaw-frameworks
+      - name: Build and verify the iOS IPA
+        env:
+          PACKAGE_NAME: ${{ matrix.package }}
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 -c "import json; print(json.load(open('ios/edition-versions.json'))['ios']['versionName'])")
+          IPA_NAME="MarcoMovie-$VERSION-$PACKAGE_NAME-unsigned.ipa"
+          if [[ "$PACKAGE_NAME" == "ios" ]]; then
+            if ! python3 ios/build_duo_ipa.py --ipa "ios/dist/$IPA_NAME" > ios/build-ios.log 2>&1; then
+              tail -n 200 ios/build-ios.log >&2
+              exit 1
+            fi
+          else
+            BUILD_NUM=$(python3 -c "import json; print(json.load(open('ios/edition-versions.json'))['ios']['buildNumber'])")
+            runtime_args=(
+              --sdk iphoneos
+              --python-stage-dir ios/Stage/python-runtime
+              --catpaw-frameworks-dir ios/Stage/catpaw-frameworks
+              --mpv-xcframeworks-dir ios/Stage/mpv-xcframeworks
+            )
+            python3 ios/prepare_ios.py --min-ios 15.0 "${runtime_args[@]}"
+            if ! xcodebuild \
+              -project ios/RunnerProject/MarcoMovieIOS.xcodeproj \
+              -scheme MarcoMovieIOS \
+              -sdk iphoneos \
+              -configuration Release \
+              -derivedDataPath ios/DerivedData \
+              MARKETING_VERSION="$VERSION" \
+              CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGNING_ALLOWED=NO \
+              build > ios/build-ios.log 2>&1; then
+              tail -n 200 ios/build-ios.log >&2
+              exit 1
+            fi
+            APP_PATH="ios/DerivedData/Build/Products/Release-iphoneos/MarcoMovieIOS.app"
+            python3 ios/prepare_ios.py --embed-runtimes --app "$APP_PATH" "${runtime_args[@]}"
+            python3 ios/patch_ios_ipa.py "$APP_PATH" \
+              --min-ios 15.0 \
+              --expected-version "$VERSION" \
+              --expected-build "$BUILD_NUM" \
+              --ipa "ios/dist/$IPA_NAME"
+          fi
+          (cd ios/dist && shasum -a 256 "$IPA_NAME" > "$IPA_NAME.sha256")
+          cat "ios/dist/$IPA_NAME.sha256"
+      # The Xcode 27 runner lacks Vision OCR. Run the full suite on the Xcode 26 and simulator runners.
+      - name: Run Duo posture and rotation tests
+        if: matrix.xcode == '27'
+        working-directory: ios
+        run: >-
+          swift test --verbose --filter
+          'DuoPostureLayoutMathTests|DuoPostureAndVerticalDockTests|V22IphoneDuoSixPosturesTests|V23DuoOfficialAlignmentAndRotationTests'
+      - name: Run MarcoIOSCore Swift unit & conformance tests
+        if: matrix.xcode == '26'
+        working-directory: ios
+        run: swift test --verbose
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          if-no-files-found: error
+          path: |
+            ios/dist/MarcoMovie-*-${{ matrix.package }}-unsigned.ipa
+            ios/dist/MarcoMovie-*-${{ matrix.package }}-unsigned.ipa.sha256
+      - name: Retain iOS build diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iOS-Xcode-${{ matrix.xcode }}-build-diagnostics
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            ios/build-ios.log
+            ios/Stage/python-runtime/crypto-logs/*.log
+            ios/Stage/python-runtime/lxml-logs/*.log
+            ios/Stage/python-runtime/lxml-logs/*.json

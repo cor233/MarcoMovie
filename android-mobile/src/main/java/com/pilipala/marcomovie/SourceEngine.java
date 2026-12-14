@@ -15,6 +15,10 @@ public interface SourceEngine {
 
     String search(String keyword, int page) throws Exception;
 
+    default String search(String keyword, int page, boolean quick) throws Exception {
+        return search(keyword, page);
+    }
+
     boolean requiresExternalRuntime();
 
     default String homeVideos() throws Exception {

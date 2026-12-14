@@ -619,8 +619,12 @@ final class SubscriptionManager {
                     if (!ad.isEmpty() && seenAds.add(ad)) mergedAds.put(ad);
                 }
             }
-            LiveCatalog.appendSubscriptionFeeds(mergedLives, pb.rawRoot.opt("lives"),
-                    pb.groupName, pb.effectiveOrigin, pb.parsed.spider);
+            LiveCatalog.appendSubscriptionFeeds(
+                    mergedLives,
+                    pb.rawRoot.opt("lives"),
+                    pb.groupName,
+                    pb.effectiveOrigin,
+                    pb.parsed.spider);
         }
 
         JSONObject mergedRoot = new JSONObject();

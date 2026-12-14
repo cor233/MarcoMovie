@@ -110,7 +110,7 @@ private struct MarcoMdkPlayerHandle {
   typealias OnEventFn = @convention(c) (OpaquePointer?, MediaEventCbFn?, UnsafeMutableRawPointer?, UnsafeMutablePointer<UInt64>?) -> Void
   typealias SetBufferRangeFn = @convention(c) (OpaquePointer?, Int64, Int64, Bool) -> Void
   typealias SetPropertyFn = @convention(c) (OpaquePointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> Void
-  typealias SetRenderAPIFn = @convention(c) (OpaquePointer?, UnsafeRawPointer?, UnsafeMutableRawPointer?) -> Void
+  typealias SetRenderAPIFn = @convention(c) (OpaquePointer?, UnsafeRawPointer, UnsafeMutableRawPointer?) -> Void
   typealias SetActiveTracksFn = @convention(c) (OpaquePointer?, Int32, UnsafePointer<Int32>?, Int) -> Void
   typealias SetDecodersFn = @convention(c) (OpaquePointer?, Int32, UnsafePointer<UnsafePointer<CChar>?>?) -> Void
   typealias SetColorSpaceFn = @convention(c) (OpaquePointer?, Int32, UnsafeMutableRawPointer?) -> Void
@@ -259,7 +259,9 @@ private struct MarcoMdkPlayerHandle {
     }
   }
 
-  func setRenderAPI(_ rawApi: UnsafeRawPointer?, voOpaque: UnsafeMutableRawPointer? = nil) {
+  /// Passing NULL crashes libmdk 0.40 (`Player::setRenderAPI` dereferences `api->type` unconditionally).
+  /// To release a video output renderer, call `setVideoSurfaceSize(width: -1, height: -1)`.
+  func setRenderAPI(_ rawApi: UnsafeRawPointer, voOpaque: UnsafeMutableRawPointer? = nil) {
     let fn: SetRenderAPIFn? = loadFn(.setRenderAPI)
     fn?(object, rawApi, voOpaque)
   }
@@ -561,15 +563,21 @@ private final class MarcoMdkCallbackBox: @unchecked Sendable {
   weak var metalLayer: CAMetalLayer?
   var activeDrawable: CAMetalDrawable?
 
+  // Strong references held only during async teardown so unretained Metal/CALayer
+  // pointers passed to libmdk remain alive until `mdkPlayerAPI_delete` returns.
+  private var teardownRetainedObjects: [AnyObject] = []
+
   init(owner: MarcoMdkEngine, metalLayer: CAMetalLayer?) {
     self.owner = owner
     self.metalLayer = metalLayer
   }
 
-  func invalidate() {
+  func invalidate(retainingForTeardown objects: [AnyObject] = []) {
     lock.lock()
     invalidated = true
     owner = nil
+    metalLayer = nil
+    teardownRetainedObjects = objects
     lock.unlock()
   }
 
@@ -1000,6 +1008,11 @@ final class MarcoMdkEngine: @unchecked Sendable {
       handle.setProperty("subtitle", value: "1")
       handle.setProperty("cc", value: "1")
 
+      self.stateLock.lock()
+      let staleBeforeMedia = (self.loadGeneration != gen) || self.isShuttingDown
+      self.stateLock.unlock()
+      guard !staleBeforeMedia else { return }
+
       handle.setMedia(trimmedUrl)
       if !extAudioUrl.isEmpty {
         handle.setMediaForType(extAudioUrl, type: MDK_MEDIA_TYPE_AUDIO)
@@ -1165,6 +1178,7 @@ final class MarcoMdkEngine: @unchecked Sendable {
     }
     isShuttingDown = true
     isActivePlayback = false
+    loadGeneration &+= 1
     let handle = playerHandle
     playerHandle = nil
     let box = callbackBox
@@ -1174,37 +1188,62 @@ final class MarcoMdkEngine: @unchecked Sendable {
     stateLock.unlock()
 
     if let hv = hostView {
-      Task { @MainActor in
-        hv.onSurfaceSizeChanged = nil
+      if Thread.isMainThread {
+        MainActor.assumeIsolated {
+          hv.onSurfaceSizeChanged = nil
+        }
+      } else {
+        Task { @MainActor in
+          hv.onSurfaceSizeChanged = nil
+        }
       }
     }
     timer?.cancel()
-    box?.invalidate()
 
-    guard let validHandle = handle else { return }
-    let lib = library
-
-    // Clear all callbacks first so no further C invocations can enter Swift.
-    validHandle.setRenderCallback(cb: nil, opaque: nil)
-    validHandle.onMediaStatus(cb: nil, opaque: nil)
-    validHandle.onStateChanged(cb: nil, opaque: nil)
-    validHandle.onEvent(cb: nil, opaque: nil)
-
-    // Release Metal renderer synchronously on renderQueue before destroying player.
-    renderQueue.sync {
-      box?.activeDrawable = nil
-      validHandle.setVideoSurfaceSize(width: -1, height: -1)
-      validHandle.setRenderAPI(nil)
+    guard let validHandle = handle else {
+      box?.invalidate()
+      return
     }
+    box?.invalidate(retainingForTeardown: [
+      metalDevice as AnyObject,
+      commandQueue as AnyObject,
+      metalLayer,
+    ])
 
-    // Stop & destroy on controlQueue asynchronously so UI never stalls.
+    let lib = library
+    let rQueue = renderQueue
+
+    // Serialize full teardown on controlQueue so any in-flight load/seek/poll drains
+    // before releasing the Metal renderer and destroying the player, and UI never stalls.
     controlQueue.async {
+      // 1. Clear all callbacks so MDK drops Swift callback/opaque references.
+      validHandle.setRenderCallback(cb: nil, opaque: nil)
+      validHandle.onMediaStatus(cb: nil, opaque: nil)
+      validHandle.onStateChanged(cb: nil, opaque: nil)
+      validHandle.onEvent(cb: nil, opaque: nil)
+
+      // 2. Stop playback and wait for decoder/reader threads to become idle.
       validHandle.setNextMedia(nil, startPosition: -1, flags: 0)
       validHandle.setState(MDK_STATE_STOPPED)
       _ = validHandle.waitFor(MDK_STATE_STOPPED, timeoutMs: 1500)
+
+      // 3. Drain renderQueue and remove the Metal video output renderer via
+      //    setVideoSurfaceSize(-1, -1). Never call setRenderAPI(nil): libmdk 0.40
+      //    dereferences api->type without a NULL check and crashes with SIGSEGV.
+      rQueue.sync {
+        box?.activeDrawable = nil
+        validHandle.setVideoSurfaceSize(width: -1, height: -1)
+      }
+
+      // 4. Destroy the mdkPlayerAPI handle once all render & control work has drained.
       var mutablePtr: UnsafeRawPointer? = validHandle.apiRaw
       lib.mdkPlayerAPI_delete(&mutablePtr)
-      _ = box // retain callbackBox until mdkPlayerAPI_delete joins all MDK threads
+
+      // 5. Release callbackBox and retained Metal/CALayer objects on the main queue
+      //    strictly after mdkPlayerAPI_delete has joined all internal MDK threads.
+      DispatchQueue.main.async {
+        _ = box
+      }
     }
   }
 

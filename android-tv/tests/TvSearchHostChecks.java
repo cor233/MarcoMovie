@@ -31,7 +31,144 @@ public final class TvSearchHostChecks {
         return out;
     }
 
+    static void checkNativeSearchPage() throws Exception {
+        for (String owner :
+                Arrays.asList(
+                        "GlobalSearchScreen",
+                        "TvDetailAllSourceSearchDialog",
+                        "TvDetailHost",
+                        "TvInPlayerSourceSwitcher",
+                        "CatalogScreen",
+                        "PlaybackController",
+                        "DetailScreen")) {
+            java.nio.file.Path ownerFile =
+                    java.nio.file.Paths.get(
+                            "android-tv",
+                            "src",
+                            "main",
+                            "java",
+                            "com",
+                            "pilipala",
+                            "marcomovie",
+                            owner + ".java");
+            String source =
+                    new String(java.nio.file.Files.readAllBytes(ownerFile), StandardCharsets.UTF_8);
+            boolean routesThroughSelector = source.contains("TvNativeCheckClient.fetchPage(");
+            if ("CatalogScreen".equals(owner)) {
+                String detailHost =
+                        new String(
+                                java.nio.file.Files.readAllBytes(ownerFile.resolveSibling("TvDetailHost.java")),
+                                StandardCharsets.UTF_8);
+                int methodStart = detailHost.indexOf("static List<Cms.Video> searchCardMatches(");
+                int methodEnd = detailHost.indexOf("\n    }", methodStart);
+                routesThroughSelector =
+                        source.contains("(site, q) -> TvDetailHost.searchCardMatches(a, ctx, site, work, q)")
+                                && methodStart >= 0
+                                && methodEnd > methodStart
+                                && detailHost.substring(methodStart, methodEnd)
+                                        .contains("TvNativeCheckClient.fetchPage(");
+            }
+            check(
+                    routesThroughSelector && !source.contains("eng.search("),
+                    owner + " routes background TV search through the private-process selector");
+        }
+        check(
+                TvNativeSearchPage.affected(3, "csp_Bili")
+                        && !TvNativeSearchPage.affected(3, "csp_BiliOther")
+                        && !TvNativeSearchPage.affected(1, "csp_Bili")
+                        && !TvNativeSearchPage.affected(3, null),
+                "private-process route follows the actual native Bili entry and type");
+        Cms.Config config = new Cms.Config();
+        Cms.Site bili = new Cms.Site();
+        bili.type = 3;
+        bili.api = "csp_Bili";
+        bili.jar = "https://One.example:443/pkg/../base.jar;md5;AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        config.sites.add(bili);
+        TvNativeSearchPage.Family family = new TvNativeSearchPage.Family(config);
+        TvNativeSearchPage.Family.Cache empty = d -> null;
+        check(
+                family.contains(
+                        "https://one.example/base.jar;MD5;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        empty,
+                        0),
+                "Different native entries with the same normalized package stay outside the UI process");
+        check(
+                !family.contains("https://two.example/base.jar", empty, 0),
+                "The same site or package filename from another warehouse is not an identity");
+        check(
+                !family.contains("//two.example/base.jar", empty, 0),
+                "A scheme-relative declaration preserves its original scope without an exception");
+        check(
+                TvNativeSearchPage.canRun(200, 199) && !TvNativeSearchPage.canRun(200, 200),
+                "An isolated page that has already expired cannot begin plugin work");
+        Thread.currentThread().interrupt();
+        try {
+            check(!TvNativeSearchPage.canRun(200, 100), "An interrupted queued job cannot start");
+        } finally {
+            Thread.interrupted();
+        }
+        check(
+                !family.contains(
+                        "https://one.example/base.jar;md5;bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        empty,
+                        0),
+                "A distinct declared digest must not match based on its filename");
+        TvNativeSearchPage.Family.Cache cached =
+                declaration ->
+                        declaration.equals(bili.jar)
+                                        || declaration.equals("https://mirror.example/plugin.jar")
+                                ? "verified-content"
+                                : null;
+        check(
+                family.contains("https://mirror.example/plugin.jar", cached, 6000),
+                "Verified cached package aliases are recognized even after a first cold lookup");
+        check(
+                !new TvNativeSearchPage.Family(new Cms.Config()).contains(bili.jar, cached, 6000),
+                "A source replacement starts with a separate family index");
+        String raw =
+                new JSONObject()
+                        .put("page", 2)
+                        .put("pagecount", 5)
+                        .put(
+                                "list",
+                                new JSONArray()
+                                        .put(
+                                                new JSONObject()
+                                                        .put("vod_id", "v2")
+                                                        .put("vod_name", "片中")
+                                                        .put("vod_remarks", "第2集")))
+                        .toString();
+        java.io.ByteArrayOutputStream packet = new java.io.ByteArrayOutputStream();
+        TvNativeSearchPage.write(raw, packet);
+        byte[] body = packet.toByteArray();
+        String parsed = TvNativeSearchPage.read(new java.io.ByteArrayInputStream(body));
+        Cms.Listing result = Cms.listing(parsed);
+        check(
+                parsed.equals(raw)
+                        && result.page == 2
+                        && result.pageCount == 5
+                        && result.videos.size() == 1
+                        && "v2".equals(result.videos.get(0).id),
+                "real search page, UTF-8 fields and pagination survive private-process transport");
+        for (int n : new int[] {0, 3, body.length - 1}) {
+            try {
+                TvNativeSearchPage.read(new java.io.ByteArrayInputStream(body, 0, n));
+                throw new AssertionError("accepted an incomplete native search page");
+            } catch (java.io.EOFException expected) {
+                checks++;
+            }
+        }
+        byte[] oversize = java.nio.ByteBuffer.allocate(4).putInt(Cms.MAX_JSON + 1).array();
+        try {
+            TvNativeSearchPage.read(new java.io.ByteArrayInputStream(oversize));
+            throw new AssertionError("accepted an invalid page length");
+        } catch (java.io.IOException expected) {
+            checks++;
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        checkNativeSearchPage();
         Object config = new Object();
         TvSearchContext publicContext = new TvSearchContext(config, false, 7);
         check(publicContext.matches(config, false, 7), "same public context remains reusable");

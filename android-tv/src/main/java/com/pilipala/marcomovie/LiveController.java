@@ -83,12 +83,17 @@ final class LiveController {
     }
 
     static void invalidateFeedCache() {
-        synchronized (CATALOG_CACHE) { CATALOG_CACHE.clear(); }
+        synchronized (CATALOG_CACHE) {
+            CATALOG_CACHE.clear();
+        }
     }
 
     static String liveFeedId(LiveCatalog.Source source) {
         String identity = source.origin + "\n" + source.name + "\n" + source.url;
-        return java.util.UUID.nameUUIDFromBytes(identity.getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+        return java.util
+                .UUID
+                .nameUUIDFromBytes(identity.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                .toString();
     }
 
     static List<LiveCatalog.Source> rawSourcesFor(MainActivity a) {
@@ -105,8 +110,10 @@ final class LiveController {
                 new java.util.ArrayList<>(
                         LiveCatalog.sourcesFor(raw, origin, customJson, customUrl, customName));
         if (a.prefs != null && a.prefs.contains(Prefs.TV_DISABLED_LIVE_FEEDS)) {
-            java.util.Set<String> disabled = a.prefs.getStringSet(Prefs.TV_DISABLED_LIVE_FEEDS, java.util.Collections.emptySet());
-            for (java.util.Iterator<LiveCatalog.Source> it = out.iterator(); it.hasNext();) {
+            java.util.Set<String> disabled =
+                    a.prefs.getStringSet(
+                            Prefs.TV_DISABLED_LIVE_FEEDS, java.util.Collections.emptySet());
+            for (java.util.Iterator<LiveCatalog.Source> it = out.iterator(); it.hasNext(); ) {
                 if (disabled.contains(liveFeedId(it.next()))) it.remove();
             }
         }
@@ -341,18 +348,22 @@ final class LiveController {
             List<LiveCatalog.Source> all = rawSourcesFor(a);
             if (all.isEmpty()) throw new IOException("没有已启用的直播源");
             int concurrency = Math.min(all.size(), 6);
-            java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(
-                    concurrency, task -> {
-                        Thread worker = new Thread(task, "live-merge-worker");
-                        worker.setDaemon(true);
-                        return worker;
-                    });
+            java.util.concurrent.ExecutorService pool =
+                    java.util.concurrent.Executors.newFixedThreadPool(
+                            concurrency,
+                            task -> {
+                                Thread worker = new Thread(task, "live-merge-worker");
+                                worker.setDaemon(true);
+                                return worker;
+                            });
             List<java.util.concurrent.Callable<LiveCatalog.Catalog>> tasks = new ArrayList<>();
-            for (LiveCatalog.Source item : all) tasks.add(() -> {
-                LiveCatalog.Source bounded = item.copy();
-                bounded.timeoutMs = Math.min(bounded.timeoutMs, 8000);
-                return loadSingleCatalog(a, bounded);
-            });
+            for (LiveCatalog.Source item : all)
+                tasks.add(
+                        () -> {
+                            LiveCatalog.Source bounded = item.copy();
+                            bounded.timeoutMs = Math.min(bounded.timeoutMs, 8000);
+                            return loadSingleCatalog(a, bounded);
+                        });
             List<LiveQualityPolicy.NamedCatalog> loaded = new ArrayList<>();
             Exception firstFailure = null;
             try {
@@ -365,9 +376,12 @@ final class LiveController {
                         LiveCatalog.Catalog cat = completed.get(i).get();
                         LiveCatalog.Source feed = all.get(i);
                         if (cat != null && cat.channelCount() > 0)
-                            loaded.add(new LiveQualityPolicy.NamedCatalog(feed.owner + " · " + feed.name, cat));
+                            loaded.add(
+                                    new LiveQualityPolicy.NamedCatalog(
+                                            feed.owner + " · " + feed.name, cat, feed.headers));
                     } catch (java.util.concurrent.ExecutionException failure) {
-                        if (firstFailure == null) firstFailure = new IOException("读取直播源失败", failure.getCause());
+                        if (firstFailure == null)
+                            firstFailure = new IOException("读取直播源失败", failure.getCause());
                     }
                 }
             } finally {
@@ -379,76 +393,107 @@ final class LiveController {
             }
             LiveCatalog.Catalog merged =
                     LiveQualityPolicy.mergeCatalogs(loaded, udpxy, hasIpv6, metrics, preferHq);
-            LiveEpgService.Guide guide = enrichCatalogWithEpg(a, merged);
             synchronized (CATALOG_CACHE) {
                 CATALOG_CACHE.put(
                         catalogCacheKey(a, source),
-                        new CachedCatalog(merged, guide, System.currentTimeMillis()));
+                        new CachedCatalog(merged, null, System.currentTimeMillis()));
             }
             return merged;
         }
         LiveCatalog.Catalog single = loadSingleCatalog(a, source);
         LiveQualityPolicy.rankCatalogInPlace(single, udpxy, hasIpv6, metrics, preferHq);
-        LiveEpgService.Guide guide = enrichCatalogWithEpg(a, single);
         synchronized (CATALOG_CACHE) {
             CATALOG_CACHE.put(
                     catalogCacheKey(a, source),
-                    new CachedCatalog(single, guide, System.currentTimeMillis()));
+                    new CachedCatalog(single, null, System.currentTimeMillis()));
         }
         return single;
     }
 
-    private static LiveEpgService.Guide enrichCatalogWithEpg(
-            MainActivity a, LiveCatalog.Catalog catalog) {
-        if (catalog == null || catalog.channelCount() == 0) return null;
-        String userEpg = a.prefs != null ? a.prefs.getString(Prefs.LIVE_EPG_URL, "") : "";
-        String epgUrl = LiveEpgService.firstEpgUrl(catalog, userEpg);
-        if (epgUrl.isEmpty()) return null;
-        try {
-            LiveEpgService.Guide guide = LiveEpgService.load(epgUrl);
-            LiveEpgService.applyGuideToCatalog(catalog, guide, System.currentTimeMillis());
-            if (a.liveSession != null && a.liveSession.catalog == catalog) {
-                a.liveSession.epgGuide = guide;
+    static void ensureEpgGuideAsync(MainActivity a, LiveSession session, Runnable onLoaded) {
+        ensureEpgGuideAsync(a, session, false, onLoaded == null ? null : (guide, update) -> {
+            if (update != LiveSession.EpgUpdate.SUPERSEDED && !epgUrlFor(a, session).isEmpty()) onLoaded.run();
+        });
+    }
+
+    static void ensureEpgGuideAsync(MainActivity a, LiveSession session, boolean retry,
+            LiveSession.EpgListener onLoaded) {
+        if (a == null || session == null || session.catalog == null || session.source == null
+                || a.liveSession != session || a.isFinishing()) return;
+        String epgUrl = epgUrlFor(a, session);
+        if (epgUrl.isEmpty()) {
+            if (session.epgRequest != null) session.beginEpgRequest(null, null);
+            if (onLoaded != null) onLoaded.receive(null, LiveSession.EpgUpdate.COMPLETE);
+            return;
+        }
+        String sourceKey = session.source.selectionKey();
+        String cacheKey = catalogCacheKey(a, session.source);
+        java.util.Map<String, String> headers = new java.util.LinkedHashMap<>(session.source.headers);
+        if (epgUrl.equals(LiveEpgService.firstEpgUrl(session.catalog, ""))) {
+            headers.putAll(session.catalog.epgHeaders);
+        }
+        java.io.File cacheDir = a.privateMode ? null : a.getCacheDir();
+        LiveEpgService.Request request = new LiveEpgService.Request(epgUrl, headers, cacheDir);
+        long now = System.currentTimeMillis();
+        long retryDelay = session.epgGuide == null || session.epgGuide.isEmpty() ? 30_000L : 30 * 60_000L;
+        if (request.equals(session.epgRequest)) {
+            if (session.epgLoading) {
+                session.addEpgListener(onLoaded);
+                return;
             }
-            return guide;
-        } catch (Exception ignored) {
-            // EPG enrichment is strictly best-effort and must never block live playback.
-            return null;
+            if (!retry && session.epgCheckedAt > 0 && now - session.epgCheckedAt < retryDelay) {
+                if (onLoaded != null) onLoaded.receive(session.epgGuide, LiveSession.EpgUpdate.COMPLETE);
+                return;
+            }
+        }
+        boolean needsDiskRead = session.epgGuide == null;
+        session.beginEpgRequest(request, onLoaded);
+        if (!a.liveEpgFlights.join(request, (guide, complete) ->
+                publishEpg(a, session, sourceKey, request, cacheKey, guide, complete))) return;
+        try {
+            a.pageWorker.submit(() -> LiveEpgService.loadGuide(
+                    needsDiskRead ? () -> LiveEpgService.readCached(epgUrl, cacheDir, now) : null,
+                    () -> LiveEpgService.refresh(epgUrl, headers, cacheDir, now),
+                    (guide, complete) -> a.ui.post(() -> a.liveEpgFlights.publish(request, guide, complete))));
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            a.liveEpgFlights.publish(request, null, true);
         }
     }
 
-    static void ensureEpgGuideAsync(
-            final MainActivity a, final LiveSession session, final Runnable onLoaded) {
-        if (a == null || session == null || session.catalog == null || session.epgGuide != null) {
+    private static String epgUrlFor(MainActivity a, LiveSession session) {
+        String configured = a.prefs == null ? "" : a.prefs.getString(Prefs.LIVE_EPG_URL, "");
+        return LiveEpgService.firstEpgUrl(session.catalog, configured);
+    }
+
+    private static void publishEpg(MainActivity a, LiveSession session, String sourceKey,
+            LiveEpgService.Request request, String cacheKey, LiveEpgService.Guide guide, boolean complete) {
+        if (request != session.epgRequest) return;
+        boolean ownsSession = !a.isFinishing() && a.liveSession == session
+                && sourceKey.equals(session.source.selectionKey()) && request.url.equals(epgUrlFor(a, session))
+                && cacheKey.equals(catalogCacheKey(a, session.source));
+        if (!ownsSession) {
+            if (complete) session.beginEpgRequest(null, null);
             return;
         }
-        final String userEpg = a.prefs != null ? a.prefs.getString(Prefs.LIVE_EPG_URL, "") : "";
-        final String epgUrl = LiveEpgService.firstEpgUrl(session.catalog, userEpg);
-        if (epgUrl.isEmpty()) return;
-        final int ticket = a.generation;
-        a.submitPage(
-                () -> {
-                    LiveEpgService.Guide guide = enrichCatalogWithEpg(a, session.catalog);
-                    if (guide == null || guide.isEmpty()) return;
-                    synchronized (CATALOG_CACHE) {
-                        if (session.source != null) {
-                            String cacheKey = catalogCacheKey(a, session.source);
-                            CachedCatalog prev = CATALOG_CACHE.get(cacheKey);
-                            if (prev != null && prev.catalog == session.catalog) {
-                                CATALOG_CACHE.put(
-                                        cacheKey,
-                                        new CachedCatalog(
-                                                prev.catalog, guide, prev.loadedAtMs));
-                            }
-                        }
-                    }
-                    a.ui.post(
-                            () -> {
-                                if (a.isFinishing() || a.generation != ticket) return;
-                                session.epgGuide = guide;
-                                if (onLoaded != null) onLoaded.run();
-                            });
-                });
+        if (guide != null && (!guide.isEmpty() || guide.truncated())) {
+            session.epgGuide = guide;
+            synchronized (CATALOG_CACHE) {
+                CachedCatalog cached = CATALOG_CACHE.get(cacheKey);
+                if (cached != null && cached.catalog == session.catalog) {
+                    CATALOG_CACHE.put(cacheKey, new CachedCatalog(cached.catalog, guide, cached.loadedAtMs));
+                }
+            }
+        }
+        if (complete) session.completeEpgRequest(guide, System.currentTimeMillis());
+        else session.notifyEpgListeners(session.epgGuide, LiveSession.EpgUpdate.SNAPSHOT);
+    }
+
+    static LiveLineMemory lineMemory(MainActivity a) {
+        android.content.SharedPreferences prefs = a.getSharedPreferences(LiveLineMemory.FILE, 0);
+        return new LiveLineMemory(new LiveLineMemory.Store() {
+            @Override public String read(String key) { return prefs.getString(key, ""); }
+            @Override public void write(String key, String value) { prefs.edit().putString(key, value).apply(); }
+        });
     }
 
     static void liveChannels(
@@ -533,23 +578,15 @@ final class LiveController {
     private static boolean isPlayableLiveUrl(String rawUrl) {
         if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
         String u = rawUrl.trim();
-        if (u.regionMatches(true, 0, "webview://", 0, 10)) return true;
+        if (LiveQualityPolicy.isWebLiveUrl(u)) return true;
         if (LiveQualityPolicy.isEmbyLiveUrl(u)) return true;
         return Cms.isMedia(LocalProxy.rewrite(u));
     }
 
     private static boolean isDirectExoLiveUrl(String rawUrl) {
         if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
-        if (LiveQualityPolicy.isEmbyLiveUrl(rawUrl)) return true;
-        String rewritten = LocalProxy.rewrite(rawUrl.trim());
-        if (rewritten == null) return false;
-        String lower = rewritten.trim().toLowerCase(java.util.Locale.ROOT);
-        return lower.startsWith("http://")
-                || lower.startsWith("https://")
-                || lower.startsWith("rtsp://")
-                || lower.startsWith("rtsps://")
-                || lower.startsWith("udp://")
-                || lower.startsWith("rtp://");
+        return LiveQualityPolicy.isEmbyLiveUrl(rawUrl)
+                || LiveQualityPolicy.isDirectQualityUrl(LocalProxy.rewrite(rawUrl.trim()));
     }
 
     private static int resolveLivePlayerType(
@@ -578,6 +615,12 @@ final class LiveController {
             LiveCatalog.Channel channel,
             LiveCatalog.Stream stream,
             TvSearchContext context) {
+        playFromCatalog(a, source, catalog, channel, stream, context, false);
+    }
+
+    static void playFromCatalog(MainActivity a, LiveCatalog.Source source, LiveCatalog.Catalog catalog,
+            LiveCatalog.Channel channel, LiveCatalog.Stream stream, TvSearchContext context,
+            boolean manual) {
         if (!context.matches(a.config, a.privateMode, a.engineEpoch)) {
             a.notice("来源已更改，请重新打开直播。");
             return;
@@ -587,12 +630,15 @@ final class LiveController {
             return;
         }
         try {
-            a.liveSession = LivePreferences.openSessionForChannel(a, source, catalog, channel);
+            if (a.liveSession == null || a.liveSession.source != source || a.liveSession.catalog != catalog
+                    || !a.liveSession.channels.contains(channel)) {
+                a.liveSession = LivePreferences.openSessionForChannel(a, source, catalog, channel);
+            }
         } catch (IllegalArgumentException invalid) {
             a.notice("频道列表已失效，请返回后重试。");
             return;
         }
-        playLive(a, source, channel, stream);
+        playLive(a, source, channel, stream, AUTO_QUALITY, manual);
     }
 
     static void playLive(
@@ -600,42 +646,71 @@ final class LiveController {
             LiveCatalog.Source source,
             LiveCatalog.Channel channel,
             LiveCatalog.Stream stream) {
+        playLive(a, source, channel, stream, AUTO_QUALITY, false);
+    }
+
+    static final int AUTO_QUALITY = -1;
+
+    private static void playLive(
+            MainActivity a, LiveCatalog.Source source, LiveCatalog.Channel channel,
+            LiveCatalog.Stream stream, int qualityIdx, boolean manual) {
+        if (channel == null || channel.streams.isEmpty()) return;
+        cancelLiveStep(a);
         String udpxy = a.prefs != null ? a.prefs.getString(Prefs.LIVE_UDPXY_URL, "") : "";
         boolean preferHq = a.prefs == null || a.prefs.getBoolean(Prefs.LIVE_HIGH_QUALITY, true);
         if (a.liveSession != null && a.liveSession.source == source)
             a.liveSession.index = a.liveSession.channels.indexOf(channel);
         TvV17LiveScreen.rememberLiveChannel(source, a.liveSession, channel);
+        LiveLineMemory memory = lineMemory(a);
+        String channelKey = LiveLineMemory.channelKey(channel);
+        String preferred = !manual && qualityIdx < 0 && !a.privateMode ? memory.preferredStream(channelKey) : "";
+        a.restoredLiveLine = null;
         if (a.config != null) {
             try {
                 a.ensureProxy(a.config);
             } catch (Exception ignored) {
             }
         }
-        LiveCatalog.Stream chosen = stream;
-        if (channel != null
-                && !channel.streams.isEmpty()
-                && (chosen == null || !isDirectExoLiveUrl(chosen.url))) {
-            for (LiveCatalog.Stream candidate : channel.streams) {
-                if (isDirectExoLiveUrl(candidate.url)) {
-                    chosen = candidate;
+        List<LiveQualityPolicy.QualityLine> qualityLines =
+                LiveQualityPolicy.qualityLines(channel.streams, udpxy, LocalProxy::rewrite);
+        int requested = LiveQualityPolicy.qualityIndex(qualityLines, qualityIdx, stream);
+        if (!preferred.isEmpty()) {
+            for (LiveQualityPolicy.QualityLine line : qualityLines) {
+                String origin = LiveQualityPolicy.rewriteMulticastUrl(line.stream.url, udpxy);
+                if (preferred.equals(LiveQualityPolicy.metricKey(origin))) {
+                    stream = line.stream;
+                    a.restoredLiveLine = a.liveSession;
                     break;
                 }
             }
-            if (chosen == null || !isPlayableLiveUrl(chosen.url)) {
+        }
+        LiveCatalog.Stream chosen = qualityIdx >= 0 && requested >= 0
+                ? qualityLines.get(requested).stream : stream;
+        if ((qualityIdx < 0 || requested < 0) && a.restoredLiveLine == null) {
+            if (chosen == null || !isDirectExoLiveUrl(chosen.url)) {
                 for (LiveCatalog.Stream candidate : channel.streams) {
-                    if (isPlayableLiveUrl(candidate.url)) {
+                    if (isDirectExoLiveUrl(candidate.url)) {
                         chosen = candidate;
                         break;
                     }
                 }
+                if (chosen == null || !isPlayableLiveUrl(chosen.url)) {
+                    for (LiveCatalog.Stream candidate : channel.streams) {
+                        if (isPlayableLiveUrl(candidate.url)) {
+                            chosen = candidate;
+                            break;
+                        }
+                    }
+                }
+                if (chosen == null) chosen = channel.streams.get(0);
             }
-            if (chosen == null) chosen = channel.streams.get(0);
         }
+        if (chosen == null) return;
 
         String effectiveUrl = LiveQualityPolicy.rewriteMulticastUrl(chosen.url, udpxy);
         if (LiveQualityPolicy.isMulticastUrl(effectiveUrl)) {
             LiveCatalog.Stream fallback = null;
-            if (channel != null && channel.streams.indexOf(chosen) == 0) {
+            if (channel.streams.indexOf(chosen) == 0) {
                 for (LiveCatalog.Stream cand : channel.streams) {
                     String rw = LiveQualityPolicy.rewriteMulticastUrl(cand.url, udpxy);
                     if (!rw.isEmpty() && !LiveQualityPolicy.isMulticastUrl(rw)) {
@@ -653,6 +728,14 @@ final class LiveController {
             }
         }
 
+        if (a.liveWatchdog != null) a.liveWatchdog.stop();
+        a.playbackResolveSerial++;
+        if (!a.privateMode) {
+            if (source != null) memory.rememberChannel(source.selectionKey(), channelKey);
+            if (manual) {
+                memory.rememberStream(channelKey, LiveQualityPolicy.metricKey(effectiveUrl));
+            }
+        }
         a.activeLine = null;
         a.activeEpisode = null;
         a.resumeAt = 0;
@@ -677,6 +760,7 @@ final class LiveController {
         try {
             ep.media.put("live", true);
             ep.media.put("livePreferHighQuality", preferHq);
+            if (a.restoredLiveLine != null) ep.media.put("_livePreferredStart", true);
             int playerType = resolveLivePlayerType(source, channel, chosen);
             if (playerType > 0) {
                 ep.media.put("playerType", playerType);
@@ -685,25 +769,17 @@ final class LiveController {
             if (!kodiMime.isEmpty()) ep.media.put("mimeType", kodiMime);
             org.json.JSONObject kodiDrm = LiveQualityPolicy.buildDrmFromKodiProps(chosen.options);
             if (kodiDrm != null) ep.media.put("drm", kodiDrm);
-            if (channel != null && channel.streams.size() > 1) {
-                String[] displayLabels = streamLabelsFor(a, channel);
+            if (!qualityLines.isEmpty()) {
+                java.util.Map<String, LiveQualityPolicy.Metrics> metrics = LiveQualityPolicy.parseMetrics(
+                        a.prefs == null ? "" : a.prefs.getString(Prefs.LIVE_STREAM_METRICS, ""));
                 org.json.JSONArray qualities = new org.json.JSONArray();
-                int activeQualityIdx = 0;
-                for (int i = 0; i < channel.streams.size(); i++) {
-                    LiveCatalog.Stream cand = channel.streams.get(i);
-                    String candUrl = LiveQualityPolicy.rewriteMulticastUrl(cand.url, udpxy);
-                    if (candUrl.isEmpty()
-                            || LiveQualityPolicy.isMulticastUrl(candUrl)
-                            || candUrl.regionMatches(true, 0, "webview://", 0, 10)) continue;
-                    if (!isDirectExoLiveUrl(candUrl)) continue;
-                    if (cand == chosen) activeQualityIdx = qualities.length();
+                int activeQualityIdx = LiveQualityPolicy.qualityIndex(qualityLines, AUTO_QUALITY, chosen);
+                for (int i = 0; i < qualityLines.size(); i++) {
+                    LiveQualityPolicy.QualityLine line = qualityLines.get(i);
+                    LiveCatalog.Stream cand = line.stream;
                     org.json.JSONObject qObj = new org.json.JSONObject();
-                    qObj.put("name", i < displayLabels.length ? displayLabels[i] : "线路 " + (i + 1));
-                    qObj.put(
-                            "url",
-                            LiveQualityPolicy.isEmbyLiveUrl(candUrl)
-                                    ? candUrl
-                                    : LocalProxy.rewrite(candUrl));
+                    qObj.put("name", LiveQualityPolicy.formatStreamDisplayLabel(i, cand, udpxy, metrics));
+                    qObj.put("url", line.url);
                     if (!cand.headers.isEmpty()) {
                         qObj.put("headers", new org.json.JSONObject(cand.headers));
                     }
@@ -714,28 +790,42 @@ final class LiveController {
                     if (cDrm != null) qObj.put("drm", cDrm);
                     qualities.put(qObj);
                 }
-                if (qualities.length() > 1) {
-                    ep.media.put("qualities", qualities);
-                    ep.media.put("_qualityIdx", activeQualityIdx);
-                }
+                ep.media.put("qualities", qualities);
+                ep.media.put("_qualityIdx", activeQualityIdx);
             }
         } catch (Exception ignored) {
         }
-        if (resolvedUrl != null && resolvedUrl.regionMatches(true, 0, "webview://", 0, 10)) {
-            ep.url = resolvedUrl.substring(10).trim();
+        openLiveLine(a, site, video, ep, resolvedUrl);
+    }
+
+    static void openLiveLine(MainActivity a, Cms.Site site, Cms.Video video, Cms.Episode ep, String url) {
+        if (LiveQualityPolicy.isWebLiveUrl(url)) {
+            ep.url = url.substring(10).trim();
             site.api = ep.url;
             PlaybackController.resolveWebPage(a, site, video, ep, "");
             return;
         }
-        if (LiveQualityPolicy.isEmbyLiveUrl(resolvedUrl)) {
-            playEmbyLiveAsync(a, site, video, ep, resolvedUrl);
+        if (LiveQualityPolicy.isEmbyLiveUrl(url)) {
+            playEmbyLiveAsync(a, site, video, ep, url);
             return;
         }
+        ep.url = LocalProxy.rewrite(url);
         openLivePlayerScreen(a, site, video, ep);
     }
 
-    private static void openLivePlayerScreen(
+    static void openLivePlayerScreen(
             MainActivity a, Cms.Site site, Cms.Video video, Cms.Episode ep) {
+        if (ep.media.optBoolean("live", false)) {
+            TvLiveChannelDrawer.prepareRows(a);
+            LiveSession session = a.liveSession;
+            ensureEpgGuideAsync(a, session, () -> {
+                if (a.liveOsd == null || !a.liveOsd.owns(session)) return;
+                a.liveOsd.guideUpdated();
+                if (session.epgGuide != null && session.epgGuide.truncated()) {
+                    a.liveOsd.status("节目单过大，已截断");
+                }
+            });
+        }
         if (a.current != null && a.current.player) {
             if (!Cms.isMedia(ep.url)) {
                 PlaybackController.openPlayer(a, site, video, ep);
@@ -759,6 +849,14 @@ final class LiveController {
         }
         final int ticket = a.generation;
         final int resolveSerial = ++a.playbackResolveSerial;
+        final boolean timedLive = a.isTvDevice() && a.liveSession != null && ep.media.optBoolean("live");
+        final Runnable timeout = () -> failLiveResolve(a, ticket, resolveSerial, site, video, ep, "Emby 直播起播超时");
+        if (timedLive) {
+            try {
+                ep.media.put("_liveResolveStarted", android.os.SystemClock.elapsedRealtime());
+            } catch (org.json.JSONException ignored) {}
+            a.ui.postDelayed(timeout, LiveQualityPolicy.liveStartupTimeout(ep.media));
+        }
         if (a.playStatus != null && a.current != null && a.current.player) {
             a.playStatus.setText("正在打开 Emby 直播流…");
         } else {
@@ -779,6 +877,7 @@ final class LiveController {
                         org.json.JSONObject headerObj = resolved.optJSONObject("header");
                         a.ui.post(
                                 () -> {
+                                    a.ui.removeCallbacks(timeout);
                                     if (a.isFinishing()
                                             || ticket != a.generation
                                             || resolveSerial != a.playbackResolveSerial) {
@@ -817,10 +916,13 @@ final class LiveController {
                         AppLog.w("LiveController", "resolve Emby live failed", ex);
                         a.ui.post(
                                 () -> {
+                                    a.ui.removeCallbacks(timeout);
                                     if (a.isFinishing()
                                             || ticket != a.generation
                                             || resolveSerial != a.playbackResolveSerial) return;
-                                    if (!PlaybackController.tryAdvanceQualityOrLiveStream(
+                                    if (timedLive) {
+                                        failLiveResolve(a, ticket, resolveSerial, site, video, ep, "Emby 直播打开失败");
+                                    } else if (!PlaybackController.tryAdvanceQualityOrLiveStream(
                                             a, ticket, site, video, ep)) {
                                         a.toast("Emby 直播打开失败：" + a.message(ex));
                                     }
@@ -829,145 +931,165 @@ final class LiveController {
                 });
     }
 
+    static void failLiveResolve(MainActivity a, int ticket, int serial, Cms.Site site,
+            Cms.Video video, Cms.Episode episode, String reason) {
+        if (a.isFinishing() || a.generation != ticket || a.playbackResolveSerial != serial) return;
+        PlaybackController.stopWeb(a);
+        PlaybackController.clearPlaybackLoading(a);
+        if (PlaybackController.tryAdvanceQualityOrLiveStream(a, ticket, site, video, episode)) return;
+        try {
+            episode.media.put("_liveResolveFailure", reason);
+        } catch (org.json.JSONException ignored) {}
+        MainActivity.Screen terminal = new MainActivity.Screen(
+                () -> PlaybackController.playerPage(a, site, video, episode));
+        terminal.player = true;
+        a.openScreenNow(terminal, a.current == null || !a.current.player);
+    }
+
     static boolean isLive(MainActivity a) {
         return a.playbackControls != null && "live".equals(a.playbackControls.site.key);
     }
 
+    static final String TV_LIVE_PLAY_STATUS = "正在直播 · ↑↓ 换台 · OK 频道列表 · → 线路与设置";
+
+    static boolean isTvLivePlayback(MainActivity a) {
+        return a.liveOsd != null && a.isTvDevice() && isLive(a) && a.liveOsd.owns(a.liveSession);
+    }
+
+    static void attachLiveOsd(MainActivity a, boolean live) {
+        if (a.liveOsd != null && (!live || !a.liveOsd.owns(a.liveSession))) {
+            a.liveOsd.dispose();
+            a.liveOsd = null;
+        }
+        if (!live) return;
+        if (a.liveOsd == null) a.liveOsd = new TvLiveOsd(a, a.liveSession);
+        a.liveOsd.attach(a.root);
+        a.liveOsd.onPlayerAttached(a.liveSession.index);
+        if (a.restoredLiveLine == a.liveSession) a.liveOsd.status("已恢复上次线路");
+        a.restoredLiveLine = null;
+    }
+
     static boolean liveStep(MainActivity a, int direction) {
-        if (a.liveSession == null || a.liveSession.channels.isEmpty()) return false;
-        tuneLive(a, a.liveSession.step(direction), 0);
+        LiveSession session = a.liveSession;
+        if (session == null || !session.queueStep(direction)) return false;
+        if (isTvLivePlayback(a)) a.liveOsd.showBanner(session.peekQueuedTarget(), true);
+        scheduleLiveStep(a, session, isTvLivePlayback(a) ? TvLiveInputPolicy.STEP_SETTLE_MS : 240L);
         return true;
     }
 
-    static void tuneLive(MainActivity a, int index, int stream) {
+    private static void scheduleLiveStep(MainActivity a, LiveSession session, long delayMs) {
+        removeLiveStepCallback(a);
+        MainActivity.Screen screen = a.current;
+        a.pendingLiveStep = () -> {
+            a.pendingLiveStep = null;
+            a.liveStepInput.reset();
+            int target = session.takeQueuedStep();
+            if (a.liveSession != session || a.current != screen || a.isFinishing()
+                    || a.isDestroyed() || !isLive(a) || a.playbackControls.dialogOpen
+                    || TvLiveChannelDrawer.isShowing() || target < 0) return;
+            if (target != session.index) tuneLive(a, target, AUTO_QUALITY);
+            else if (isTvLivePlayback(a)) a.liveOsd.showBanner(target, !a.prepared);
+        };
+        a.ui.postDelayed(a.pendingLiveStep, delayMs);
+    }
+
+    private static void removeLiveStepCallback(MainActivity a) {
+        if (a.pendingLiveStep != null) a.ui.removeCallbacks(a.pendingLiveStep);
+        a.pendingLiveStep = null;
+    }
+
+    static void cancelLiveStep(MainActivity a) {
+        removeLiveStepCallback(a);
+        a.liveStepInput.reset();
+        if (a.liveSession != null) a.liveSession.takeQueuedStep();
+    }
+
+    static void tuneLive(MainActivity a, int index, int qualityIdx) {
         if (a.liveSession == null || index < 0 || index >= a.liveSession.channels.size()) return;
         LiveCatalog.Channel channel = a.liveSession.channels.get(index);
-        playLive(
-                a,
-                a.liveSession.source,
-                channel,
-                channel.streams.get(Math.min(stream, channel.streams.size() - 1)));
+        if (channel.streams.isEmpty()) return;
+        if (isTvLivePlayback(a)) a.liveOsd.starting(index);
+        if (qualityIdx >= 0) PlaybackControls.markSleepTimerInPlaceSwitch();
+        playLive(a, a.liveSession.source, channel, channel.streams.get(0), qualityIdx, qualityIdx >= 0);
+    }
+
+    static void retryLiveChannel(MainActivity a) {
+        LiveSession session = a.liveSession;
+        if (session == null || session.index < 0 || session.index >= session.channels.size()) return;
+        int previous = a.playbackControls == null ? AUTO_QUALITY
+                : liveQualityIndex(a.playbackControls, liveQualityChoices(a.playbackControls).length());
+        LiveCatalog.Channel channel = session.channels.get(session.index);
+        if (channel.streams.isEmpty()) return;
+        if (isTvLivePlayback(a)) a.liveOsd.starting(session.index);
+        playLive(a, session.source, channel, channel.streams.get(0), previous, false);
     }
 
     static void chooseLiveChannel(MainActivity a) {
         if (a == null || a.liveSession == null) return;
+        clearLiveNumber(a);
+        cancelLiveStep(a);
         if (a.isTvDevice()) {
+            if (a.liveOsd != null) a.liveOsd.dismissBanner();
             TvLiveChannelDrawer.show(a);
             return;
         }
         String[] labels = new String[a.liveSession.channels.size()];
         for (int i = 0; i < labels.length; i++)
             labels[i] = (i + 1) + " · " + a.liveSession.channels.get(i).name;
-        a.playbackControls.choose("选择频道", labels, a.liveSession.index, i -> tuneLive(a, i, 0));
+        a.playbackControls.choose("选择频道", labels, a.liveSession.index,
+                i -> tuneLive(a, i, AUTO_QUALITY));
     }
 
     static void chooseLiveStream(MainActivity a) {
-        if (a.liveSession == null || a.liveSession.index < 0) return;
-        LiveCatalog.Channel c = a.liveSession.channels.get(a.liveSession.index);
-        String[] labels = streamLabelsFor(a, c);
-        int selected = 0;
-        if (a.playbackControls != null
-                && a.playbackControls.resolved != null
-                && a.playbackControls.resolved.media != null) {
-            selected =
-                    Math.max(
-                            0,
-                            Math.min(
-                                    labels.length - 1,
-                                    a.playbackControls.resolved.media.optInt("_qualityIdx", 0)));
+        if (a.liveSession == null || a.liveSession.index < 0 || a.playbackControls == null) return;
+        PlaybackControls owner = a.playbackControls;
+        LiveSession session = a.liveSession;
+        int index = session.index;
+        org.json.JSONArray choices = liveQualityChoices(owner);
+        if (choices.length() <= 1) {
+            owner.message("此频道只有当前可播线路。");
+            return;
         }
-        a.playbackControls.choose(
-                "直播线路", labels, selected, i -> tuneLive(a, a.liveSession.index, i));
+        String[] labels = new String[choices.length()];
+        for (int i = 0; i < labels.length; i++) {
+            org.json.JSONObject row = choices.optJSONObject(i);
+            labels[i] = row == null ? "线路 " + (i + 1) : row.optString("name", "线路 " + (i + 1));
+        }
+        owner.choose("直播线路", labels, liveQualityIndex(owner, labels.length), i -> {
+            if (a.playbackControls == owner && a.liveSession == session && session.index == index) {
+                tuneLive(a, index, i);
+            }
+        });
+    }
+
+    static org.json.JSONArray liveQualityChoices(PlaybackControls owner) {
+        org.json.JSONArray result = owner == null || owner.resolved == null
+                ? null : owner.resolved.media.optJSONArray("qualities");
+        return result != null ? result : new org.json.JSONArray();
+    }
+
+    static int liveQualityIndex(PlaybackControls owner, int count) {
+        return LiveQualityPolicy.checkedQualityIndex(owner.resolved == null ? null : owner.resolved.media, count);
     }
 
     static void showEpgAndCatchupDialog(MainActivity a) {
-        if (a == null || a.liveSession == null || a.liveSession.index < 0) {
+        LiveSession session = a == null ? null : a.liveSession;
+        if (session == null || session.index < 0 || session.index >= session.channels.size()) {
             if (a != null) a.toast("当前没有可查询节目单的直播频道");
             return;
         }
-        final LiveCatalog.Channel channel = a.liveSession.channels.get(a.liveSession.index);
-        final String userEpg = a.prefs != null ? a.prefs.getString(Prefs.LIVE_EPG_URL, "") : "";
-        final String epgUrl = LiveEpgService.firstEpgUrl(a.liveSession.catalog, userEpg);
-        if (a.liveSession.epgGuide != null) {
-            presentEpgDialog(a, channel, a.liveSession.epgGuide);
-            return;
-        }
-        if (epgUrl.isEmpty()) {
-            String inlineEpg = channel.options.get("epg");
-            if (inlineEpg != null && !inlineEpg.trim().isEmpty()) {
-                a.toast("当前正在播出：" + inlineEpg.trim());
-            } else {
-                a.toast("未找到节目单，请在设置或直播管理中配置 XMLTV EPG 地址");
-            }
-            return;
-        }
-        a.toast("正在加载节目单…");
-        a.worker.execute(
-                () -> {
-                    try {
-                        LiveEpgService.Guide guide = LiveEpgService.load(epgUrl);
-                        a.liveSession.epgGuide = guide;
-                        a.ui.post(() -> presentEpgDialog(a, channel, guide));
-                    } catch (Exception ex) {
-                        a.ui.post(() -> a.toast("节目单加载失败：" + a.message(ex)));
-                    }
-                });
+        clearLiveNumber(a);
+        cancelLiveStep(a);
+        if (a.liveOsd != null) a.liveOsd.dismissBanner();
+        TvLiveEpgDialog.show(a, session, session.channels.get(session.index), true);
     }
 
-    private static void presentEpgDialog(
-            MainActivity a, LiveCatalog.Channel channel, LiveEpgService.Guide guide) {
-        if (a.isFinishing() || a.playbackControls == null) return;
-        long nowMs = System.currentTimeMillis();
-        String tvgName = channel.options.get("tvg-name");
-        LiveEpgService.Program current =
-                guide.currentProgram(channel.id, tvgName, channel.name, nowMs);
-        List<LiveEpgService.Program> upcoming =
-                guide.upcomingPrograms(channel.id, tvgName, channel.name, nowMs, 6);
-        boolean canCatchup = LiveEpgService.supportsCatchup(channel);
-        int days = LiveEpgService.catchupDays(channel);
-        List<LiveEpgService.Program> past =
-                guide.pastPrograms(channel.id, tvgName, channel.name, nowMs, days);
-        if (past.size() > 24) past = past.subList(0, 24);
-
-        List<String> labels = new java.util.ArrayList<>();
-        final List<LiveEpgService.Program> actionPrograms = new java.util.ArrayList<>();
-        labels.add("🔴 返回实时直播 · " + channel.name);
-        actionPrograms.add(null);
-        if (current != null) {
-            labels.add("正在播出 · " + current.timeRangeLabel() + "  " + current.title);
-            actionPrograms.add(null);
-        }
-        for (LiveEpgService.Program p : upcoming) {
-            labels.add("预告 · " + p.timeRangeLabel() + "  " + p.title);
-            actionPrograms.add(null);
-        }
-        for (LiveEpgService.Program p : past) {
-            labels.add((canCatchup ? "⏪ 回看 · " : "已播 · ") + p.dayAndTimeLabel() + "  " + p.title);
-            actionPrograms.add(canCatchup ? p : null);
-        }
-        if (labels.size() <= 1) {
-            a.toast("该频道暂无匹配的 XMLTV 节目单记录");
-            return;
-        }
-        a.playbackControls.choose(
-                channel.name + (canCatchup ? " · 节目单与回看" : " · 节目单"),
-                labels.toArray(new String[0]),
-                current != null ? 1 : 0,
-                idx -> {
-                    if (idx == 0) {
-                        tuneLive(a, a.liveSession.index, 0);
-                        return;
-                    }
-                    LiveEpgService.Program chosen =
-                            idx >= 0 && idx < actionPrograms.size()
-                                    ? actionPrograms.get(idx)
-                                    : null;
-                    if (chosen == null) return;
-                    playCatchupProgram(a, channel, chosen);
-                });
+    static void showEpgAndCatchupDialog(
+            MainActivity a, LiveSession session, LiveCatalog.Channel channel) {
+        if (session != null && channel != null) TvLiveEpgDialog.show(a, session, channel, false);
     }
 
-    private static void playCatchupProgram(
+    static void playCatchupProgram(
             MainActivity a, LiveCatalog.Channel channel, LiveEpgService.Program program) {
         if (channel.streams.isEmpty()) return;
         String udpxy = a.prefs != null ? a.prefs.getString(Prefs.LIVE_UDPXY_URL, "") : "";
@@ -1004,22 +1126,29 @@ final class LiveController {
     }
 
     static void clearLiveNumber(MainActivity a) {
+        TvLiveChannelDrawer.clearNumber(a);
         a.ui.removeCallbacks(a.tuneLiveNumber);
         if (a.liveSession != null) a.liveSession.clear();
+        if (a.liveOsd != null) {
+            a.liveOsd.clearNumber();
+        }
         if (a.root != null) {
             View old = a.root.findViewWithTag("live-number");
-            if (old != null) a.root.removeView(old);
+            if (old instanceof TvLiveNumberInput) ((TvLiveNumberInput) old).clear();
+            else if (old != null) a.root.removeView(old);
         }
     }
 
     static void commitLiveNumber(MainActivity a) {
-        if (!isLive(a) || a.liveSession == null) {
+        if (!TvLiveInputPolicy.acceptsNumber(a.liveSession != null, isLive(a),
+                a.playbackControls != null && a.playbackControls.dialogOpen, TvLiveChannelDrawer.isShowing())) {
             clearLiveNumber(a);
             return;
         }
+        cancelLiveStep(a);
         int index = a.liveSession.selectedNumber();
         clearLiveNumber(a);
-        if (index >= 0) tuneLive(a, index, 0);
+        if (index >= 0) tuneLive(a, index, AUTO_QUALITY);
         else a.toast("没有这个频道号");
     }
 
@@ -1028,8 +1157,8 @@ final class LiveController {
                 || a.miniMode
                 || a.liveSession == null
                 || a.playbackControls.dialogOpen
-                || TvLiveChannelDrawer.isShowing())
-            return false;
+                || TvLiveChannelDrawer.isShowing()) return false;
+        if (isTvLivePlayback(a)) return tvLiveKey(a, event);
         int key = event.getKeyCode();
         boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
         int digit =
@@ -1040,13 +1169,14 @@ final class LiveController {
                                 : -1;
         if (digit >= 0) {
             if (down && event.getRepeatCount() == 0) {
+                cancelLiveStep(a);
                 a.liveSession.digit(digit);
                 TextView label = (TextView) a.root.findViewWithTag("live-number");
                 if (label == null) {
-                    label = a.text("", 30, MainActivity.WHITE);
+                    label = a.text("", TvLiveStyle.T_TITLE, TvLiveStyle.TEXT);
                     label.setTag("live-number");
                     label.setPadding(a.dp(18), a.dp(10), a.dp(18), a.dp(10));
-                    label.setBackground(a.bg(0xee25252b, 18));
+                    label.setBackground(TvLiveStyle.panel(a, TvLiveStyle.PANEL_RADIUS));
                     FrameLayout.LayoutParams size =
                             new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.RIGHT);
                     size.setMargins(0, a.dp(30), a.dp(40), 0);
@@ -1068,8 +1198,7 @@ final class LiveController {
             }
             return true;
         }
-        boolean confirm =
-                key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER;
+        boolean confirm = key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER;
         boolean terminalErr =
                 a.playerChrome != null
                         && (a.playerChrome.terminalError
@@ -1092,9 +1221,7 @@ final class LiveController {
         }
         boolean up =
                 key == KeyEvent.KEYCODE_CHANNEL_UP
-                        || (!a.controlsVisible
-                                && !terminalErr
-                                && key == KeyEvent.KEYCODE_DPAD_UP);
+                        || (!a.controlsVisible && !terminalErr && key == KeyEvent.KEYCODE_DPAD_UP);
         boolean lower =
                 key == KeyEvent.KEYCODE_CHANNEL_DOWN
                         || (!a.controlsVisible
@@ -1112,5 +1239,104 @@ final class LiveController {
             return true;
         }
         return false;
+    }
+
+    private static boolean tvLiveKey(MainActivity a, KeyEvent event) {
+        int key = event.getKeyCode();
+        boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+        boolean first = down && event.getRepeatCount() == 0;
+        boolean confirm = key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER;
+        if (a.liveOsd.terminalShowing()) return false;
+        boolean errorFocused = a.playerChrome != null
+                && (a.playerChrome.terminalError || a.playerChrome.isErrorCardFocused(a.getCurrentFocus()));
+        if (errorFocused && (confirm || key == KeyEvent.KEYCODE_DPAD_LEFT
+                || key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN
+                || key == KeyEvent.KEYCODE_MENU || key == KeyEvent.KEYCODE_BACK)) return false;
+
+        if (first && TvLiveNumberInput.digitForKey(key) >= 0) cancelLiveStep(a);
+        if (a.liveOsd.handleNumber(event)) return true;
+
+        if (key == KeyEvent.KEYCODE_MENU) {
+            if (first) a.liveMenuLongDownTime = -1L;
+            boolean held = event.isLongPress() || event.getRepeatCount() > 0
+                    && event.getEventTime() - event.getDownTime() >= android.view.ViewConfiguration.getLongPressTimeout();
+            if (down && held && a.liveMenuLongDownTime != event.getDownTime()) {
+                a.liveMenuLongDownTime = event.getDownTime();
+                openLiveTools(a);
+            }
+            if (MainActivity.isMenuShortPress(event.getAction(), event.isCanceled(), event.getFlags())
+                    && a.liveMenuLongDownTime != event.getDownTime()) chooseLiveChannel(a);
+            return true;
+        }
+        if (!a.controlsVisible && (key == KeyEvent.KEYCODE_DPAD_LEFT || confirm)) {
+            if (first) chooseLiveChannel(a);
+            return true;
+        }
+        if (!a.controlsVisible && key == KeyEvent.KEYCODE_DPAD_RIGHT) {
+            if (first) openLiveTools(a);
+            return true;
+        }
+
+        boolean previous = key == KeyEvent.KEYCODE_CHANNEL_DOWN
+                || !a.controlsVisible && key == KeyEvent.KEYCODE_DPAD_UP;
+        boolean next = key == KeyEvent.KEYCODE_CHANNEL_UP
+                || !a.controlsVisible && key == KeyEvent.KEYCODE_DPAD_DOWN;
+        if (previous || next) {
+            int direction = previous ? -1 : 1;
+            if ((key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN)
+                    && lineMemory(a).reverseSteps()) direction = -direction;
+            stepKey(a, event, direction);
+            return true;
+        }
+        if (key == KeyEvent.KEYCODE_INFO || key == KeyEvent.KEYCODE_GUIDE) {
+            if (first) {
+                if (a.liveOsd.openInfo()) showEpgAndCatchupDialog(a);
+                else a.liveOsd.showBanner(a.liveSession.index, !a.prepared);
+            }
+            return true;
+        }
+        if (key == KeyEvent.KEYCODE_BOOKMARK || key == KeyEvent.KEYCODE_PROG_YELLOW) {
+            if (first && a.liveSession.index >= 0 && a.liveSession.index < a.liveSession.channels.size()) {
+                boolean favorite = LivePreferences.toggleFavorite(a, a.liveSession.channels.get(a.liveSession.index));
+                a.liveOsd.status(favorite ? "已收藏" : "已取消收藏");
+            }
+            return true;
+        }
+        if (key == KeyEvent.KEYCODE_BACK && a.liveOsd.hidesBannerOnBack()) {
+            if (!down && !event.isCanceled()) {
+                cancelLiveStep(a);
+                a.liveOsd.dismissBanner();
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static void stepKey(MainActivity a, KeyEvent event, int direction) {
+        LiveSession session = a.liveSession;
+        int key = event.getKeyCode();
+        if (event.getAction() == KeyEvent.ACTION_UP) {
+            if (!a.liveStepInput.release(key)) return;
+            if (!event.isCanceled()) scheduleLiveStep(a, session, TvLiveInputPolicy.STEP_SETTLE_MS);
+            else {
+                cancelLiveStep(a);
+                a.liveOsd.showBanner(session.index, !a.prepared);
+            }
+            return;
+        }
+        if (event.getAction() != KeyEvent.ACTION_DOWN) return;
+        boolean first = event.getRepeatCount() == 0;
+        long timeout = a.liveStepInput.press(key, !first, event.getEventTime());
+        if (timeout == 0L) return;
+        if (first) clearLiveNumber(a);
+        if (session.queueStep(direction)) a.liveOsd.showBanner(session.peekQueuedTarget(), true);
+        scheduleLiveStep(a, session, timeout);
+    }
+
+    private static void openLiveTools(MainActivity a) {
+        clearLiveNumber(a);
+        cancelLiveStep(a);
+        a.liveOsd.dismissBanner();
+        TvLiveQuickPanel.show(a);
     }
 }

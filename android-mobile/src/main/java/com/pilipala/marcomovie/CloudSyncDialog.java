@@ -211,7 +211,8 @@ final class CloudSyncDialog {
                             Math.max(deletedAt, entryUpdated));
             ed.putString(Prefs.SYNC_TOMBSTONES, nextTombs);
         }
-        ed.apply();
+        ed.commit();
+        WatchHistory.bumpRevision();
         return true;
     }
 
@@ -266,7 +267,8 @@ final class CloudSyncDialog {
                             prefs.getString(Prefs.SYNC_TOMBSTONES, ""), previous, clearedAt);
             ed.putString(Prefs.SYNC_TOMBSTONES, nextTombs);
         }
-        ed.apply();
+        ed.commit();
+        WatchHistory.bumpRevision();
         return previous.size();
     }
 
@@ -1067,9 +1069,12 @@ final class CloudSyncDialog {
                     String favoritesJson,
                     String tombstonesJson,
                     CloudSync.MergeResult result) {
+                String currentRaw = prefs.getString(Prefs.WATCH_HISTORY, "[]");
+                boolean rawMalformed = WatchHistory.isMalformed(currentRaw);
                 boolean isHistCorrupt =
-                        WatchHistory.isCorrupted()
-                                || prefs.getBoolean(WatchHistory.CORRUPTED_PREF, false);
+                        (WatchHistory.isCorrupted()
+                                        || prefs.getBoolean(WatchHistory.CORRUPTED_PREF, false))
+                                && rawMalformed;
                 SharedPreferences.Editor ed = prefs.edit();
                 if (!isHistCorrupt) {
                     WatchHistory.overwrite(
@@ -1080,7 +1085,7 @@ final class CloudSyncDialog {
                 }
                 ed.putString(Prefs.FAVORITES, favoritesJson)
                         .putString(Prefs.SYNC_TOMBSTONES, tombstonesJson)
-                        .apply();
+                        .commit();
             }
         };
     }
@@ -1670,8 +1675,7 @@ final class CloudSyncDialog {
                                         if (onComplete != null && (r.changed || !silent)) {
                                             onComplete.run();
                                         }
-                                        if (silent
-                                                && r.changed
+                                        if ((r.changed || !silent)
                                                 && !currentAct.isTvDevice()
                                                 && currentAct.player == null
                                                 && currentAct.mobileShell != null
@@ -1680,10 +1684,14 @@ final class CloudSyncDialog {
                                                         == currentAct.mobileShell
                                                 && (MobileRootShell.activeTab
                                                                 == MobileRootShell.TAB_HOME
-                                                        || MobileRootShell.activeTab
-                                                                == MobileRootShell.TAB_LIBRARY
-                                                        || MobileRootShell.activeTab
-                                                                == MobileRootShell.TAB_SETTINGS)) {
+                                                        || (onComplete == null
+                                                                && MobileRootShell.activeTab
+                                                                        == MobileRootShell
+                                                                                .TAB_LIBRARY)
+                                                        || (silent
+                                                                && MobileRootShell.activeTab
+                                                                        == MobileRootShell
+                                                                                .TAB_SETTINGS))) {
                                             currentAct.mobileShell.switchTab(
                                                     MobileRootShell.activeTab);
                                         }

@@ -6,6 +6,20 @@ import java.util.*;
 
 /** Normalizes playback metadata returned by a source, without persisting signed URLs. */
 final class MediaOptions {
+    static String playerMessage(JSONObject result) {
+        if (result == null) return "";
+        for (String key : new String[] {"msg", "message", "tip"}) {
+            Object value = result.opt(key);
+            if (!(value instanceof String)) continue;
+            String message = ((String) value).trim();
+            if (!message.isEmpty()
+                    && !"ok".equalsIgnoreCase(message)
+                    && !"success".equalsIgnoreCase(message)
+                    && !"成功".equals(message)) return message;
+        }
+        return "";
+    }
+
     static Cms.Episode episode(Cms.Site site, Cms.Episode original, JSONObject result)
             throws Exception {
         Cms.Episode out = new Cms.Episode();
@@ -14,14 +28,14 @@ final class MediaOptions {
         if (original.name != null && !original.name.isEmpty()) {
             out.media.put("_episodeName", original.name);
         }
-        if (original.media != null && original.media.has("_lineHopCount")) {
-            out.media.put("_lineHopCount", original.media.optInt("_lineHopCount", 0));
-        }
+        copyRecoveryState(original, out);
         JSONArray qualities = new JSONArray();
-        out.url = extractPlayUrl(result.opt("url"), qualities);
+        boolean parserRequested = result.optInt("parse", 0) != 0 || result.optInt("jx", 0) != 0;
+        out.url = extractPlayUrl(result.opt("url"), qualities, parserRequested);
         if (out.url.isEmpty()
-                && !result.optString("playUrl").isEmpty()
-                && Cms.isMedia(result.optString("playUrl"))) {
+                && !parserRequested
+                && Cms.isMedia(result.optString("playUrl"))
+                && !Cms.isNetdiskSharePage(result.optString("playUrl"))) {
             out.url = ProxyAddress.rewrite(result.optString("playUrl").trim());
         }
         if (qualities.length() > 0) {
@@ -92,6 +106,28 @@ final class MediaOptions {
         }
         out.url = stripInlineHeaders(out.url, out.headers);
         return out;
+    }
+
+    // Kept for a single automatic recovery chain, even if a detail refresh or parser
+    // replaces the episode object. A new user play starts with a fresh retry budget.
+    private static final String[] RECOVERY_KEYS = {
+        "_lineHopCount", "_triedLines", "_freshReResolve", "_ioReconnectCount", "_eofReconnectCount"
+    };
+
+    static void copyRecoveryState(Cms.Episode previous, Cms.Episode next) {
+        if (next == null || next.media == null || previous == next) return;
+        JSONObject source = previous == null ? null : previous.media;
+        if (source == next.media) return;
+        for (String key : RECOVERY_KEYS) {
+            if (source == null || !source.has(key)) {
+                next.media.remove(key);
+            } else {
+                try {
+                    next.media.put(key, source.get(key));
+                } catch (JSONException ignored) {
+                }
+            }
+        }
     }
 
     static String extractDanmakuUrl(JSONObject result) {
@@ -190,40 +226,41 @@ final class MediaOptions {
                 || t.startsWith("https://");
     }
 
-    static String normalizeCandidateUrl(String raw) {
+    private static String normalizeCandidateUrl(String raw, boolean parserRequested) {
         if (raw == null) return "";
         String t = raw.trim();
-        if (t.isEmpty()) return "";
+        if (t.isEmpty() || (!parserRequested && Cms.isNetdiskSharePage(t))) return "";
         return ProxyAddress.rewrite(t);
     }
 
-    static String extractPlayUrl(Object rawUrl, JSONArray qualities) {
+    private static String extractPlayUrl(
+            Object rawUrl, JSONArray qualities, boolean parserRequested) {
         if (rawUrl == null || rawUrl == JSONObject.NULL) return "";
         if (rawUrl instanceof String) {
             String s = ((String) rawUrl).trim();
             if (s.startsWith("[")) {
                 try {
-                    return extractPlayUrl(new JSONArray(s), qualities);
+                    return extractPlayUrl(new JSONArray(s), qualities, parserRequested);
                 } catch (JSONException ignored) {
                 }
             } else if (s.startsWith("{")) {
                 try {
-                    return extractPlayUrl(new JSONObject(s), qualities);
+                    return extractPlayUrl(new JSONObject(s), qualities, parserRequested);
                 } catch (JSONException ignored) {
                 }
             }
-            return normalizeCandidateUrl(s);
+            return normalizeCandidateUrl(s, parserRequested);
         }
         if (rawUrl instanceof JSONObject) {
             JSONObject obj = (JSONObject) rawUrl;
             if (obj.has("urls")) {
-                return extractPlayUrl(obj.opt("urls"), qualities);
+                return extractPlayUrl(obj.opt("urls"), qualities, parserRequested);
             }
             if (obj.has("values")) {
-                return extractPlayUrl(obj.opt("values"), qualities);
+                return extractPlayUrl(obj.opt("values"), qualities, parserRequested);
             }
             String u = obj.optString("url", obj.optString("playUrl", "")).trim();
-            return normalizeCandidateUrl(u);
+            return normalizeCandidateUrl(u, parserRequested);
         }
         if (rawUrl instanceof JSONArray) {
             JSONArray arr = (JSONArray) rawUrl;
@@ -235,7 +272,7 @@ final class MediaOptions {
                     JSONObject item = arr.optJSONObject(i);
                     if (item == null) continue;
                     String name = item.optString("name", item.optString("label", "线路 " + (i + 1)));
-                    String u = normalizeCandidateUrl(item.optString("url", ""));
+                    String u = normalizeCandidateUrl(item.optString("url", ""), parserRequested);
                     if (!u.isEmpty()) {
                         if (firstUrl.isEmpty()) firstUrl = u;
                         try {
@@ -254,7 +291,7 @@ final class MediaOptions {
                 String firstUrl = "";
                 for (int i = 0; i + 1 < arr.length(); i += 2) {
                     String label = arr.optString(i, "画质 " + (i / 2 + 1)).trim();
-                    String u = normalizeCandidateUrl(arr.optString(i + 1, ""));
+                    String u = normalizeCandidateUrl(arr.optString(i + 1, ""), parserRequested);
                     if (!u.isEmpty()) {
                         if (firstUrl.isEmpty()) firstUrl = u;
                         try {
@@ -273,7 +310,7 @@ final class MediaOptions {
             // Case 3: Plain array of URLs ["https://media.example/1.m3u8"]
             String firstUrl = "";
             for (int i = 0; i < arr.length(); i++) {
-                String cand = normalizeCandidateUrl(arr.optString(i, ""));
+                String cand = normalizeCandidateUrl(arr.optString(i, ""), parserRequested);
                 if (looksLikePlayableUrl(cand)) {
                     if (firstUrl.isEmpty()) firstUrl = cand;
                     try {

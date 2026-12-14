@@ -732,7 +732,6 @@ public final class DanmuSettingsPanel {
                 MainActivity ma = (MainActivity) context;
                 MobileTheme.Palette mp = MobileTheme.of(ma);
                 win.setDimAmount(mp.isDark ? 0.62f : 0.42f);
-                MobileTheme.applyWindowBlurIfSupported(win, ma.isReducedTransparency(), 24);
             } else {
                 win.setDimAmount(isTv ? 0.48f : 0.54f);
             }
@@ -969,17 +968,39 @@ public final class DanmuSettingsPanel {
                 masterTextCol,
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        final UiWidgets.IosSwitchView masterIosSwitch =
+                (!isTv && context instanceof MainActivity)
+                        ? new UiWidgets.IosSwitchView((MainActivity) context, state[0].enabled)
+                        : null;
         final TextView masterToggle =
                 makePill(context, "已关闭", d, isTv, reducedMotion, PillStyle.SWITCH, th);
         masterToggle.setMinWidth(dp(d, 86));
         masterToggle.setPadding(dp(d, 14), 0, dp(d, 14), 0);
-        LinearLayout.LayoutParams toggleLp =
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, dp(d, isTv ? 30 : 34));
-        toggleLp.leftMargin = dp(d, 10);
-        masterCard.addView(masterToggle, toggleLp);
-        if (initialFocusOut != null && initialFocusOut.length > 0) {
-            initialFocusOut[0] = masterToggle;
+        if (masterIosSwitch != null) {
+            masterIosSwitch.setForceDarkSurface(th.isDark);
+            masterIosSwitch.setTag("danmu-ios-master-switch");
+            LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(dp(d, 48), dp(d, 28));
+            swLp.leftMargin = dp(d, 10);
+            masterCard.addView(masterIosSwitch, swLp);
+            masterCard.setClickable(true);
+            masterCard.setOnClickListener(
+                    v -> {
+                        boolean next = !state[0].enabled;
+                        masterIosSwitch.setChecked(next, !reducedMotion);
+                        masterToggle.performClick();
+                    });
+            if (initialFocusOut != null && initialFocusOut.length > 0) {
+                initialFocusOut[0] = masterCard;
+            }
+        } else {
+            LinearLayout.LayoutParams toggleLp =
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, dp(d, isTv ? 30 : 34));
+            toggleLp.leftMargin = dp(d, 10);
+            masterCard.addView(masterToggle, toggleLp);
+            if (initialFocusOut != null && initialFocusOut.length > 0) {
+                initialFocusOut[0] = masterToggle;
+            }
         }
         LinearLayout.LayoutParams masterCardLp =
                 new LinearLayout.LayoutParams(
@@ -1371,6 +1392,9 @@ public final class DanmuSettingsPanel {
                         masterToggle.setText(cfg.enabled ? "● 已开启" : "已关闭");
                         stylePill(
                                 masterToggle, masterToggle.hasFocus(), d, isTv, reducedMotion, th);
+                        if (masterIosSwitch != null && masterIosSwitch.isChecked() != cfg.enabled) {
+                            masterIosSwitch.setChecked(cfg.enabled, !reducedMotion);
+                        }
                         controlsCard.setAlpha(cfg.enabled ? 1.0f : 0.72f);
 
                         // Badges & live slider sync

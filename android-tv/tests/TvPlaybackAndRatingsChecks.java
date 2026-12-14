@@ -26,6 +26,48 @@ public final class TvPlaybackAndRatingsChecks {
     }
 
     public static void main(String[] args) {
+        MoviePlayer.VideoDecoderInitFailure failure = new MoviePlayer.VideoDecoderInitFailure();
+        failure.record(
+                "OMX.amlogic.hevc.decoder.awesome", "android.media.MediaCodec.error_neg_12", null);
+        check(
+                "OMX.amlogic.hevc.decoder.awesome".equals(failure.name)
+                        && "android.media.MediaCodec.error_neg_12".equals(failure.code),
+                "Internal diagnostics keep the named failed decoder and the Android numeric code");
+        failure.record(
+                "https://example.invalid/stream?token=x",
+                "token=secret",
+                new IllegalStateException("private-source-url"));
+        check(
+                "unknown".equals(failure.name) && "invalid_state".equals(failure.code),
+                "Untrusted codes, decoder strings and exception messages stay out of diagnostics");
+        failure.clear();
+        check(
+                failure.name.isEmpty() && failure.code.isEmpty(),
+                "A new movie does not inherit a previous decoder failure");
+        MoviePlayer.DecoderStartupStall stall = new MoviePlayer.DecoderStartupStall();
+        check(
+                !stall.observe(0, true, false, 5000)
+                        && !stall.observe(100000, true, true, 5000)
+                        && !stall.observe(150000, true, false, 1500)
+                        && !stall.observe(200000, false, false, 5000),
+                "Network loading, insufficient data or invalid video output breaks the stall interval");
+        check(
+                !stall.observe(210000, true, false, 5000)
+                        && !stall.observe(224999, true, false, 5000)
+                        && stall.observe(225000, true, false, 5000)
+                        && !stall.observe(325000, true, false, 5000),
+                "15s of continuous buffered decoder stall exposes recovery actions once");
+        stall.reset();
+        check(
+                !stall.observe(400000, true, false, 5000)
+                        && stall.observe(415000, true, false, 5000),
+                "Each new preparation gets an independent decoder stall window");
+        check(
+                PlaybackController.useAutomaticDecoderFallback(0, true)
+                        && !PlaybackController.useAutomaticDecoderFallback(0, false)
+                        && !PlaybackController.useAutomaticDecoderFallback(1, true)
+                        && !PlaybackController.useAutomaticDecoderFallback(2, true),
+                "Explicit decoder settings override an earlier automatic retry on the same episode");
         testLegacyTvVideoOutput();
         testDolbyVisionProfile5Protection();
         testDolbyVisionBaseLayerAndColorInfoNormalization();
@@ -385,6 +427,28 @@ public final class TvPlaybackAndRatingsChecks {
     }
 
     private static void testBluRayContainerDetectionAndSystemFallback() {
+        check(
+                Cms.isDirectStreamUrl("https://example.invalid/video.ISO?token=1")
+                        && !Cms.isDirectStreamUrl("https://example.invalid/page?file=movie.iso")
+                        && WebResolver.isMedia("https://example.invalid/video.iso#start")
+                        && !WebResolver.isMedia(
+                                "https://example.invalid/player.php?filename=movie.iso")
+                        && LocalDriveScanner.isVideoFileName("电影.ISO")
+                        && MagnetStream.videoName("电影.ISO")
+                        && "application/octet-stream".equals(MagnetStream.mime("电影.ISO")),
+                "ISO-suffixed media reaches the player from direct, web, disk and magnet sources");
+        int badManifest =
+                androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED;
+        check(
+                MoviePlayer.retryUnverifiedManifest(true, false, badManifest)
+                        && !MoviePlayer.retryUnverifiedManifest(true, true, badManifest)
+                        && !MoviePlayer.retryUnverifiedManifest(false, false, badManifest)
+                        && !MoviePlayer.retryUnverifiedManifest(
+                                true,
+                                false,
+                                androidx.media3.common.PlaybackException
+                                        .ERROR_CODE_IO_BAD_HTTP_STATUS),
+                "an inconclusive ISO probe retries invalid manifest hints without masking HTTP errors");
         check(
                 MoviePlayer.isSystemPlayerUnsupportedContainer(
                                 "http://127.0.0.1:9978/proxy?do=quark&name=movie.iso",

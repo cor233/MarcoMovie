@@ -1991,13 +1991,6 @@ final class MobileIosSettings {
         parent.addView(box, lp);
     }
 
-    private static int matchPresetOrCustom(int[] presets, int val) {
-        for (int i = 0; i < presets.length; i++) {
-            if (presets[i] == val) return i;
-        }
-        return presets.length;
-    }
-
     private static int getStatusBarHeight(MainActivity a) {
         int resId = a.getResources().getIdentifier("status_bar_height", "dimen", "android");
         return resId > 0 ? a.getResources().getDimensionPixelSize(resId) : a.dp(24);

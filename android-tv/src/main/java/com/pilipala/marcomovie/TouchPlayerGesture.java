@@ -297,6 +297,7 @@ final class TouchPlayerGesture implements View.OnTouchListener {
                 if (a.playbackControls != null) {
                     a.playbackControls.touchSeeking = true;
                     a.playbackControls.timeline.setProgress(targetSeekMs);
+                    a.playbackControls.updateTouchSeekPreview(targetSeekMs, durationMs);
                 }
                 if (!a.controlsVisible) {
                     PlaybackController.showControls(a, true, true);
@@ -327,6 +328,7 @@ final class TouchPlayerGesture implements View.OnTouchListener {
             @Override
             public void onSeekCommit() {
                 if (a.playbackControls != null) {
+                    if (a.playbackControls.touchSeeking) a.playbackControls.cancelSeekPreview();
                     a.playbackControls.touchSeeking = false;
                 }
                 if (a.player != null && a.prepared && durationMs > 0) {
@@ -357,6 +359,7 @@ final class TouchPlayerGesture implements View.OnTouchListener {
             public void onSeekCancel() {
                 if (a.touchPlayerGesture == TouchPlayerGesture.this) {
                     if (a.playbackControls != null) {
+                        if (a.playbackControls.touchSeeking) a.playbackControls.cancelSeekPreview();
                         a.playbackControls.touchSeeking = false;
                         if (a.player != null && a.prepared) {
                             a.playbackControls.onDanmuSeekSettled(a.player.getCurrentPosition());

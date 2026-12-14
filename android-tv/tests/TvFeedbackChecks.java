@@ -118,6 +118,25 @@ public final class TvFeedbackChecks {
         check(
                 eq(MediaContentProbe.classify(ebml, 4, "audio/mpeg"), "video/x-matroska"),
                 "Matroska magic wins misleading MIME");
+        check(
+                MediaContentProbe.needsSignature("/proxy", "第1集", "影片.IsO", null)
+                        && MediaContentProbe.needsSignature("/file/hash", "EP01.ISO ", "", "hls")
+                        && MediaContentProbe.needsSignature(
+                                "/file/hash", "第1集", "", "application/x-iso9660-image")
+                        && !MediaContentProbe.needsSignature(
+                                "/proxy", "Episode ISO", "film.mkv", "video/x-matroska"),
+                "extensionless proxy URLs use the original file name or ISO MIME to select a probe");
+        byte[] manifest = "#EXTM3U\n#EXT-X-ENDLIST\n".getBytes(StandardCharsets.UTF_8);
+        check(
+                eq(
+                        MediaContentProbe.probeFile(new java.io.ByteArrayInputStream(manifest)),
+                        MediaContentProbe.HLS),
+                "local HLS with ISO suffix selects the HLS parser");
+        java.io.ByteArrayInputStream disc = new java.io.ByteArrayInputStream(new byte[4096]);
+        check(
+                MediaContentProbe.probeFile(disc) == null
+                        && disc.available() == 4096 - MediaContentProbe.MAX_BYTES,
+                "unknown local disc data is bounded and retains native extraction");
         network();
         System.out.println("TOTAL " + count);
     }

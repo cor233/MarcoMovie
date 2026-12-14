@@ -69,6 +69,11 @@ final class SeekGesture {
 
     void advance(long now) {
         if (!active || now <= updated) return;
+        target = positionAt(now);
+        updated = now;
+    }
+
+    private int positionAt(long now) {
         long elapsed = Math.max(0, now - started - HOLD_DELAY_MS);
         double ramp = Math.min(elapsed, RAMP_MS);
         // Integrate a linear speed ramp from the initial preview position. Absolute
@@ -78,8 +83,18 @@ final class SeekGesture {
                         + ACCELERATION * ramp * ramp / 2000.0
                         + MAX_SPEED * (double) Math.max(0, elapsed - RAMP_MS);
         long delta = Math.min(duration, Math.round(distance));
-        target = bound((long) initialTarget + direction * delta);
-        updated = now;
+        return bound((long) initialTarget + direction * delta);
+    }
+
+    /** Sample where the remote cursor will be when a read of the measured duration completes. */
+    int frameReadPosition(long now, long readMs) {
+        if (!accelerated(now)) return target;
+        return positionAt(now + Math.max(0L, Math.min(3000L, readMs)));
+    }
+
+    /** Only a moving remote cursor may briefly use a nearby, individually timestamped sample. */
+    boolean nearFrame(int sampleMs, long now) {
+        return accelerated(now) && Math.abs((long) target - sampleMs) <= TAP_MS;
     }
 
     boolean accelerated(long now) {

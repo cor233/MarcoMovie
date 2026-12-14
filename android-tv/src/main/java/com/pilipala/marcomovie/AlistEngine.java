@@ -77,7 +77,12 @@ final class AlistEngine implements SourceEngine {
                             ? id.trim()
                             : generateMountId(this.baseUrl, this.rootPath);
             String cleanName = name == null ? "" : name.trim();
-            this.name = cleanName.isEmpty() ? defaultNameForUrl(this.baseUrl) : cleanName;
+            this.name =
+                    !cleanName.isEmpty()
+                            ? cleanName
+                            : ("/".equals(this.rootPath)
+                                    ? defaultNameForUrl(this.baseUrl)
+                                    : fileName(this.rootPath));
             this.username = username == null ? "" : username.trim();
             this.password = password == null ? "" : password;
             this.token = token == null ? "" : token.trim();
@@ -244,6 +249,17 @@ final class AlistEngine implements SourceEngine {
         String p = normalizePath(path);
         int slash = p.lastIndexOf('/');
         return slash >= 0 && slash + 1 < p.length() ? p.substring(slash + 1) : p;
+    }
+
+    private static String listingName(JSONObject item, String parent, boolean directory) {
+        String name = Cms.optSafeString(item, "name");
+        if (directory && (name.trim().isEmpty() || "文件夹".equals(name))) {
+            String path = normalizePath(Cms.optSafeString(item, "path"));
+            if (!"/".equals(path) && parentPath(path).equals(normalizePath(parent))) {
+                return fileName(path);
+            }
+        }
+        return name;
     }
 
     static String stripExtension(String name) {
@@ -528,9 +544,9 @@ final class AlistEngine implements SourceEngine {
                         for (int i = 0; i < content.length(); i++) {
                             JSONObject o = content.optJSONObject(i);
                             if (o == null) continue;
-                            String name = Cms.optSafeString(o, "name");
-                            if (name.isEmpty()) continue;
                             boolean isDir = o.optBoolean("is_dir", false);
+                            String name = listingName(o, norm, isDir);
+                            if (name.isEmpty()) continue;
                             long size = o.optLong("size", 0L);
                             String thumb = Cms.optSafeString(o, "thumb");
                             String sign = Cms.optSafeString(o, "sign");
@@ -600,9 +616,9 @@ final class AlistEngine implements SourceEngine {
                         for (int i = 0; i < content.length(); i++) {
                             JSONObject o = content.optJSONObject(i);
                             if (o == null) continue;
-                            String name = Cms.optSafeString(o, "name");
                             String parent = Cms.optSafeString(o, "parent", config.rootPath);
                             boolean isDir = o.optBoolean("is_dir", false);
+                            String name = listingName(o, parent, isDir);
                             if (name.isEmpty()) continue;
                             if (!isDir && !isVideoFile(name)) continue;
                             items.add(
@@ -688,8 +704,11 @@ final class AlistEngine implements SourceEngine {
     public String home() throws Exception {
         ListResult res = client.listDirectory(client.config.rootPath, 1, 100);
         JSONArray classes = new JSONArray();
+        String rootPath = client.config.rootPath;
         classes.put(
-                new JSONObject().put("type_id", client.config.rootPath).put("type_name", "根目录"));
+                new JSONObject()
+                        .put("type_id", rootPath)
+                        .put("type_name", "/".equals(rootPath) ? "根目录" : fileName(rootPath)));
         List<FsItem> dirs = new ArrayList<>();
         for (FsItem item : res.items) {
             if (item.isDir) dirs.add(item);
@@ -820,6 +839,7 @@ final class AlistEngine implements SourceEngine {
         JSONObject out = new JSONObject();
         out.put("parse", 0);
         out.put("url", directUrl);
+        out.put("fileName", item.name);
         out.put("header", headers);
 
         // Attach matching sibling external subtitles (.srt / .ass / .vtt) automatically
@@ -872,7 +892,6 @@ final class AlistEngine implements SourceEngine {
                             .put("vod_id", dir.path)
                             .put("vod_name", dir.name)
                             .put("vod_pic", dir.thumb)
-                            .put("vod_remarks", "文件夹")
                             .put("vod_tag", "folder"));
         }
         for (FsItem vid : videos) {

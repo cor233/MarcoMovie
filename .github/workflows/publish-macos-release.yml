@@ -1,0 +1,248 @@
+name: Publish Independent macOS Desktop Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Verified CI run ID containing the MarcoMovie-macOS-App artifact
+        required: true
+        type: string
+      version:
+        description: Release versionName matching macos/edition-versions.json (e.g. 0.7.4)
+        required: true
+        type: string
+      expected_build:
+        description: Release buildNumber matching macos/edition-versions.json (e.g. 80)
+        required: true
+        type: string
+      target_commit:
+        description: Full 40-char SHA on main for release tag & source archive
+        required: true
+        type: string
+      build_commit:
+        description: Full 40-char CI build SHA verified to have zero macos/ diff vs target_commit
+        required: true
+        type: string
+      prerelease:
+        description: Mark GitHub Release as prerelease
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: Create GitHub Release as draft (do not publish yet)
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: publish-macos-release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  publish-macos-release:
+    name: Verify CI Artifacts & Publish Independent macOS Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_commit }}
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate inputs, commit ancestry, macos/ byte parity & offline guardrails
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+          VERSION: ${{ inputs.version }}
+          EXPECTED_BUILD: ${{ inputs.expected_build }}
+          TARGET_COMMIT: ${{ inputs.target_commit }}
+          BUILD_COMMIT: ${{ inputs.build_commit }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+
+          run_id = os.environ["RUN_ID"]
+          version = os.environ["VERSION"]
+          expected_build = os.environ["EXPECTED_BUILD"]
+          target_commit = os.environ["TARGET_COMMIT"]
+          build_commit = os.environ["BUILD_COMMIT"]
+
+          assert re.fullmatch(r"\d+", run_id), f"Invalid run_id: {run_id}"
+          assert re.fullmatch(r"\d+\.\d+\.\d+", version), f"Invalid version: {version}"
+          assert re.fullmatch(r"\d+", expected_build), f"Invalid expected_build: {expected_build}"
+          assert re.fullmatch(r"[0-9a-f]{40}", target_commit), f"Invalid target_commit: {target_commit}"
+          assert re.fullmatch(r"[0-9a-f]{40}", build_commit), f"Invalid build_commit: {build_commit}"
+
+          # Ensure target_commit is reachable from origin/main
+          subprocess.run(["git", "fetch", "origin", "main", "--quiet"], check=True)
+          subprocess.run(["git", "merge-base", "--is-ancestor", target_commit, "origin/main"], check=True)
+
+          # Ensure macos/ tree at target_commit is 100% byte-identical to CI build_commit
+          diff_out = subprocess.check_output(
+              ["git", "diff", "--name-only", build_commit, target_commit, "--", "macos/"],
+              text=True,
+          ).strip()
+          assert diff_out == "", f"macos/ differs between {build_commit} and {target_commit}:\n{diff_out}"
+
+          # Verify edition-versions.json matches inputs
+          ver_meta = json.loads(Path("macos/edition-versions.json").read_text(encoding="utf-8"))["macos"]
+          assert str(ver_meta["versionName"]) == version, f"edition-versions version mismatch: {ver_meta}"
+          assert str(ver_meta["buildNumber"]) == expected_build, f"edition-versions build mismatch: {ver_meta}"
+
+          notes_path = Path(f"docs/releases/macos-v{version}.md")
+          assert notes_path.is_file(), f"Missing release notes file: {notes_path}"
+          print(f"OK inputs & parity: macos-v{version} (build {expected_build}) | target={target_commit[:8]} | build={build_commit[:8]}")
+          PY
+          python3 scripts/check_public_content.py
+          python3 scripts/sync_readme_versions.py --check
+          python3 scripts/test_readme_sync.py
+
+      - name: Download CI-verified macOS App artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          rm -rf staging
+          mkdir -p staging/raw staging/assets
+          gh run download "$RUN_ID" \
+            -R "${{ github.repository }}" \
+            -n MarcoMovie-macOS-App \
+            -D staging/raw
+          ls -la staging/raw
+
+      - name: Verify macOS ZIPs, generate source.zip, SHA-256 & release-notes.md
+        env:
+          VERSION: ${{ inputs.version }}
+          EXPECTED_BUILD: ${{ inputs.expected_build }}
+          TARGET_COMMIT: ${{ inputs.target_commit }}
+        run: |
+          set -euo pipefail
+          SRC_ZIP="staging/assets/MarcoMovie-macos-v${VERSION}-source.zip"
+          git archive --format=zip --prefix="MarcoMovie-macos-v${VERSION}/" "$TARGET_COMMIT" -o "$SRC_ZIP"
+          python3 - <<'PY'
+          import hashlib, os, plistlib, shutil, zipfile
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          expected_build = os.environ["EXPECTED_BUILD"]
+
+          raw = Path("staging/raw")
+          assets = Path("staging/assets")
+
+          desktop_name = f"MarcoMovie-{version}-macos-desktop.zip"
+          alias_name = f"MarcoMovie-{version}-macos.zip"
+          for fname in (desktop_name, f"{desktop_name}.sha256", alias_name, f"{alias_name}.sha256"):
+              src = raw / fname
+              if not src.is_file():
+                  src = raw / "MarcoMovie-macOS-App" / fname
+              assert src.is_file(), f"Missing CI artifact file: {fname}"
+              shutil.copy2(src, assets / fname)
+
+          desktop_zip = assets / desktop_name
+          alias_zip = assets / alias_name
+          src_zip = assets / f"MarcoMovie-macos-v{version}-source.zip"
+
+          assert desktop_zip.read_bytes() == alias_zip.read_bytes(), "Alias macOS ZIP is not byte-identical to desktop ZIP"
+
+          # Verify Info.plist inside the macOS .app ZIP
+          with zipfile.ZipFile(desktop_zip, "r") as zf:
+              plists = [n for n in zf.namelist() if n.endswith(".app/Contents/Info.plist")]
+              assert len(plists) == 1, f"Expected 1 app Info.plist, found {plists}"
+              plist_data = plistlib.loads(zf.read(plists[0]))
+              assert plist_data["CFBundleIdentifier"] == "com.example.marcoMovie"
+              assert plist_data["CFBundleShortVersionString"] == version
+              assert plist_data["CFBundleVersion"] == expected_build
+              assert plist_data.get("LSMinimumSystemVersion") == "14.0"
+
+          # Write source.zip .sha256
+          src_sha = hashlib.sha256(src_zip.read_bytes()).hexdigest()
+          (assets / f"{src_zip.name}.sha256").write_text(f"{src_sha}  {src_zip.name}\n", encoding="utf-8")
+
+          # Copy release-notes.md and verify desktop SHA-256 is documented in it
+          desktop_sha = hashlib.sha256(desktop_zip.read_bytes()).hexdigest()
+          notes_src = Path(f"docs/releases/macos-v{version}.md").read_text(encoding="utf-8")
+          assert desktop_sha in notes_src, f"Desktop ZIP SHA-256 {desktop_sha} missing from docs/releases/macos-v{version}.md"
+          (assets / "release-notes.md").write_text(notes_src, encoding="utf-8")
+
+          # Final verification of all 7 expected files & checksums
+          expected_files = sorted([
+              desktop_name,
+              f"{desktop_name}.sha256",
+              alias_name,
+              f"{alias_name}.sha256",
+              src_zip.name,
+              f"{src_zip.name}.sha256",
+              "release-notes.md",
+          ])
+          actual_files = sorted(p.name for p in assets.iterdir())
+          assert actual_files == expected_files, f"Asset set mismatch: {actual_files} != {expected_files}"
+
+          for fname in expected_files:
+              if fname.endswith(".sha256"):
+                  h, target = (assets / fname).read_text(encoding="utf-8").strip().split(None, 1)
+                  target = target.lstrip("*")
+                  assert hashlib.sha256((assets / target).read_bytes()).hexdigest() == h
+                  print(f"VERIFIED: {target} ({(assets / target).stat().st_size} B) sha256={h}")
+          print("ALL 7 RELEASE ASSETS VERIFIED")
+          PY
+
+      - name: Publish independent GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+          TARGET_COMMIT: ${{ inputs.target_commit }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          TAG="macos-v${VERSION}"
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "ERROR: Release $TAG already exists; refusing to overwrite." >&2
+            exit 1
+          fi
+          EXTRA_FLAGS=()
+          if [ "$PRERELEASE" = "true" ]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
+          if [ "$DRAFT" = "true" ]; then
+            EXTRA_FLAGS+=(--draft)
+          fi
+          gh release create "$TAG" \
+            -R "${{ github.repository }}" \
+            --target "$TARGET_COMMIT" \
+            --title "Marco Movie macOS ${VERSION}" \
+            --notes-file staging/assets/release-notes.md \
+            --latest=false \
+            "${EXTRA_FLAGS[@]}" \
+            "staging/assets/MarcoMovie-${VERSION}-macos-desktop.zip" \
+            "staging/assets/MarcoMovie-${VERSION}-macos-desktop.zip.sha256" \
+            "staging/assets/MarcoMovie-${VERSION}-macos.zip" \
+            "staging/assets/MarcoMovie-${VERSION}-macos.zip.sha256" \
+            "staging/assets/MarcoMovie-macos-v${VERSION}-source.zip" \
+            "staging/assets/MarcoMovie-macos-v${VERSION}-source.zip.sha256" \
+            "staging/assets/release-notes.md"
+
+      - name: Verify published GitHub Release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="macos-v${VERSION}"
+          gh release view "$TAG" -R "${{ github.repository }}" \
+            --json tagName,name,isDraft,isPrerelease,url,assets \
+            --jq '{tagName, name, isDraft, isPrerelease, url, asset_count: (.assets | length), assets: [.assets[] | {name, size}]}'
+          COUNT=$(gh release view "$TAG" -R "${{ github.repository }}" --json assets --jq '.assets | length')
+          test "$COUNT" -eq 7
+          echo "PUBLISHED OK: $TAG with $COUNT verified assets"

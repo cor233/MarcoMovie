@@ -1,5 +1,6 @@
 // Copyright (C) 2026 Pilipala. SPDX-License-Identifier: GPL-3.0-only
 
+import CryptoKit
 import Foundation
 
 /// Shared file entry model returned by anonymous/authenticated cloud share listing
@@ -91,7 +92,12 @@ public final class QuarkDriveClient: @unchecked Sendable {
     public static let origin = "https://pan.quark.cn"
     public static let incompleteListingWarning = "目录返回不完整或总数不一致，已保留原网盘实际返回的视频，请稍后重试"
 
+    private static let mobileH5UserAgent =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
     private static let h5FallbackHost = "drive-h.quark.cn"
+    private static let rfc3986UnreservedAllowed = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
     private static let maxResponseBytes = 4 * 1024 * 1024
     private static let pageSize = 200
     private static let maxDirectories = 128
@@ -110,8 +116,156 @@ public final class QuarkDriveClient: @unchecked Sendable {
         "zip", "rar", "7z", "tar", "gz", "001", "z01",
     ]
 
+    private static let cacheTtlSeconds: TimeInterval = 600.0
+
+    private struct CachedShareFileToken {
+        let stoken: String
+        let shareFidToken: String
+        let pdirFid: String
+        let fileName: String
+        let subtitleUrls: [String]
+        let cachedAt: Date
+    }
+
+    private struct CachedValidatedSession {
+        let cookie: String
+        let memberType: String
+        let expiresAt: Date
+    }
+
+    private struct CachedTempDirFid {
+        let fid: String
+        let expiresAt: Date
+    }
+
     private let httpClient: ResilientHttpClient
     private let apiBaseUrl: String
+    private let resolveFlightLock = NSLock()
+    private var inFlightResolveTasks: [String: Task<ResolvedPlayback, Error>] = [:]
+    private var inFlightResolveTokens: [String: UUID] = [:]
+    private var inFlightCookieCallbacks: [String: [(String) -> Void]] = [:]
+    private let cacheLock = NSLock()
+    private var shareFileTokenCache: [String: CachedShareFileToken] = [:]
+    private var validatedSessionCache: [String: CachedValidatedSession] = [:]
+    private var tempDirFidCache: [String: CachedTempDirFid] = [:]
+
+    /// Clears all in-memory session, `0000temp`, and share-file token caches (useful for account switch or test isolation).
+    public func clearCaches() {
+        cacheLock.lock()
+        shareFileTokenCache.removeAll()
+        validatedSessionCache.removeAll()
+        tempDirFidCache.removeAll()
+        cacheLock.unlock()
+    }
+
+    private static func accountIdentityKey(for cookie: String) -> String {
+        let pairs = NetdiskSessionValidator.parseCookiePairs(cookie)
+        if let pus = pairs["__pus"], !pus.isEmpty {
+            return "pus:\(cookieFingerprint(pus))"
+        }
+        return "ck:\(cookieFingerprint(cookie))"
+    }
+
+    private func storeShareFileToken(
+        pwdId: String,
+        fid: String,
+        stoken: String,
+        shareFidToken: String,
+        pdirFid: String,
+        fileName: String,
+        subtitleUrls: [String] = []
+    ) {
+        guard !pwdId.isEmpty, !fid.isEmpty, !stoken.isEmpty, !shareFidToken.isEmpty else { return }
+        let key = "\(pwdId)|\(fid)"
+        let now = Date()
+        cacheLock.lock()
+        let preservedSubtitles: [String]
+        if subtitleUrls.isEmpty, let existing = shareFileTokenCache[key],
+           now.timeIntervalSince(existing.cachedAt) <= Self.cacheTtlSeconds
+        {
+            preservedSubtitles = existing.subtitleUrls
+        } else {
+            preservedSubtitles = subtitleUrls
+        }
+        shareFileTokenCache[key] = CachedShareFileToken(
+            stoken: stoken,
+            shareFidToken: shareFidToken,
+            pdirFid: pdirFid,
+            fileName: fileName,
+            subtitleUrls: preservedSubtitles,
+            cachedAt: now
+        )
+        cacheLock.unlock()
+    }
+
+    private func getCachedShareFileToken(pwdId: String, fid: String) -> CachedShareFileToken? {
+        guard !pwdId.isEmpty, !fid.isEmpty else { return nil }
+        let key = "\(pwdId)|\(fid)"
+        let now = Date()
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        guard let entry = shareFileTokenCache[key] else { return nil }
+        if now.timeIntervalSince(entry.cachedAt) > Self.cacheTtlSeconds {
+            shareFileTokenCache.removeValue(forKey: key)
+            return nil
+        }
+        return entry
+    }
+
+    private func invalidateShareFileToken(pwdId: String, fid: String) {
+        guard !pwdId.isEmpty, !fid.isEmpty else { return }
+        let key = "\(pwdId)|\(fid)"
+        cacheLock.lock()
+        shareFileTokenCache.removeValue(forKey: key)
+        cacheLock.unlock()
+    }
+
+    private func invalidateSessionCache(for cookie: String) {
+        let acctKey = Self.accountIdentityKey(for: cookie)
+        cacheLock.lock()
+        validatedSessionCache.removeValue(forKey: acctKey)
+        cacheLock.unlock()
+    }
+
+    private func updateSessionCacheCookie(_ rotatedCookie: String) {
+        let acctKey = Self.accountIdentityKey(for: rotatedCookie)
+        let now = Date()
+        cacheLock.lock()
+        if let existing = validatedSessionCache[acctKey], now < existing.expiresAt {
+            validatedSessionCache[acctKey] = CachedValidatedSession(
+                cookie: rotatedCookie,
+                memberType: existing.memberType,
+                expiresAt: existing.expiresAt
+            )
+        }
+        cacheLock.unlock()
+    }
+
+    private func invalidateTempDirCache(for cookie: String) {
+        let acctKey = Self.accountIdentityKey(for: cookie)
+        cacheLock.lock()
+        tempDirFidCache.removeValue(forKey: acctKey)
+        cacheLock.unlock()
+    }
+
+    /// Strict RFC 3986 query component percent-encoding.
+    /// Escapes `+` (`%2B`), `/` (`%2F`), `=` (`%3D`), `&` (`%26`), `?` (`%3F`), `#` (`%23`),
+    /// space (`%20`), and all non-ASCII UTF-8 bytes so Base64 tokens (such as Quark `stoken`)
+    /// are never corrupted by `URLComponents.queryItems`.
+    public static func rfc3986EncodeQueryComponent(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: Self.rfc3986UnreservedAllowed) ?? value
+    }
+
+    internal static func buildRfc3986EncodedQuery(_ pairs: [(String, String)]) -> String {
+        pairs.map { key, value in
+            "\(rfc3986EncodeQueryComponent(key))=\(rfc3986EncodeQueryComponent(value))"
+        }.joined(separator: "&")
+    }
+
+    private static func cookieFingerprint(_ cookie: String) -> String {
+        let digest = SHA256.hash(data: Data(cookie.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
 
     public init(
         httpClient: ResilientHttpClient = .shared,
@@ -136,6 +290,29 @@ public final class QuarkDriveClient: @unchecked Sendable {
         public let initialPdirFid: String
         public let fid: String
         public let normalizedShareUrl: String
+        public let stoken: String
+        public let shareFidToken: String
+        public let fileName: String
+
+        public init(
+            pwdId: String,
+            passcode: String,
+            initialPdirFid: String,
+            fid: String,
+            normalizedShareUrl: String,
+            stoken: String = "",
+            shareFidToken: String = "",
+            fileName: String = ""
+        ) {
+            self.pwdId = pwdId
+            self.passcode = passcode
+            self.initialPdirFid = initialPdirFid
+            self.fid = fid
+            self.normalizedShareUrl = normalizedShareUrl
+            self.stoken = stoken
+            self.shareFidToken = shareFidToken
+            self.fileName = fileName
+        }
     }
 
     public static func parseShareUrl(_ rawUrl: String) -> ParsedQuarkShare? {
@@ -206,9 +383,15 @@ public final class QuarkDriveClient: @unchecked Sendable {
                     let outerFid = qVal(["fid", "file_id"])
                     let outerPdir = qVal(["pdir_fid", "parent", "parent_fid", "folder_id"])
                     let outerPass = qVal(quarkPasscodeQueryKeys)
+                    let outerStoken = qVal(["stoken"])
+                    let outerFidToken = qVal(["fid_token", "share_fid_token"])
+                    let outerName = qVal(["name", "file_name", "filename"])
                     let effPass = outerPass.isEmpty ? base.passcode : outerPass
                     let effPdir = isValidIdentifier(outerPdir) ? outerPdir : base.initialPdirFid
                     let effFid = isValidIdentifier(outerFid) ? outerFid : base.fid
+                    let effStoken = outerStoken.isEmpty ? base.stoken : outerStoken
+                    let effFidToken = outerFidToken.isEmpty ? base.shareFidToken : outerFidToken
+                    let effName = outerName.isEmpty ? base.fileName : outerName
                     var canonical = "https://pan.quark.cn/s/\(base.pwdId)"
                     if !effPass.isEmpty { canonical += "?pwd=\(effPass)" }
                     return ParsedQuarkShare(
@@ -216,7 +399,10 @@ public final class QuarkDriveClient: @unchecked Sendable {
                         passcode: effPass,
                         initialPdirFid: effPdir,
                         fid: effFid,
-                        normalizedShareUrl: canonical
+                        normalizedShareUrl: canonical,
+                        stoken: effStoken,
+                        shareFidToken: effFidToken,
+                        fileName: effName
                     )
                 }
             }
@@ -264,6 +450,9 @@ public final class QuarkDriveClient: @unchecked Sendable {
             let outerFid = qVal(["fid", "file_id"])
             let outerPdir = qVal(["pdir_fid", "parent", "parent_fid", "folder_id"])
             let outerPasscode = qVal(quarkPasscodeQueryKeys)
+            let outerStoken = qVal(["stoken"])
+            let outerFidToken = qVal(["fid_token", "share_fid_token"])
+            let outerName = qVal(["name", "file_name", "filename"])
             let innerShare = qVal(["share", "url"])
 
             if !innerShare.isEmpty,
@@ -272,6 +461,9 @@ public final class QuarkDriveClient: @unchecked Sendable {
                 let effPasscode = outerPasscode.isEmpty ? base.passcode : outerPasscode
                 let effPdir = isValidIdentifier(outerPdir) ? outerPdir : base.initialPdirFid
                 let effFid = isValidIdentifier(outerFid) ? outerFid : base.fid
+                let effStoken = outerStoken.isEmpty ? base.stoken : outerStoken
+                let effFidToken = outerFidToken.isEmpty ? base.shareFidToken : outerFidToken
+                let effName = outerName.isEmpty ? base.fileName : outerName
                 var canonical = "https://pan.quark.cn/s/\(base.pwdId)"
                 if !effPasscode.isEmpty { canonical += "?pwd=\(effPasscode)" }
                 return ParsedQuarkShare(
@@ -279,7 +471,10 @@ public final class QuarkDriveClient: @unchecked Sendable {
                     passcode: effPasscode,
                     initialPdirFid: effPdir,
                     fid: effFid,
-                    normalizedShareUrl: canonical
+                    normalizedShareUrl: canonical,
+                    stoken: effStoken,
+                    shareFidToken: effFidToken,
+                    fileName: effName
                 )
             }
 
@@ -306,7 +501,10 @@ public final class QuarkDriveClient: @unchecked Sendable {
                 passcode: outerPasscode,
                 initialPdirFid: isValidIdentifier(outerPdir) ? outerPdir : "0",
                 fid: isValidIdentifier(outerFid) ? outerFid : "",
-                normalizedShareUrl: canonical
+                normalizedShareUrl: canonical,
+                stoken: outerStoken,
+                shareFidToken: outerFidToken,
+                fileName: outerName
             )
         }
 
@@ -368,13 +566,22 @@ public final class QuarkDriveClient: @unchecked Sendable {
             ? cleaned
             : CloudShareUrlNormalizer.attachPasscodeIfMissing(cleaned, context: "pwd=\(passcode)")
         let queryFid = q.first(where: { ["fid", "file_id"].contains($0.name.lowercased()) })?.value ?? ""
+        let queryStoken = q.first(where: { $0.name.lowercased() == "stoken" })?.value?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let queryFidToken = q.first(where: { ["fid_token", "share_fid_token"].contains($0.name.lowercased()) })?.value?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let queryName = q.first(where: { ["name", "file_name", "filename"].contains($0.name.lowercased()) })?.value?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         return ParsedQuarkShare(
             pwdId: pwdId,
             passcode: passcode,
             initialPdirFid: initialRoot,
             fid: isValidIdentifier(queryFid) ? queryFid : "",
-            normalizedShareUrl: finalNormalized
+            normalizedShareUrl: finalNormalized,
+            stoken: queryStoken,
+            shareFidToken: queryFidToken,
+            fileName: queryName
         )
     }
 
@@ -382,35 +589,53 @@ public final class QuarkDriveClient: @unchecked Sendable {
         pwdId: String,
         fid: String,
         pdirFid: String,
-        passcode: String
+        passcode: String,
+        stoken: String = "",
+        shareFidToken: String = "",
+        fileName: String = ""
     ) -> String {
         var comps = URLComponents()
         comps.scheme = "mmwogg"
         comps.host = "quark"
-        var items: [URLQueryItem] = [
-            URLQueryItem(name: "v", value: "1"),
-            URLQueryItem(name: "pwd_id", value: pwdId),
-            URLQueryItem(name: "fid", value: fid),
-            URLQueryItem(name: "pdir_fid", value: pdirFid),
+        var pairs: [(String, String)] = [
+            ("v", "1"),
+            ("pwd_id", pwdId),
+            ("fid", fid),
+            ("pdir_fid", pdirFid),
         ]
         if !passcode.isEmpty {
-            items.append(URLQueryItem(name: "passcode", value: passcode))
+            pairs.append(("passcode", passcode))
         }
-        comps.queryItems = items
-        return comps.string ?? "mmwogg://quark?v=1&pwd_id=\(pwdId)&fid=\(fid)&pdir_fid=\(pdirFid)"
+        if !stoken.isEmpty {
+            pairs.append(("stoken", stoken))
+        }
+        if !shareFidToken.isEmpty {
+            pairs.append(("fid_token", shareFidToken))
+        }
+        if !fileName.isEmpty {
+            pairs.append(("name", fileName))
+        }
+        pairs.sort { lhs, rhs in
+            if lhs.0 != rhs.0 { return lhs.0 < rhs.0 }
+            return lhs.1 < rhs.1
+        }
+        comps.percentEncodedQuery = Self.buildRfc3986EncodedQuery(pairs)
+        return comps.string ?? "mmwogg://quark?fid=\(Self.rfc3986EncodeQueryComponent(fid))&pdir_fid=\(Self.rfc3986EncodeQueryComponent(pdirFid))&pwd_id=\(Self.rfc3986EncodeQueryComponent(pwdId))&v=1"
     }
 
     // MARK: - 1. Public / Dual-Mode Share Listing
 
     private final class OptionalCookieBox: @unchecked Sendable {
         var value: String?
+        var preferH5Fallback: Bool = false
         init(_ value: String?) { self.value = value }
     }
 
     public func listShare(
         shareUrl: String,
         maxDepth: Int = 12,
-        cookieProvider: ((String) -> String?)? = nil
+        cookieProvider: ((String) -> String?)? = nil,
+        anonymousFirst: Bool = false
     ) async throws -> CloudShareListResult {
         guard let parsed = Self.parseShareUrl(shareUrl) else {
             throw MarcoError.invalidFormat("夸克分享地址格式无效")
@@ -425,7 +650,8 @@ public final class QuarkDriveClient: @unchecked Sendable {
         let stoken = try await fetchShareToken(
             pwdId: parsed.pwdId,
             passcode: parsed.passcode,
-            shareCookieBox: shareCookieBox
+            shareCookieBox: shareCookieBox,
+            anonymousFirst: anonymousFirst
         )
 
         var walkOut = try await walkShare(
@@ -436,7 +662,8 @@ public final class QuarkDriveClient: @unchecked Sendable {
             rootPdirFid: parsed.initialPdirFid,
             targetFid: nil,
             maxDepth: max(1, maxDepth),
-            shareCookieBox: shareCookieBox
+            shareCookieBox: shareCookieBox,
+            anonymousFirst: anonymousFirst
         )
 
         // If a sub-folder URL yielded zero videos, retry from share root "0"
@@ -449,7 +676,8 @@ public final class QuarkDriveClient: @unchecked Sendable {
                 rootPdirFid: "0",
                 targetFid: nil,
                 maxDepth: max(1, maxDepth),
-                shareCookieBox: shareCookieBox
+                shareCookieBox: shareCookieBox,
+                anonymousFirst: anonymousFirst
             )
         }
 
@@ -467,7 +695,7 @@ public final class QuarkDriveClient: @unchecked Sendable {
         if walkOut.incomplete {
             warnings.append(Self.incompleteListingWarning)
         }
-        return CloudShareListResult(
+        let result = CloudShareListResult(
             provider: "quark",
             normalizedShareUrl: parsed.normalizedShareUrl,
             shareTitle: walkOut.shareTitle,
@@ -475,6 +703,21 @@ public final class QuarkDriveClient: @unchecked Sendable {
             subtitles: walkOut.subtitles,
             warnings: warnings
         )
+        if !walkOut.subtitles.isEmpty {
+            let processed = CloudShareClient.postProcessListResult(result)
+            for item in processed.files where !item.subtitleUrls.isEmpty && !item.shareFidToken.isEmpty {
+                storeShareFileToken(
+                    pwdId: parsed.pwdId,
+                    fid: item.fid,
+                    stoken: stoken,
+                    shareFidToken: item.shareFidToken,
+                    pdirFid: item.parentDirId,
+                    fileName: item.fileName,
+                    subtitleUrls: item.subtitleUrls
+                )
+            }
+        }
+        return result
     }
 
     // MARK: - 2. Session Validation & Cookie Rotation
@@ -530,6 +773,15 @@ public final class QuarkDriveClient: @unchecked Sendable {
                 message: "请先在「设置 -> 4K 网盘账号」登录我的夸父（夸克网盘）"
             )
         }
+        let acctKey = Self.accountIdentityKey(for: cleanCookie)
+        let now = Date()
+        cacheLock.lock()
+        if let cached = validatedSessionCache[acctKey], now < cached.expiresAt {
+            cacheLock.unlock()
+            return (cached.cookie, cached.memberType)
+        }
+        cacheLock.unlock()
+
         let urlStr = "\(apiBaseUrl)/1/clouddrive/member?pr=ucpro&fr=pc&uc_param_str=&fetch_subscribe=true&_ch=home&fetch_identity=true"
         guard let url = URL(string: urlStr) else {
             throw MarcoError.invalidFormat("夸克会员验证地址无效")
@@ -543,18 +795,21 @@ public final class QuarkDriveClient: @unchecked Sendable {
 
         let (data, http, _) = try await httpClient.send(req, followRedirects: false)
         if http.statusCode == 401 {
+            invalidateSessionCache(for: cleanCookie)
             throw MarcoError.netdiskSessionExpired(driveKey: "quark", message: Self.quarkSessionExpiredMessage)
         }
         guard http.statusCode == 200 else {
             throw MarcoError.networkFailure("夸克账号验证失败（HTTP \(http.statusCode)）")
         }
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            invalidateSessionCache(for: cleanCookie)
             throw MarcoError.netdiskSessionExpired(driveKey: "quark", message: Self.quarkSessionExpiredMessage)
         }
         let rootStatus = Self.optInt(root["status"])
         let rootCode = Self.optInt(root["code"])
         let rootMsg = Self.str(root["message"]).isEmpty ? Self.str(root["msg"]) : Self.str(root["message"])
         if Self.isQuarkAuthExpiredPayload(code: rootCode, status: rootStatus, message: rootMsg) {
+            invalidateSessionCache(for: cleanCookie)
             throw MarcoError.netdiskSessionExpired(driveKey: "quark", message: Self.quarkSessionExpiredMessage)
         }
         guard rootStatus == 200,
@@ -562,10 +817,18 @@ public final class QuarkDriveClient: @unchecked Sendable {
               let dataObj = root["data"] as? [String: Any],
               (dataObj["member_type"] is String || dataObj["total_capacity"] is NSNumber)
         else {
+            invalidateSessionCache(for: cleanCookie)
             throw MarcoError.netdiskSessionExpired(driveKey: "quark", message: Self.quarkSessionExpiredMessage)
         }
         let rotatedCookie = Self.refreshCookieHeader(cleanCookie, from: http)
         let memberType = Self.str(dataObj["member_type"])
+        cacheLock.lock()
+        validatedSessionCache[acctKey] = CachedValidatedSession(
+            cookie: rotatedCookie,
+            memberType: memberType,
+            expiresAt: Date().addingTimeInterval(Self.cacheTtlSeconds)
+        )
+        cacheLock.unlock()
         return (rotatedCookie, memberType)
     }
 
@@ -725,6 +988,31 @@ public final class QuarkDriveClient: @unchecked Sendable {
         return variants
     }
 
+    private final class CallerCookieTracker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastCookie: String
+        private let callback: ((String) -> Void)?
+
+        init(initialCookie: String, callback: ((String) -> Void)?) {
+            self.lastCookie = initialCookie
+            self.callback = callback
+        }
+
+        func notifyIfChanged(_ newCookie: String) {
+            let trimmed = newCookie.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            lock.lock()
+            let changed = (trimmed != lastCookie)
+            if changed {
+                lastCookie = trimmed
+            }
+            lock.unlock()
+            if changed {
+                callback?(trimmed)
+            }
+        }
+    }
+
     public func resolvePlayback(
         shareUrl: String,
         fid: String,
@@ -742,14 +1030,348 @@ public final class QuarkDriveClient: @unchecked Sendable {
             )
         }
 
-        // Step 1: Validate session & absorb rotated __puus
+        let parsed = Self.parseShareUrl(shareUrl)
+        let shareKey = parsed?.pwdId
+            ?? parsed?.normalizedShareUrl
+            ?? shareUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectivePasscode = passcode.isEmpty ? (parsed?.passcode ?? "") : passcode
+        let effectiveFid = fid.isEmpty ? (parsed?.fid ?? "") : fid
+        let effectivePdir = (pdirFid.isEmpty || pdirFid == "0") ? (parsed?.initialPdirFid ?? "0") : pdirFid
+        let qualityKey = preferredQuality.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let flightKey = "\(shareKey)|\(effectiveFid)|\(effectivePdir)|\(effectivePasscode)|\(qualityKey)|\(Self.cookieFingerprint(initialCookie))"
+
+        let tracker = CallerCookieTracker(initialCookie: initialCookie, callback: onCookieRotated)
+
+        resolveFlightLock.lock()
+        if onCookieRotated != nil {
+            inFlightCookieCallbacks[flightKey, default: []].append { rotated in
+                tracker.notifyIfChanged(rotated)
+            }
+        }
+        let sharedTask: Task<ResolvedPlayback, Error>
+        if let existing = inFlightResolveTasks[flightKey] {
+            sharedTask = existing
+        } else {
+            let flightToken = UUID()
+            let created = Task<ResolvedPlayback, Error> {
+                defer {
+                    self.resolveFlightLock.lock()
+                    if self.inFlightResolveTokens[flightKey] == flightToken {
+                        self.inFlightResolveTasks.removeValue(forKey: flightKey)
+                        self.inFlightResolveTokens.removeValue(forKey: flightKey)
+                        self.inFlightCookieCallbacks.removeValue(forKey: flightKey)
+                    }
+                    self.resolveFlightLock.unlock()
+                }
+                return try await self.resolvePlaybackUncoalesced(
+                    shareUrl: shareUrl,
+                    fid: fid,
+                    pdirFid: pdirFid,
+                    passcode: passcode,
+                    initialCookie: initialCookie,
+                    preferredQuality: preferredQuality,
+                    onCookieRotated: { [weak self] rotated in
+                        guard let self = self else { return }
+                        self.resolveFlightLock.lock()
+                        let callbacks = self.inFlightCookieCallbacks[flightKey] ?? []
+                        self.resolveFlightLock.unlock()
+                        for cb in callbacks {
+                            cb(rotated)
+                        }
+                    }
+                )
+            }
+            inFlightResolveTasks[flightKey] = created
+            inFlightResolveTokens[flightKey] = flightToken
+            sharedTask = created
+        }
+        resolveFlightLock.unlock()
+
+        let result = try await sharedTask.value
+        if let finalCookie = result.headers["Cookie"], !finalCookie.isEmpty {
+            tracker.notifyIfChanged(finalCookie)
+        }
+        return result
+    }
+
+    /// Resolves a Quark companion subtitle file inside a share into a direct downloadable `ExternalSubtitleTrack`
+    /// reusing cached session, `0000temp`, and `stoken`/`share_fid_token` whenever available.
+    public func resolveSubtitleDownload(
+        shareUrl: String,
+        fid: String,
+        pdirFid: String = "0",
+        passcode: String = "",
+        stokenHint: String = "",
+        shareFidTokenHint: String = "",
+        fileNameHint: String = "",
+        cookie: String,
+        onCookieRotated: ((String) -> Void)? = nil
+    ) async throws -> ExternalSubtitleTrack? {
+        let initialCookie = NetdiskSessionValidator.extractCookieHeader(driveKey: "quark", credential: cookie)
+        guard NetdiskSessionValidator.isUsable(driveKey: "quark", credential: initialCookie) else {
+            throw MarcoError.netdiskAuthRequired(
+                driveKey: "quark",
+                message: "请先在「设置 -> 4K 网盘账号」登录我的夸父（夸克网盘）"
+            )
+        }
+        guard let parsed = Self.parseShareUrl(shareUrl) else {
+            return nil
+        }
+
         let validated = try await validateSession(cookie: initialCookie)
         let cookieBox = CookieBox(validated.cookie)
         if cookieBox.value != initialCookie {
             onCookieRotated?(cookieBox.value)
         }
 
-        // Step 2: Parse share descriptor & fetch fresh stoken + share_fid_token
+        let effectivePasscode = passcode.isEmpty ? parsed.passcode : passcode
+        var effectiveFid = fid.isEmpty ? parsed.fid : fid
+        var effectivePdir = (pdirFid.isEmpty || pdirFid == "0") ? parsed.initialPdirFid : pdirFid
+        let cached = effectiveFid.isEmpty ? nil : getCachedShareFileToken(pwdId: parsed.pwdId, fid: effectiveFid)
+        var effectiveStoken = !stokenHint.isEmpty ? stokenHint : (!parsed.stoken.isEmpty ? parsed.stoken : (cached?.stoken ?? ""))
+        var effectiveShareFidToken = !shareFidTokenHint.isEmpty ? shareFidTokenHint : (!parsed.shareFidToken.isEmpty ? parsed.shareFidToken : (cached?.shareFidToken ?? ""))
+        var effectiveFileName = !fileNameHint.isEmpty ? fileNameHint : (!parsed.fileName.isEmpty ? parsed.fileName : (cached?.fileName ?? ""))
+        if (effectivePdir.isEmpty || effectivePdir == "0"), let cp = cached?.pdirFid, !cp.isEmpty {
+            effectivePdir = cp
+        }
+
+        func fetchSubtitleEntryFromShare() async throws -> (stoken: String, entry: CloudShareFileEntry)? {
+            let shareCookieBox = OptionalCookieBox(cookieBox.value)
+            let freshStoken = try await fetchShareToken(
+                pwdId: parsed.pwdId,
+                passcode: effectivePasscode,
+                shareCookieBox: shareCookieBox,
+                anonymousFirst: true
+            )
+            var walk = try await walkShare(
+                pwdId: parsed.pwdId,
+                stoken: freshStoken,
+                passcode: effectivePasscode,
+                normalizedShareUrl: parsed.normalizedShareUrl,
+                rootPdirFid: effectivePdir,
+                targetFid: nil,
+                maxDepth: 12,
+                shareCookieBox: shareCookieBox,
+                anonymousFirst: true
+            )
+            if walk.subtitles.isEmpty && effectivePdir != "0" {
+                walk = try await walkShare(
+                    pwdId: parsed.pwdId,
+                    stoken: freshStoken,
+                    passcode: effectivePasscode,
+                    normalizedShareUrl: parsed.normalizedShareUrl,
+                    rootPdirFid: "0",
+                    targetFid: nil,
+                    maxDepth: 12,
+                    shareCookieBox: shareCookieBox,
+                    anonymousFirst: true
+                )
+            }
+            let matched: CloudShareFileEntry?
+            if !effectiveFid.isEmpty {
+                matched = walk.subtitles.first(where: { $0.fid == effectiveFid })
+            } else if !effectiveFileName.isEmpty {
+                let lowerHint = effectiveFileName.lowercased()
+                matched = walk.subtitles.first(where: { $0.fileName.lowercased() == lowerHint })
+                    ?? walk.subtitles.first(where: { $0.fileName.lowercased().contains(lowerHint) })
+                    ?? walk.subtitles.first
+            } else {
+                matched = walk.subtitles.first
+            }
+            guard let sub = matched, !sub.shareFidToken.isEmpty else { return nil }
+            return (freshStoken, sub)
+        }
+
+        var usedFastPath = false
+        if !effectiveFid.isEmpty && !effectiveStoken.isEmpty && !effectiveShareFidToken.isEmpty {
+            usedFastPath = true
+        } else {
+            guard let fetched = try await fetchSubtitleEntryFromShare() else { return nil }
+            effectiveStoken = fetched.stoken
+            effectiveFid = fetched.entry.fid
+            effectiveShareFidToken = fetched.entry.shareFidToken
+            effectivePdir = fetched.entry.parentDirId
+            if effectiveFileName.isEmpty { effectiveFileName = fetched.entry.fileName }
+        }
+
+        var (tempDirFid, tempDirFromCache) = try await ensureTempDirectoryWithCacheFlag(
+            cookieBox: cookieBox,
+            onCookieRotated: onCookieRotated
+        )
+
+        var ownedFid: String?
+        do {
+            let outcome = try await saveWithQuotaRecovery(
+                shareFid: effectiveFid,
+                shareFidToken: effectiveShareFidToken,
+                toPdirFid: tempDirFid,
+                pwdId: parsed.pwdId,
+                stoken: effectiveStoken,
+                pdirFid: effectivePdir,
+                cookieBox: cookieBox,
+                onCookieRotated: onCookieRotated
+            )
+            ownedFid = outcome.ownedFid
+        } catch {
+            if Self.isFatalAuthOrCancellation(error) { throw error }
+            if usedFastPath {
+                invalidateShareFileToken(pwdId: parsed.pwdId, fid: effectiveFid)
+                if tempDirFromCache { invalidateTempDirCache(for: cookieBox.value) }
+                guard let refreshed = try await fetchSubtitleEntryFromShare() else { return nil }
+                effectiveStoken = refreshed.stoken
+                effectiveFid = refreshed.entry.fid
+                effectiveShareFidToken = refreshed.entry.shareFidToken
+                effectivePdir = refreshed.entry.parentDirId
+                if effectiveFileName.isEmpty { effectiveFileName = refreshed.entry.fileName }
+                let ensured = try await ensureTempDirectoryWithCacheFlag(cookieBox: cookieBox, onCookieRotated: onCookieRotated)
+                tempDirFid = ensured.fid
+                tempDirFromCache = ensured.fromCache
+                let outcome = try await saveWithQuotaRecovery(
+                    shareFid: effectiveFid,
+                    shareFidToken: effectiveShareFidToken,
+                    toPdirFid: tempDirFid,
+                    pwdId: parsed.pwdId,
+                    stoken: effectiveStoken,
+                    pdirFid: effectivePdir,
+                    cookieBox: cookieBox,
+                    onCookieRotated: onCookieRotated
+                )
+                ownedFid = outcome.ownedFid
+            } else if tempDirFromCache {
+                invalidateTempDirCache(for: cookieBox.value)
+                let ensured = try await ensureTempDirectoryWithCacheFlag(cookieBox: cookieBox, onCookieRotated: onCookieRotated)
+                tempDirFid = ensured.fid
+                let outcome = try await saveWithQuotaRecovery(
+                    shareFid: effectiveFid,
+                    shareFidToken: effectiveShareFidToken,
+                    toPdirFid: tempDirFid,
+                    pwdId: parsed.pwdId,
+                    stoken: effectiveStoken,
+                    pdirFid: effectivePdir,
+                    cookieBox: cookieBox,
+                    onCookieRotated: onCookieRotated
+                )
+                ownedFid = outcome.ownedFid
+            } else {
+                throw error
+            }
+        }
+
+        guard let savedFid = ownedFid, !savedFid.isEmpty else { return nil }
+        let dlPayload = try await authedRequest(
+            path: "/1/clouddrive/file/download",
+            body: ["fids": [savedFid]],
+            cookieBox: cookieBox,
+            onCookieRotated: onCookieRotated
+        )
+        var downloadUrl: URL?
+        if let files = dlPayload["data"] as? [[String: Any]] {
+            for item in files {
+                let itemFid = Self.str(item["fid"])
+                if !itemFid.isEmpty && itemFid != savedFid { continue }
+                if let candidate = Self.validMediaUrl(Self.str(item["download_url"])) {
+                    downloadUrl = candidate
+                    break
+                }
+            }
+        }
+        guard let finalUrl = downloadUrl else { return nil }
+
+        let mediaHeaders: [String: String] = [
+            "Cookie": cookieBox.value,
+            "User-Agent": Self.electronUserAgent,
+            "Referer": Self.referer,
+            "Origin": Self.origin,
+        ]
+        return CloudShareClient.makeExternalSubtitleTrack(
+            url: finalUrl,
+            fileName: effectiveFileName,
+            titleHint: fileNameHint.isEmpty ? nil : fileNameHint,
+            headers: mediaHeaders
+        )
+    }
+
+    private func saveWithQuotaRecovery(
+        shareFid: String,
+        shareFidToken: String,
+        toPdirFid: String,
+        pwdId: String,
+        stoken: String,
+        pdirFid: String,
+        cookieBox: CookieBox,
+        onCookieRotated: ((String) -> Void)?
+    ) async throws -> (ownedFid: String?, quotaError: Error?) {
+        do {
+            let saved = try await saveSingleFileToTemp(
+                shareFid: shareFid,
+                shareFidToken: shareFidToken,
+                toPdirFid: toPdirFid,
+                pwdId: pwdId,
+                stoken: stoken,
+                pdirFid: pdirFid,
+                cookieBox: cookieBox,
+                onCookieRotated: onCookieRotated
+            )
+            return (saved, nil)
+        } catch {
+            if Self.isFatalAuthOrCancellation(error) { throw error }
+            if Self.isQuotaFullError(error) {
+                let deletedCount: Int
+                do {
+                    deletedCount = try await cleanOldestTempFilesInternal(
+                        tempDirFid: toPdirFid,
+                        cookieBox: cookieBox,
+                        onCookieRotated: onCookieRotated
+                    )
+                } catch {
+                    if Self.isFatalAuthOrCancellation(error) { throw error }
+                    invalidateTempDirCache(for: cookieBox.value)
+                    deletedCount = 0
+                }
+                if deletedCount > 0 {
+                    do {
+                        let retried = try await saveSingleFileToTemp(
+                            shareFid: shareFid,
+                            shareFidToken: shareFidToken,
+                            toPdirFid: toPdirFid,
+                            pwdId: pwdId,
+                            stoken: stoken,
+                            pdirFid: pdirFid,
+                            cookieBox: cookieBox,
+                            onCookieRotated: onCookieRotated
+                        )
+                        return (retried, nil)
+                    } catch {
+                        if Self.isFatalAuthOrCancellation(error) { throw error }
+                        if Self.isQuotaFullError(error) {
+                            return (nil, error)
+                        }
+                        throw error
+                    }
+                }
+                return (nil, error)
+            }
+            throw error
+        }
+    }
+
+    private func resolvePlaybackUncoalesced(
+        shareUrl: String,
+        fid: String,
+        pdirFid: String,
+        passcode: String,
+        initialCookie: String,
+        preferredQuality: String,
+        onCookieRotated: ((String) -> Void)?
+    ) async throws -> ResolvedPlayback {
+        // Step 1: Validate session & absorb rotated __puus (cached 10 min per __pus)
+        let validated = try await validateSession(cookie: initialCookie)
+        let cookieBox = CookieBox(validated.cookie)
+        if cookieBox.value != initialCookie {
+            onCookieRotated?(cookieBox.value)
+        }
+
+        // Step 2: Parse share descriptor; reuse stoken + share_fid_token from URI or 10-min cache when present
         guard let parsed = Self.parseShareUrl(shareUrl) else {
             throw MarcoError.invalidFormat("夸克分享播放标识无效")
         }
@@ -757,62 +1379,114 @@ public final class QuarkDriveClient: @unchecked Sendable {
         let effectiveFid = fid.isEmpty ? parsed.fid : fid
         let effectivePdir = (pdirFid.isEmpty || pdirFid == "0") ? parsed.initialPdirFid : pdirFid
 
-        let shareCookieBox = OptionalCookieBox(cookieBox.value)
-        let stoken = try await fetchShareToken(
-            pwdId: parsed.pwdId,
-            passcode: effectivePasscode,
-            shareCookieBox: shareCookieBox
-        )
-        var walk = try await walkShare(
-            pwdId: parsed.pwdId,
-            stoken: stoken,
-            passcode: effectivePasscode,
-            normalizedShareUrl: parsed.normalizedShareUrl,
-            rootPdirFid: effectivePdir,
-            targetFid: effectiveFid.isEmpty ? nil : effectiveFid,
-            maxDepth: 12,
-            shareCookieBox: shareCookieBox
-        )
-        if walk.files.isEmpty && effectivePdir != "0" {
-            walk = try await walkShare(
+        func fetchFreshShareSelection() async throws -> (stoken: String, selected: CloudShareFileEntry) {
+            let shareCookieBox = OptionalCookieBox(cookieBox.value)
+            let freshStoken = try await fetchShareToken(
                 pwdId: parsed.pwdId,
-                stoken: stoken,
+                passcode: effectivePasscode,
+                shareCookieBox: shareCookieBox,
+                anonymousFirst: true
+            )
+            var walk = try await walkShare(
+                pwdId: parsed.pwdId,
+                stoken: freshStoken,
                 passcode: effectivePasscode,
                 normalizedShareUrl: parsed.normalizedShareUrl,
-                rootPdirFid: "0",
+                rootPdirFid: effectivePdir,
                 targetFid: effectiveFid.isEmpty ? nil : effectiveFid,
                 maxDepth: 12,
-                shareCookieBox: shareCookieBox
+                shareCookieBox: shareCookieBox,
+                anonymousFirst: true
             )
+            if walk.files.isEmpty && effectivePdir != "0" {
+                walk = try await walkShare(
+                    pwdId: parsed.pwdId,
+                    stoken: freshStoken,
+                    passcode: effectivePasscode,
+                    normalizedShareUrl: parsed.normalizedShareUrl,
+                    rootPdirFid: "0",
+                    targetFid: effectiveFid.isEmpty ? nil : effectiveFid,
+                    maxDepth: 12,
+                    shareCookieBox: shareCookieBox,
+                    anonymousFirst: true
+                )
+            }
+
+            let syntheticListing = CloudShareListResult(
+                provider: "quark",
+                normalizedShareUrl: parsed.normalizedShareUrl,
+                shareTitle: walk.shareTitle,
+                files: walk.files,
+                subtitles: walk.subtitles,
+                warnings: []
+            )
+            guard let picked = CloudShareClient.selectPlaybackFile(
+                from: syntheticListing,
+                preferredFid: effectiveFid,
+                rawUrl: shareUrl
+            ) else {
+                throw MarcoError.networkFailure("原夸克分享中已找不到此视频")
+            }
+            guard !picked.shareFidToken.isEmpty else {
+                throw MarcoError.invalidFormat("夸克未返回此分享文件的有效凭据")
+            }
+            storeShareFileToken(
+                pwdId: parsed.pwdId,
+                fid: picked.fid,
+                stoken: freshStoken,
+                shareFidToken: picked.shareFidToken,
+                pdirFid: picked.parentDirId,
+                fileName: picked.fileName,
+                subtitleUrls: picked.subtitleUrls
+            )
+            return (freshStoken, picked)
         }
 
-        let syntheticListing = CloudShareListResult(
-            provider: "quark",
-            normalizedShareUrl: parsed.normalizedShareUrl,
-            shareTitle: walk.shareTitle,
-            files: walk.files,
-            subtitles: walk.subtitles,
-            warnings: []
+        var stoken: String
+        var selected: CloudShareFileEntry
+        var usedFastPath = false
+        if !effectiveFid.isEmpty {
+            let cachedToken = getCachedShareFileToken(pwdId: parsed.pwdId, fid: effectiveFid)
+            let hintedStoken = !parsed.stoken.isEmpty ? parsed.stoken : (cachedToken?.stoken ?? "")
+            let hintedShareFidToken = !parsed.shareFidToken.isEmpty ? parsed.shareFidToken : (cachedToken?.shareFidToken ?? "")
+            if !hintedStoken.isEmpty && !hintedShareFidToken.isEmpty {
+                let hintedPdir = (effectivePdir != "0" && !effectivePdir.isEmpty) ? effectivePdir : (cachedToken?.pdirFid ?? "0")
+                let hintedName = !parsed.fileName.isEmpty ? parsed.fileName : (cachedToken?.fileName ?? "")
+                let hintedSubs = cachedToken?.subtitleUrls ?? []
+                stoken = hintedStoken
+                selected = CloudShareFileEntry(
+                    provider: "quark",
+                    fid: effectiveFid,
+                    fileName: hintedName,
+                    parentDirId: hintedPdir,
+                    shareFidToken: hintedShareFidToken,
+                    passcode: effectivePasscode,
+                    shareUrl: parsed.normalizedShareUrl,
+                    subtitleUrls: hintedSubs
+                )
+                usedFastPath = true
+            } else {
+                let fresh = try await fetchFreshShareSelection()
+                stoken = fresh.stoken
+                selected = fresh.selected
+            }
+        } else {
+            let fresh = try await fetchFreshShareSelection()
+            stoken = fresh.stoken
+            selected = fresh.selected
+        }
+
+        // Step 3: Ensure `0000temp` folder (cached 10 min; NEVER touch user files outside `0000temp`)
+        var (tempDirFid, tempDirFromCache) = try await ensureTempDirectoryWithCacheFlag(
+            cookieBox: cookieBox,
+            onCookieRotated: onCookieRotated
         )
-        guard let selected = CloudShareClient.selectPlaybackFile(
-            from: syntheticListing,
-            preferredFid: effectiveFid,
-            rawUrl: shareUrl
-        ) else {
-            throw MarcoError.networkFailure("原夸克分享中已找不到此视频")
-        }
-        guard !selected.shareFidToken.isEmpty else {
-            throw MarcoError.invalidFormat("夸克未返回此分享文件的有效凭据")
-        }
 
-        // Step 3: Ensure `0000temp` folder (NEVER touch user files outside `0000temp`)
-        let tempDirFid = try await ensureTempDirectory(cookieBox: cookieBox, onCookieRotated: onCookieRotated)
-
-        // Step 4: Save single file to `0000temp`; on quota-full, clean oldest `0000temp` files and retry ONCE
+        // Step 4: Save single file to `0000temp`; auto-recover quota-full or expired fast-path stoken/tempDir ONCE
         var ownedFid: String?
         var saveError: Error?
         do {
-            ownedFid = try await saveSingleFileToTemp(
+            let outcome = try await saveWithQuotaRecovery(
                 shareFid: selected.fid,
                 shareFidToken: selected.shareFidToken,
                 toPdirFid: tempDirFid,
@@ -822,43 +1496,55 @@ public final class QuarkDriveClient: @unchecked Sendable {
                 cookieBox: cookieBox,
                 onCookieRotated: onCookieRotated
             )
+            ownedFid = outcome.ownedFid
+            saveError = outcome.quotaError
         } catch {
             if Self.isFatalAuthOrCancellation(error) { throw error }
-            if Self.isQuotaFullError(error) {
-                let deletedCount: Int
-                do {
-                    deletedCount = try await cleanOldestTempFilesInternal(
-                        tempDirFid: tempDirFid,
-                        cookieBox: cookieBox,
-                        onCookieRotated: onCookieRotated
-                    )
-                } catch {
-                    if Self.isFatalAuthOrCancellation(error) { throw error }
-                    deletedCount = 0
+            if usedFastPath {
+                invalidateShareFileToken(pwdId: parsed.pwdId, fid: effectiveFid)
+                if tempDirFromCache {
+                    invalidateTempDirCache(for: cookieBox.value)
                 }
-                if deletedCount > 0 {
-                    do {
-                        ownedFid = try await saveSingleFileToTemp(
-                            shareFid: selected.fid,
-                            shareFidToken: selected.shareFidToken,
-                            toPdirFid: tempDirFid,
-                            pwdId: parsed.pwdId,
-                            stoken: stoken,
-                            pdirFid: selected.parentDirId,
-                            cookieBox: cookieBox,
-                            onCookieRotated: onCookieRotated
-                        )
-                    } catch {
-                        if Self.isFatalAuthOrCancellation(error) { throw error }
-                        if Self.isQuotaFullError(error) {
-                            saveError = error
-                        } else {
-                            throw error
-                        }
-                    }
-                } else {
-                    saveError = error
-                }
+                let fresh = try await fetchFreshShareSelection()
+                stoken = fresh.stoken
+                selected = fresh.selected
+                let ensured = try await ensureTempDirectoryWithCacheFlag(
+                    cookieBox: cookieBox,
+                    onCookieRotated: onCookieRotated
+                )
+                tempDirFid = ensured.fid
+                tempDirFromCache = ensured.fromCache
+                let outcome = try await saveWithQuotaRecovery(
+                    shareFid: selected.fid,
+                    shareFidToken: selected.shareFidToken,
+                    toPdirFid: tempDirFid,
+                    pwdId: parsed.pwdId,
+                    stoken: stoken,
+                    pdirFid: selected.parentDirId,
+                    cookieBox: cookieBox,
+                    onCookieRotated: onCookieRotated
+                )
+                ownedFid = outcome.ownedFid
+                saveError = outcome.quotaError
+            } else if tempDirFromCache {
+                invalidateTempDirCache(for: cookieBox.value)
+                let ensured = try await ensureTempDirectoryWithCacheFlag(
+                    cookieBox: cookieBox,
+                    onCookieRotated: onCookieRotated
+                )
+                tempDirFid = ensured.fid
+                let outcome = try await saveWithQuotaRecovery(
+                    shareFid: selected.fid,
+                    shareFidToken: selected.shareFidToken,
+                    toPdirFid: tempDirFid,
+                    pwdId: parsed.pwdId,
+                    stoken: stoken,
+                    pdirFid: selected.parentDirId,
+                    cookieBox: cookieBox,
+                    onCookieRotated: onCookieRotated
+                )
+                ownedFid = outcome.ownedFid
+                saveError = outcome.quotaError
             } else {
                 throw error
             }
@@ -1002,12 +1688,14 @@ public final class QuarkDriveClient: @unchecked Sendable {
     private func fetchShareToken(
         pwdId: String,
         passcode: String,
-        shareCookieBox: OptionalCookieBox? = nil
+        shareCookieBox: OptionalCookieBox? = nil,
+        anonymousFirst: Bool = false
     ) async throws -> String {
         let payload = try await sharePublicRequest(
             path: "/1/clouddrive/share/sharepage/token",
             body: ["pwd_id": pwdId, "passcode": passcode],
-            shareCookieBox: shareCookieBox
+            shareCookieBox: shareCookieBox,
+            anonymousFirst: anonymousFirst
         )
         let dataObj = (payload["data"] as? [String: Any]) ?? [:]
         let stoken = Self.str(dataObj["stoken"])
@@ -1034,7 +1722,8 @@ public final class QuarkDriveClient: @unchecked Sendable {
         rootPdirFid: String,
         targetFid: String?,
         maxDepth: Int,
-        shareCookieBox: OptionalCookieBox? = nil
+        shareCookieBox: OptionalCookieBox? = nil,
+        anonymousFirst: Bool = false
     ) async throws -> WalkOutcome {
         let state = WalkState()
         _ = try await walkShareDirectory(
@@ -1049,7 +1738,8 @@ public final class QuarkDriveClient: @unchecked Sendable {
             targetFid: targetFid,
             maxDepth: maxDepth,
             state: state,
-            shareCookieBox: shareCookieBox
+            shareCookieBox: shareCookieBox,
+            anonymousFirst: anonymousFirst
         )
         return WalkOutcome(
             files: state.files,
@@ -1073,7 +1763,8 @@ public final class QuarkDriveClient: @unchecked Sendable {
         targetFid: String?,
         maxDepth: Int,
         state: WalkState,
-        shareCookieBox: OptionalCookieBox? = nil
+        shareCookieBox: OptionalCookieBox? = nil,
+        anonymousFirst: Bool = false
     ) async throws -> Bool {
         try Task.checkCancellation()
         if state.visitedDirs.contains(parent) { return false }
@@ -1110,7 +1801,8 @@ public final class QuarkDriveClient: @unchecked Sendable {
                     "_fetch_total": "1",
                     "_sort": "file_type:asc,file_name:asc",
                 ],
-                shareCookieBox: shareCookieBox
+                shareCookieBox: shareCookieBox,
+                anonymousFirst: anonymousFirst
             )
             guard let dataObj = payload["data"] as? [String: Any],
                   let rows = dataObj["list"] as? [[String: Any]]
@@ -1169,11 +1861,22 @@ public final class QuarkDriveClient: @unchecked Sendable {
                         if state.files.count >= Self.maxFiles {
                             throw MarcoError.networkFailure("夸克分享视频超过读取限制，请打开较小的分享目录")
                         }
+                        storeShareFileToken(
+                            pwdId: pwdId,
+                            fid: fid,
+                            stoken: stoken,
+                            shareFidToken: shareFidToken,
+                            pdirFid: parent,
+                            fileName: fileName
+                        )
                         let playUri = Self.buildStablePlayUri(
                             pwdId: pwdId,
                             fid: fid,
                             pdirFid: parent,
-                            passcode: passcode
+                            passcode: passcode,
+                            stoken: stoken,
+                            shareFidToken: shareFidToken,
+                            fileName: fileName
                         )
                         state.files.append(CloudShareFileEntry(
                             provider: "quark",
@@ -1194,11 +1897,22 @@ public final class QuarkDriveClient: @unchecked Sendable {
                     }
                 } else if Self.subtitleExtensions.contains(ext) {
                     if state.seenFileIds.insert("sub:\(fid)").inserted {
+                        storeShareFileToken(
+                            pwdId: pwdId,
+                            fid: fid,
+                            stoken: stoken,
+                            shareFidToken: shareFidToken,
+                            pdirFid: parent,
+                            fileName: fileName
+                        )
                         let subUri = Self.buildStablePlayUri(
                             pwdId: pwdId,
                             fid: fid,
                             pdirFid: parent,
-                            passcode: passcode
+                            passcode: passcode,
+                            stoken: stoken,
+                            shareFidToken: shareFidToken,
+                            fileName: fileName
                         )
                         state.subtitles.append(CloudShareFileEntry(
                             provider: "quark",
@@ -1252,7 +1966,8 @@ public final class QuarkDriveClient: @unchecked Sendable {
                 targetFid: targetFid,
                 maxDepth: maxDepth,
                 state: state,
-                shareCookieBox: shareCookieBox
+                shareCookieBox: shareCookieBox,
+                anonymousFirst: anonymousFirst
             ) {
                 return true
             }
@@ -1264,6 +1979,42 @@ public final class QuarkDriveClient: @unchecked Sendable {
         cookieBox: CookieBox,
         onCookieRotated: ((String) -> Void)?
     ) async throws -> String {
+        let ensured = try await ensureTempDirectoryWithCacheFlag(
+            cookieBox: cookieBox,
+            onCookieRotated: onCookieRotated
+        )
+        return ensured.fid
+    }
+
+    private func ensureTempDirectoryWithCacheFlag(
+        cookieBox: CookieBox,
+        onCookieRotated: ((String) -> Void)?
+    ) async throws -> (fid: String, fromCache: Bool) {
+        let acctKey = Self.accountIdentityKey(for: cookieBox.value)
+        let now = Date()
+        cacheLock.lock()
+        let cached = tempDirFidCache[acctKey]
+        if let entry = cached, now < entry.expiresAt, Self.isValidIdentifier(entry.fid) {
+            cacheLock.unlock()
+            return (entry.fid, true)
+        }
+        if cached != nil {
+            tempDirFidCache.removeValue(forKey: acctKey)
+        }
+        cacheLock.unlock()
+
+        func cacheAndReturn(_ fid: String) -> (fid: String, fromCache: Bool) {
+            let finalKey = Self.accountIdentityKey(for: cookieBox.value)
+            let expiry = Date().addingTimeInterval(Self.cacheTtlSeconds)
+            cacheLock.lock()
+            tempDirFidCache[finalKey] = CachedTempDirFid(fid: fid, expiresAt: expiry)
+            if finalKey != acctKey {
+                tempDirFidCache[acctKey] = CachedTempDirFid(fid: fid, expiresAt: expiry)
+            }
+            cacheLock.unlock()
+            return (fid, false)
+        }
+
         for page in 1...100 {
             let rootList = try await authedRequest(
                 path: "/1/clouddrive/file/sort",
@@ -1288,7 +2039,7 @@ public final class QuarkDriveClient: @unchecked Sendable {
                 if isDir && Self.str(row["file_name"]) == "0000temp" {
                     let fid = Self.str(row["fid"])
                     if Self.isValidIdentifier(fid) {
-                        return fid
+                        return cacheAndReturn(fid)
                     }
                 }
             }
@@ -1314,7 +2065,7 @@ public final class QuarkDriveClient: @unchecked Sendable {
         guard Self.isValidIdentifier(newFid) else {
             throw MarcoError.networkFailure("创建夸克临时转存目录 0000temp 失败")
         }
-        return newFid
+        return cacheAndReturn(newFid)
     }
 
     private func saveSingleFileToTemp(
@@ -1391,35 +2142,47 @@ public final class QuarkDriveClient: @unchecked Sendable {
         path: String,
         query: [String: String] = [:],
         body: [String: Any]? = nil,
-        shareCookieBox: OptionalCookieBox? = nil
+        shareCookieBox: OptionalCookieBox? = nil,
+        anonymousFirst: Bool = false
     ) async throws -> [String: Any] {
         let primaryUrl = try buildApiUrl(path: path, query: query)
         let h5FallbackUrl = buildH5FallbackUrl(path: path, query: query)
         let bodyData = try body.map { try JSONSerialization.data(withJSONObject: $0) }
 
-        var useH5Fallback = false
+        var useH5Fallback = (shareCookieBox?.preferH5Fallback == true) && (h5FallbackUrl != nil)
         var didFailoverOrTransientRetry = false
         var didStripStaleCookie = false
+        var useCookieForAttempt = !anonymousFirst
+        var didTryAuthedAfterAnon = false
+        var attemptCount = 0
+        let maxAttempts = 5
 
-        while true {
+        while attemptCount < maxAttempts {
+            attemptCount += 1
             try Task.checkCancellation()
             let targetUrl = (useH5Fallback ? h5FallbackUrl : nil) ?? primaryUrl
-            var req = URLRequest(url: targetUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-            req.httpMethod = bodyData == nil ? "GET" : "POST"
-            req.setValue(NetdiskService.desktopChromeUA, forHTTPHeaderField: "User-Agent")
-            req.setValue(Self.origin, forHTTPHeaderField: "Origin")
-            req.setValue(Self.referer, forHTTPHeaderField: "Referer")
-            req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
-            if let bodyData = bodyData {
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = bodyData
-            }
             let sentCookie: String? = {
-                guard let raw = shareCookieBox?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                guard useCookieForAttempt,
+                      let raw = shareCookieBox?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !raw.isEmpty
                 else { return nil }
                 return raw
             }()
+            var req = URLRequest(url: targetUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+            req.httpMethod = bodyData == nil ? "GET" : "POST"
+            req.setValue(
+                useH5Fallback ? Self.mobileH5UserAgent : Self.electronUserAgent,
+                forHTTPHeaderField: "User-Agent"
+            )
+            if useH5Fallback || sentCookie != nil {
+                req.setValue(Self.origin, forHTTPHeaderField: "Origin")
+            }
+            req.setValue(Self.referer, forHTTPHeaderField: "Referer")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            if let bodyData = bodyData {
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = bodyData
+            }
             if let sentCookie = sentCookie {
                 req.setValue(sentCookie, forHTTPHeaderField: "Cookie")
             }
@@ -1437,6 +2200,7 @@ public final class QuarkDriveClient: @unchecked Sendable {
                     didFailoverOrTransientRetry = true
                     if h5FallbackUrl != nil {
                         useH5Fallback = true
+                        shareCookieBox?.preferH5Fallback = true
                     }
                     try await Task.sleep(nanoseconds: 250_000_000)
                     continue
@@ -1456,30 +2220,7 @@ public final class QuarkDriveClient: @unchecked Sendable {
                 return m.isEmpty ? Self.str(map["msg"]) : m
             }()
 
-            // Dual-mode stale-cookie recovery: strip stale Cookie and silently retry anonymously once
-            if sentCookie != nil,
-               !didStripStaleCookie,
-               (http.statusCode == 401 || Self.isQuarkAuthExpiredPayload(code: code, status: status, message: msg))
-            {
-                shareCookieBox?.value = nil
-                didStripStaleCookie = true
-                continue
-            }
-
-            // Host failover (`drive-pc.quark.cn` -> `drive-h.quark.cn`, `pr=ucpro&fr=h5`) on 403 / 429 / 5xx
-            if http.statusCode == 403 || http.statusCode == 429 || (500...599).contains(http.statusCode) {
-                if !didFailoverOrTransientRetry {
-                    didFailoverOrTransientRetry = true
-                    if h5FallbackUrl != nil {
-                        useH5Fallback = true
-                    }
-                    try await Task.sleep(nanoseconds: 250_000_000)
-                    continue
-                }
-                throw MarcoError.networkFailure("夸克接口临时限流或网络波动（HTTP \(http.statusCode)）")
-            }
-
-            // Genuine dead-share vs genuine passcode classification (never conflate transient/rate-limit!)
+            // Genuine dead-share vs genuine passcode classification (never mask dead links or wrong passcodes)
             if decoded != nil {
                 if (code != nil && [41006, 41010, 41011, 41012].contains(code!))
                     || status == 404
@@ -1491,6 +2232,74 @@ public final class QuarkDriveClient: @unchecked Sendable {
                     throw MarcoError.invalidFormat("原夸克分享需要提取码或提取码错误")
                 }
             }
+
+            let isAuthChallenge = http.statusCode == 401
+                || Self.isQuarkAuthExpiredPayload(code: code, status: status, message: msg)
+
+            // Anonymous-first escalation: retry with caller's cookie ONLY when anonymous query explicitly demands auth
+            if sentCookie == nil,
+               isAuthChallenge,
+               !didTryAuthedAfterAnon,
+               let availableCookie = shareCookieBox?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !availableCookie.isEmpty
+            {
+                didTryAuthedAfterAnon = true
+                useCookieForAttempt = true
+                continue
+            }
+
+            // Dual-mode stale-cookie recovery: strip stale Cookie and silently retry anonymously once
+            if sentCookie != nil,
+               !didStripStaleCookie,
+               isAuthChallenge
+            {
+                shareCookieBox?.value = nil
+                useCookieForAttempt = false
+                didStripStaleCookie = true
+                continue
+            }
+
+            // HTTP 400 recovery: strip any stale Cookie AND failover to drive-h.quark.cn (`fr=h5` + mobileH5UserAgent)
+            if http.statusCode == 400 {
+                let canStripCookie = sentCookie != nil && !didStripStaleCookie
+                let canFailoverH5 = !didFailoverOrTransientRetry
+                if canStripCookie || canFailoverH5 {
+                    if canStripCookie {
+                        shareCookieBox?.value = nil
+                        useCookieForAttempt = false
+                        didStripStaleCookie = true
+                    }
+                    if canFailoverH5 {
+                        didFailoverOrTransientRetry = true
+                        if h5FallbackUrl != nil {
+                            useH5Fallback = true
+                            shareCookieBox?.preferH5Fallback = true
+                        }
+                    }
+                    try await Task.sleep(nanoseconds: 250_000_000)
+                    continue
+                }
+                throw MarcoError.networkFailure("夸克接口临时限流或网络波动（HTTP 400）")
+            }
+
+            // Host failover (`drive-pc.quark.cn` -> `drive-h.quark.cn`, `pr=ucpro&fr=h5`) on 401(anon) / 403 / 429 / 5xx
+            if http.statusCode == 401
+                || http.statusCode == 403
+                || http.statusCode == 429
+                || (500...599).contains(http.statusCode)
+            {
+                if !didFailoverOrTransientRetry {
+                    didFailoverOrTransientRetry = true
+                    if h5FallbackUrl != nil {
+                        useH5Fallback = true
+                        shareCookieBox?.preferH5Fallback = true
+                    }
+                    try await Task.sleep(nanoseconds: 250_000_000)
+                    continue
+                }
+                throw MarcoError.networkFailure("夸克接口临时限流或网络波动（HTTP \(http.statusCode)）")
+            }
+
             if http.statusCode == 404 {
                 throw MarcoError.networkFailure("原夸克分享链接已取消或已失效")
             }
@@ -1505,6 +2314,7 @@ public final class QuarkDriveClient: @unchecked Sendable {
             }
             return map
         }
+        throw MarcoError.networkFailure("夸克接口临时限流或网络波动")
     }
 
     private func authedRequest(
@@ -1530,7 +2340,10 @@ public final class QuarkDriveClient: @unchecked Sendable {
             var req = URLRequest(url: targetUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
             req.httpMethod = bodyData == nil ? "GET" : "POST"
             req.setValue(cookieBox.value, forHTTPHeaderField: "Cookie")
-            req.setValue(Self.electronUserAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue(
+                useH5Fallback ? Self.mobileH5UserAgent : Self.electronUserAgent,
+                forHTTPHeaderField: "User-Agent"
+            )
             req.setValue(Self.origin, forHTTPHeaderField: "Origin")
             req.setValue(Self.referer, forHTTPHeaderField: "Referer")
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1560,18 +2373,12 @@ public final class QuarkDriveClient: @unchecked Sendable {
             }
 
             if (300...399).contains(http.statusCode) {
+                invalidateSessionCache(for: cookieBox.value)
                 throw MarcoError.netdiskSessionExpired(driveKey: "quark", message: Self.quarkSessionExpiredMessage)
             }
             if http.statusCode == 401 {
+                invalidateSessionCache(for: cookieBox.value)
                 throw MarcoError.netdiskSessionExpired(driveKey: "quark", message: Self.quarkSessionExpiredMessage)
-            }
-            if (http.statusCode == 429 || (500...599).contains(http.statusCode)) && !didTransientRetry {
-                didTransientRetry = true
-                if h5FallbackUrl != nil {
-                    useH5Fallback = true
-                }
-                try await Task.sleep(nanoseconds: 250_000_000)
-                continue
             }
 
             guard data.count <= Self.maxResponseBytes else {
@@ -1583,6 +2390,7 @@ public final class QuarkDriveClient: @unchecked Sendable {
                 let code = Self.optInt(map["code"])
                 let rawMsg = Self.str(map["message"]).isEmpty ? Self.str(map["msg"]) : Self.str(map["message"])
                 if Self.isQuarkAuthExpiredPayload(code: code, status: status, message: rawMsg) {
+                    invalidateSessionCache(for: cookieBox.value)
                     throw MarcoError.netdiskSessionExpired(driveKey: "quark", message: Self.quarkSessionExpiredMessage)
                 }
                 let lowerMsg = rawMsg.lowercased()
@@ -1593,6 +2401,21 @@ public final class QuarkDriveClient: @unchecked Sendable {
                     throw MarcoError.networkFailure("夸克网盘剩余空间不足，请清理网盘空间（如 0000temp 目录）后重试")
                 }
             }
+
+            if (http.statusCode == 400
+                || http.statusCode == 403
+                || http.statusCode == 429
+                || (500...599).contains(http.statusCode))
+                && !didTransientRetry
+            {
+                didTransientRetry = true
+                if h5FallbackUrl != nil {
+                    useH5Fallback = true
+                }
+                try await Task.sleep(nanoseconds: 250_000_000)
+                continue
+            }
+
             guard (200...299).contains(http.statusCode) else {
                 throw MarcoError.networkFailure("夸克暂时无法提供此文件（HTTP \(http.statusCode)）")
             }
@@ -1607,6 +2430,7 @@ public final class QuarkDriveClient: @unchecked Sendable {
             let rotated = Self.refreshCookieHeader(cookieBox.value, from: http)
             if rotated != cookieBox.value {
                 cookieBox.value = rotated
+                updateSessionCacheCookie(rotated)
                 onCookieRotated?(rotated)
             }
             return map
@@ -1621,7 +2445,8 @@ public final class QuarkDriveClient: @unchecked Sendable {
         merged["pr"] = "ucpro"
         merged["fr"] = "pc"
         merged["uc_param_str"] = ""
-        comps.queryItems = merged.keys.sorted().map { URLQueryItem(name: $0, value: merged[$0]) }
+        let sortedPairs = merged.keys.sorted().map { ($0, merged[$0] ?? "") }
+        comps.percentEncodedQuery = Self.buildRfc3986EncodedQuery(sortedPairs)
         guard let url = comps.url else {
             throw MarcoError.invalidFormat("无法构造夸克接口地址")
         }
@@ -1642,7 +2467,8 @@ public final class QuarkDriveClient: @unchecked Sendable {
         merged["pr"] = "ucpro"
         merged["fr"] = "h5"
         merged["uc_param_str"] = ""
-        comps.queryItems = merged.keys.sorted().map { URLQueryItem(name: $0, value: merged[$0]) }
+        let sortedPairs = merged.keys.sorted().map { ($0, merged[$0] ?? "") }
+        comps.percentEncodedQuery = Self.buildRfc3986EncodedQuery(sortedPairs)
         return comps.url
     }
 

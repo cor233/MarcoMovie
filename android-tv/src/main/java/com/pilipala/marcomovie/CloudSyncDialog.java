@@ -433,6 +433,9 @@ final class CloudSyncDialog {
                     AppLog.w("CloudSync", "identity active config failed", e);
                 }
             }
+            TvMultiSourceStore.State switches = a.multiSourceStore.ensureMigrated(library,
+                    a.config == null ? "" : a.config.raw, a.configOrigin,
+                    a.prefs.getString(Prefs.SELECTED_SITE, ""));
             String currentSelectedSite = a.prefs.getString(Prefs.SELECTED_SITE, "");
             for (ConfigLibrary.Entry entry : library.entries()) {
                 if (ConfigLibrary.isLocalFileOrigin(entry.origin)) {
@@ -444,9 +447,7 @@ final class CloudSyncDialog {
                             entry.id.equals(activeId) && !currentSelectedSite.isEmpty()
                                     ? currentSelectedSite
                                     : entry.selected;
-                    CloudSync.SubscriptionItem item =
-                            CloudSync.SubscriptionItem.create(
-                                    entry.name, entry.origin, raw, true, sel, entry.updated);
+                    CloudSync.SubscriptionItem item = subscriptionForSync(switches, entry, raw, sel);
                     if (item != null) out.add(item);
                 } catch (Exception e) {
                     AppLog.w("CloudSync", "collectPublicSubscriptions entry failed", e);
@@ -458,12 +459,22 @@ final class CloudSyncDialog {
         return out;
     }
 
+    private static CloudSync.SubscriptionItem subscriptionForSync(TvMultiSourceStore.State state,
+            ConfigLibrary.Entry entry, String raw, String selected) throws Exception {
+        TvMultiSourceStore.SubscriptionRecord record = state.findByLibraryEntryId(entry.id);
+        if (record == null && !entry.origin.isEmpty()) record = state.findByOrigin(entry.origin);
+        return CloudSync.SubscriptionItem.create(entry.name, entry.origin, raw,
+                record == null || record.enabled, selected,
+                record == null ? entry.updated : Math.max(entry.updated, record.lastUpdated));
+    }
+
     private static List<CloudSync.SubscriptionItem> collectPublicSubscriptionsFromDisk(
             File filesDir, SharedPreferences prefs) {
         List<CloudSync.SubscriptionItem> out = new ArrayList<>();
         if (filesDir == null || prefs == null) return out;
         try {
             ConfigLibrary library = new ConfigLibrary(filesDir);
+            TvMultiSourceStore.State switches = new TvMultiSourceStore(filesDir).readState();
             String currentSelectedSite = prefs.getString(Prefs.SELECTED_SITE, "");
             for (ConfigLibrary.Entry entry : library.entries()) {
                 if (ConfigLibrary.isLocalFileOrigin(entry.origin)) {
@@ -475,9 +486,7 @@ final class CloudSyncDialog {
                             (entry.selected == null || entry.selected.isEmpty())
                                     ? currentSelectedSite
                                     : entry.selected;
-                    CloudSync.SubscriptionItem item =
-                            CloudSync.SubscriptionItem.create(
-                                    entry.name, entry.origin, raw, true, sel, entry.updated);
+                    CloudSync.SubscriptionItem item = subscriptionForSync(switches, entry, raw, sel);
                     if (item != null) out.add(item);
                 } catch (Exception e) {
                     AppLog.w("CloudSync", "collectPublicSubscriptionsFromDisk entry failed", e);
@@ -489,226 +498,66 @@ final class CloudSyncDialog {
         return out;
     }
 
-    private static void persistMergedSubscriptionsToLibrary(
-            File filesDir, List<CloudSync.SubscriptionItem> mergedSubs, String tombstonesJson) {
-        if (filesDir == null || mergedSubs == null) return;
-        try {
-            ConfigLibrary library = new ConfigLibrary(filesDir);
-            CloudSync.Tombstones tombs = CloudSync.Tombstones.read(tombstonesJson);
-            Set<String> keepIds = new HashSet<>();
-            for (CloudSync.SubscriptionItem sub : mergedSubs) {
-                if (sub == null) continue;
-                String raw = sub.rawContent == null ? "" : sub.rawContent.trim();
-                String origin = sub.url == null ? "" : sub.url.trim();
+    private static void persistMergedSubscriptionsToLibrary(File filesDir,
+            List<CloudSync.SubscriptionItem> mergedSubs, String tombstonesJson) throws Exception {
+        storeMergedSubscriptions(null, filesDir, mergedSubs, tombstonesJson);
+    }
+
+    private static void storeMergedSubscriptions(MainActivity a, File filesDir,
+            List<CloudSync.SubscriptionItem> mergedSubs, String tombstonesJson) throws Exception {
+        ConfigLibrary library = new ConfigLibrary(filesDir);
+        TvMultiSourceStore store = new TvMultiSourceStore(filesDir);
+        CloudSync.Tombstones tombs = CloudSync.Tombstones.read(tombstonesJson);
+        Set<String> keepIds = new HashSet<>();
+        for (CloudSync.SubscriptionItem sub : mergedSubs) {
+            if (sub == null) continue;
+            try {
+                String raw = sub.rawContent;
+                String origin = sub.url;
+                if (raw.isEmpty() && a != null && Cms.isHttp(origin)) {
+                    raw = SourceController.fetchImport(a, origin);
+                    origin = SourceController.importOrigin(origin);
+                }
                 if (raw.isEmpty()) continue;
-                try {
-                    Cms.Config parsed = Cms.parseConfig(raw, origin);
-                    String name =
-                            sub.name == null
-                                            || sub.name.isEmpty()
-                                            || "我的订阅".equals(sub.name)
-                                            || "备份订阅".equals(sub.name)
-                                    ? SourceController.configName(parsed)
-                                    : sub.name;
-                    ConfigLibrary.Entry saved =
-                            library.remember(raw, origin, name, sub.selectedSiteKey, sub.updatedAt);
-                    keepIds.add(saved.id);
-                } catch (Exception e) {
-                    AppLog.w("CloudSync", "persistMergedSubscriptionsToLibrary item failed", e);
-                }
+                String id = ConfigLibrary.identity(origin, raw);
+                keepIds.add(id);
+                TvMultiSourceStore.SubscriptionRecord current = store.readState().findByLibraryEntryId(id);
+                if (current != null && current.lastUpdated > sub.updatedAt) continue;
+                Cms.Config parsed = Cms.parseConfig(raw, origin);
+                String name = sub.name.isEmpty() || "我的订阅".equals(sub.name) || "备份订阅".equals(sub.name)
+                        ? SourceController.configName(parsed) : sub.name;
+                ConfigLibrary.Entry saved = library.remember(raw, origin, name, sub.selectedSiteKey, sub.updatedAt);
+                store.applySyncedSubscription(saved, sub.enabled, sub.updatedAt);
+            } catch (Exception failure) {
+                AppLog.w("CloudSync", "Could not apply synced subscription", failure);
             }
-            for (ConfigLibrary.Entry existing : library.entries()) {
-                if (ConfigLibrary.isLocalFileOrigin(existing.origin)) {
-                    continue;
-                }
-                if (!keepIds.contains(existing.id)
-                        && tombs.get("sub:" + existing.id) >= existing.updated) {
-                    library.remove(existing.id);
-                }
+        }
+        for (ConfigLibrary.Entry existing : library.entries()) {
+            if (ConfigLibrary.isLocalFileOrigin(existing.origin) || keepIds.contains(existing.id)) continue;
+            TvMultiSourceStore.SubscriptionRecord record = store.readState().findByLibraryEntryId(existing.id);
+            long updated = record == null ? existing.updated : Math.max(record.lastUpdated, existing.updated);
+            if (tombs.get("sub:" + existing.id) >= updated) {
+                if (record == null) library.remove(existing.id);
+                else store.deleteSubscription(library, record.id);
             }
-        } catch (Exception e) {
-            AppLog.w("CloudSync", "persistMergedSubscriptionsToLibrary failed", e);
         }
     }
 
-    /**
-     * Persists merged subscriptions into {@link ConfigLibrary} (fetching remote HTTP configs if
-     * only a URL was present) and updates {@code a.config} on the UI thread when needed.
-     */
-    private static boolean applyMergedSubscriptions(
-            final MainActivity a,
-            List<CloudSync.SubscriptionItem> mergedSubs,
-            String tombstonesJson)
-            throws Exception {
-        if (a == null || a.privateMode || a.configStore == null || mergedSubs == null) {
-            return false;
-        }
-        ConfigLibrary library = new ConfigLibrary(a.configStore.directory);
-        CloudSync.Tombstones tombs = CloudSync.Tombstones.read(tombstonesJson);
-        Set<String> keepIds = new HashSet<>();
-        CloudSync.SubscriptionItem firstValid = null;
-        String firstValidRaw = null;
-
-        for (CloudSync.SubscriptionItem sub : mergedSubs) {
-            if (sub == null) continue;
-            String raw = sub.rawContent == null ? "" : sub.rawContent.trim();
-            String origin = sub.url == null ? "" : sub.url.trim();
-            if (raw.isEmpty() && Cms.isHttp(origin)) {
-                try {
-                    raw = SourceController.fetchImport(a, origin);
-                    origin = SourceController.importOrigin(origin);
-                } catch (Exception e) {
-                    AppLog.w("CloudSync", "fetchImport for merged subscription failed", e);
-                }
-            }
-            if (raw.isEmpty()) continue;
-            try {
-                Cms.Config parsed = Cms.parseConfig(raw, origin);
-                String name =
-                        sub.name == null
-                                        || sub.name.isEmpty()
-                                        || "我的订阅".equals(sub.name)
-                                        || "备份订阅".equals(sub.name)
-                                ? SourceController.configName(parsed)
-                                : sub.name;
-                ConfigLibrary.Entry saved =
-                        library.remember(raw, origin, name, sub.selectedSiteKey, sub.updatedAt);
-                keepIds.add(saved.id);
-                if (firstValid == null && sub.enabled) {
-                    firstValid = sub;
-                    firstValidRaw = raw;
-                }
-            } catch (Exception e) {
-                AppLog.w("CloudSync", "parse/remember merged subscription failed", e);
-            }
-        }
-
-        boolean removedActive = false;
-        String activeId = "";
-        if (a.config != null && a.config.raw != null && !a.config.raw.isEmpty()) {
-            try {
-                activeId = ConfigLibrary.identity(a.configOrigin, a.config.raw);
-            } catch (Exception e) {
-                AppLog.w("CloudSync", "identity check for active subscription failed", e);
-            }
-        }
-        try {
-            for (ConfigLibrary.Entry existing : library.entries()) {
-                if (ConfigLibrary.isLocalFileOrigin(existing.origin)) {
-                    continue;
-                }
-                if (!keepIds.contains(existing.id)
-                        && tombs.get("sub:" + existing.id) >= existing.updated) {
-                    library.remove(existing.id);
-                    if (existing.id.equals(activeId)) {
-                        removedActive = true;
-                    }
-                }
-            }
-        } catch (Exception e) {
-            AppLog.w("CloudSync", "pruning tombstoned subscriptions failed", e);
-        }
-
-        final boolean needActivateNew =
-                (a.config == null && firstValid != null && firstValidRaw != null) || removedActive;
-        if (!needActivateNew) {
-            return !keepIds.isEmpty();
-        }
-
-        String targetRaw = firstValidRaw;
-        String targetOrigin = firstValid != null ? firstValid.url : "";
-        String targetSelected = firstValid != null ? firstValid.selectedSiteKey : "";
-        if (targetRaw == null) {
-            try {
-                List<ConfigLibrary.Entry> remaining = library.entries();
-                if (!remaining.isEmpty()) {
-                    ConfigLibrary.Entry fallback = remaining.get(0);
-                    targetRaw = library.raw(fallback);
-                    targetOrigin = fallback.origin;
-                    targetSelected = fallback.selected;
-                }
-            } catch (Exception e) {
-                AppLog.w("CloudSync", "reading fallback library entry failed", e);
-            }
-        }
-
-        final String finalRaw = targetRaw;
-        final String finalOrigin = targetOrigin == null ? "" : targetOrigin;
-        final String finalSelected = targetSelected == null ? "" : targetSelected;
-        final boolean finalRemovedActive = removedActive;
-        final Cms.Config parsedConfig;
-        final String resolvedPickSite;
-        if (finalRaw != null && !finalRaw.isEmpty()) {
-            parsedConfig = Cms.parseConfig(finalRaw, finalOrigin);
-            SourcePicker.applyEdits(a, parsedConfig, finalOrigin);
-            String candidateSite = "";
-            for (Cms.Site s : parsedConfig.sites) {
-                if (SourceController.available(a, parsedConfig, s)) {
-                    if (candidateSite.isEmpty()) candidateSite = s.key;
-                    if (!finalSelected.isEmpty() && s.key.equals(finalSelected)) {
-                        candidateSite = s.key;
-                        break;
-                    }
-                }
-            }
-            resolvedPickSite = candidateSite;
-            a.configStore.writeSequenced(
-                    parsedConfig.raw,
-                    new ConfigStore.PointerSnapshot(
-                            finalOrigin,
-                            resolvedPickSite.isEmpty() ? null : resolvedPickSite,
-                            new SourceController.SavedState(parsedConfig, finalOrigin)));
-        } else {
-            parsedConfig = null;
-            resolvedPickSite = "";
-            if (finalRemovedActive) {
-                a.configStore.deleteSequenced();
-            }
-        }
-        CountDownLatch uiLatch = new CountDownLatch(1);
-        final AtomicReference<Throwable> uiError = new AtomicReference<>();
-        a.ui.post(
-                () -> {
-                    try {
-                        if (a.isFinishing() || a.isDestroyed() || a.privateMode) return;
-                        if (parsedConfig != null) {
-                            a.closeEngines();
-                            a.config = parsedConfig;
-                            a.configOrigin = finalOrigin;
-                            SharedPreferences.Editor ed =
-                                    a.prefs.edit().putString(Prefs.ORIGIN, finalOrigin);
-                            if (!resolvedPickSite.isEmpty()) {
-                                ed.putString(Prefs.SELECTED_SITE, resolvedPickSite);
-                            } else {
-                                ed.remove(Prefs.SELECTED_SITE);
-                            }
-                            ed.apply();
-                        } else if (finalRemovedActive) {
-                            a.closeEngines();
-                            a.config = null;
-                            a.configOrigin = "";
-                            a.prefs.edit().remove(Prefs.ORIGIN).remove(Prefs.SELECTED_SITE).apply();
-                        }
-                    } catch (Throwable t) {
-                        uiError.set(t);
-                    } finally {
-                        uiLatch.countDown();
-                    }
-                });
-        boolean completed = false;
-        try {
-            completed = uiLatch.await(15, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new java.io.IOException("UI 主线程应用合并配置中断", e);
-        }
-        if (!completed) {
-            throw new java.io.IOException("UI 主线程应用合并配置超时 (15s)");
-        }
-        if (uiError.get() != null) {
-            throw new java.io.IOException(
-                    "UI 主线程应用配置失败: " + uiError.get().getMessage(), uiError.get());
-        }
+    private static boolean applyMergedSubscriptions(MainActivity a, List<CloudSync.SubscriptionItem> mergedSubs,
+            String tombstonesJson) throws Exception {
+        if (a == null || a.privateMode || a.configStore == null || mergedSubs == null) return false;
+        File dir = a.configStore.directory;
+        long previousRevision = a.multiSourceStore.currentRevision();
+        storeMergedSubscriptions(a, dir, mergedSubs, tombstonesJson);
+        if (previousRevision == a.multiSourceStore.currentRevision()
+                && TvMultiSourceStore.isEffectiveRuntimeConfig(a.config, a.configOrigin)) return true;
+        TvMultiSourceStore.EffectiveBuild built = a.multiSourceStore.buildEffectiveConfig(
+                new ConfigLibrary(dir), a.prefs.getString(Prefs.PREFERRED_SITE, ""),
+                (cfg, site) -> SourceController.available(a, cfg, site));
+        runOnMainSync(a, () -> {
+            if (!a.privateMode && !a.isFinishing() && !a.isDestroyed())
+                a.applyMultiSourceEffectiveBuild(built, false, 0, 0, "");
+        });
         return true;
     }
 
@@ -1518,10 +1367,7 @@ final class CloudSyncDialog {
                         "cloud-sync-subs-toggle",
                         a.prefs.getBoolean(Prefs.WEBDAV_SYNC_SUBS, true),
                         checked ->
-                                a.prefs
-                                        .edit()
-                                        .putBoolean(Prefs.WEBDAV_SYNC_SUBS, checked)
-                                        .apply());
+                                a.prefs.edit().putBoolean(Prefs.WEBDAV_SYNC_SUBS, checked).apply());
         panel.addView(subsToggle.row, new LinearLayout.LayoutParams(-1, -2));
         a.gap(panel, 10);
 

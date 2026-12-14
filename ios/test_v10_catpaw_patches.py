@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 IOS_DIR = Path(__file__).resolve().parent
@@ -16,8 +17,6 @@ if str(IOS_DIR) not in sys.path:
     sys.path.insert(0, str(IOS_DIR))
 
 import prepare_ios  # noqa: E402
-
-CATPAW_DIR = IOS_DIR / "Sources" / "MarcoIOSCore" / "Resources" / "catpaw"
 
 
 # Shared Node.js helpers to construct valid stored ZIP archives and minimal valid DEX binaries
@@ -460,16 +459,26 @@ function wrapMultiDexAsFtyGuardJar(dexList, extraEntries = []) {
 
 
 class V10CatPawPatchesNodeTests(unittest.TestCase):
+    _temp_dir: tempfile.TemporaryDirectory[str]
+    catpaw_dir: Path
+
     @classmethod
     def setUpClass(cls) -> None:
         if shutil.which("node") is None:
             raise unittest.SkipTest("node binary not available on PATH")
-        prepare_ios.sync_catpaw_assets()
+        cls._temp_dir = tempfile.TemporaryDirectory(prefix="marco_v10_catpaw_test_")
+        cls.catpaw_dir = Path(cls._temp_dir.name)
+        prepare_ios.sync_catpaw_assets(dst_dir=cls.catpaw_dir)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if getattr(cls, "_temp_dir", None) is not None:
+            cls._temp_dir.cleanup()
 
     def _run_node(self, script_body: str) -> dict:
         full_script = _NODE_COMMON_HELPERS + "\n" + script_body
         proc = subprocess.run(
-            ["node", "-e", full_script, str(CATPAW_DIR)],
+            ["node", "-e", full_script, str(self.catpaw_dir)],
             capture_output=True,
             text=True,
             timeout=30,
@@ -948,7 +957,7 @@ console.log(JSON.stringify({ ok: true, redirectHopsVerified: hopLog.length, sele
         self.assertEqual(res["selectorCasesVerified"], 4)
 
     def test_06_v11_host_reset_network_pool_patch(self) -> None:
-        host_js = CATPAW_DIR / "host.cjs"
+        host_js = self.catpaw_dir / "host.cjs"
         self.assertTrue(host_js.is_file(), f"Missing patched host.cjs at {host_js}")
         text = host_js.read_text(encoding="utf-8")
         for token in (
@@ -1572,8 +1581,8 @@ const net = require('node:net');
         self.assertEqual(res["drpyAttempts"], 2)
 
     def test_12_node_check_all_patched_cjs_files(self) -> None:
-        cjs_files = sorted(CATPAW_DIR.glob("*.cjs"))
-        self.assertGreaterEqual(len(cjs_files), 20, "Expected >= 20 synced .cjs files in Resources/catpaw/")
+        cjs_files = sorted(self.catpaw_dir.glob("*.cjs"))
+        self.assertGreaterEqual(len(cjs_files), 20, "Expected >= 20 synced .cjs files in staged catpaw dir")
         expected_patched = {
             "host.cjs",
             "drpy-http.cjs",
@@ -1604,6 +1613,737 @@ const net = require('node:net');
                     head,
                     f"{cjs.name} missing MARCO_IOS_CATPAW_PATCHED_V2 header marker",
                 )
+
+    def test_13_relaxed_shifted_ext_and_dynamic_elf_rc4_key_scan(self) -> None:
+        script = r"""
+const t4Ext = require(path.join(catpawDir, 'drpy-t4-extractor.cjs'));
+const appttExt = require(path.join(catpawDir, 'drpy-apptt-extractor.cjs'));
+
+// 0. Exports contract
+assert.equal(typeof guardMod.readElfSliceSafe, 'function', 'readElfSliceSafe must be exported');
+assert.equal(typeof t4Ext.resolveShiftedExtWithNativeScan, 'function', 'resolveShiftedExtWithNativeScan must be exported');
+
+function encodeShiftedExt(plain, keyBuf) {
+  let shifted = '';
+  for (let i = 0; i < plain.length; i++) {
+    shifted += String.fromCharCode((plain.charCodeAt(i) + 2) & 65535);
+  }
+  const cipher = t4Ext.rc4(Buffer.from(shifted, 'utf8'), keyBuf);
+  return cipher.toString('base64');
+}
+
+function buildCompactElfWithRodata(rodataBytes) {
+  // Compact ELF64 (< 0x191a5 bytes) with valid .shstrtab and .rodata section headers
+  const shstrtab = Buffer.from('\0.shstrtab\0.rodata\0', 'latin1');
+  const rodataOff = 0x200;
+  const shstrOff = rodataOff + Math.max(256, rodataBytes.length + 64);
+  const shoff = (shstrOff + shstrtab.length + 15) & ~15;
+  const totalSize = shoff + 3 * 64;
+  const elf = Buffer.alloc(totalSize, 0x00);
+
+  // ELF64 LE header (aarch64)
+  elf[0] = 0x7f; elf[1] = 0x45; elf[2] = 0x4c; elf[3] = 0x46;
+  elf[4] = 2; elf[5] = 1; elf[6] = 1;
+  elf.writeUInt16LE(183, 18); // EM_AARCH64
+  elf.writeBigUInt64LE(64n, 32); // e_phoff
+  elf.writeBigUInt64LE(BigInt(shoff), 40); // e_shoff
+  elf.writeUInt16LE(64, 52); // e_ehsize
+  elf.writeUInt16LE(56, 54); // e_phentsize
+  elf.writeUInt16LE(1, 56);  // e_phnum
+  elf.writeUInt16LE(64, 58); // e_shentsize
+  elf.writeUInt16LE(3, 60);  // e_shnum (NULL, .shstrtab, .rodata)
+  elf.writeUInt16LE(1, 62);  // e_shstrndx = 1
+
+  // Single PT_LOAD covering the compact ELF
+  elf.writeUInt32LE(1, 64);
+  elf.writeBigUInt64LE(0n, 64 + 8);
+  elf.writeBigUInt64LE(0n, 64 + 16);
+  elf.writeBigUInt64LE(BigInt(totalSize), 64 + 32);
+  elf.writeBigUInt64LE(BigInt(totalSize), 64 + 40);
+
+  rodataBytes.copy(elf, rodataOff);
+  shstrtab.copy(elf, shstrOff);
+
+  // Section 1: .shstrtab (SHT_STRTAB = 3)
+  const s1 = shoff + 64;
+  elf.writeUInt32LE(1, s1); // ".shstrtab"
+  elf.writeUInt32LE(3, s1 + 4);
+  elf.writeBigUInt64LE(BigInt(shstrOff), s1 + 24);
+  elf.writeBigUInt64LE(BigInt(shstrtab.length), s1 + 32);
+
+  // Section 2: .rodata (SHT_PROGBITS = 1)
+  const s2 = shoff + 128;
+  elf.writeUInt32LE(11, s2); // ".rodata"
+  elf.writeUInt32LE(1, s2 + 4);
+  elf.writeBigUInt64LE(BigInt(rodataOff), s2 + 24);
+  elf.writeBigUInt64LE(BigInt(rodataBytes.length), s2 + 32);
+
+  assert.ok(elf.length < 0x191a5, 'Compact ELF must be smaller than 0x191a5 to test non-fixed-offset scanning');
+  return elf;
+}
+
+// 1. Relaxed decodeShiftedExt: fty_0_0_ prefix, embedded whitespace/newlines, URL-safe -/_, missing '=' padding, non-canonical trailing bits
+const keyA = Buffer.from('RelocKey2026A', 'ascii');
+assert.equal(keyA.length, 13);
+const samplePlain = 'https://guangying.marco.test/api.php/app/';
+const canonicalB64 = encodeShiftedExt(samplePlain, keyA);
+const urlSafeNoPad = canonicalB64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const messyExt = '  fty_0_0_' + urlSafeNoPad.slice(0, 12) + '\r\n  ' + urlSafeNoPad.slice(12) + ' \n';
+assert.equal(t4Ext.decodeShiftedExt(messyExt, keyA), samplePlain, 'decodeShiftedExt must tolerate fty_0_0_, whitespace, URL-safe base64, and omitted padding');
+
+// Non-canonical trailing padding bits (flip a low padding bit on a 2-char remainder so canonical re-encode differs)
+const shortPlain = 'https://a.marco.test/v'; // length 22 -> 22 bytes -> mod 3 = 1 -> 2 base64 chars + '=='
+const shortCanon = encodeShiftedExt(shortPlain, keyA);
+assert.ok(shortCanon.endsWith('=='));
+const b64Alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const lastDataIdx = b64Alphabet.indexOf(shortCanon[shortCanon.length - 3]);
+const nonCanonChar = b64Alphabet[lastDataIdx ^ 1]; // flip unused LSB
+const nonCanonExt = shortCanon.slice(0, -3) + nonCanonChar + '==';
+assert.notEqual(Buffer.from(nonCanonExt, 'base64').toString('base64'), nonCanonExt);
+assert.equal(t4Ext.decodeShiftedExt(nonCanonExt, keyA), shortPlain, 'decodeShiftedExt must not reject non-canonical base64 padding bits');
+
+// 2. readFtyGuardArtifact retains native bytes even when compact ELF (< 0x191a5) makes deriveFtyNativeMask return null
+const rodataPlain = Buffer.alloc(128, 0x00);
+Buffer.from('RelocKey2026A', 'ascii').copy(rodataPlain, 40);
+const compactPlainElf = buildCompactElfWithRodata(rodataPlain);
+assert.equal(guardMod.deriveFtyNativeMask(compactPlainElf), null);
+
+const appttPack = packShortTable(8, [
+  { method: '<init>', value: 'okhttp/4.12.0', mask: 0x61 },
+  { method: 'sign', value: 'GuangYingSignSecretKey_0123456789ABCD', mask: 0x62 }
+]);
+const appttDex = buildSyntheticDex([
+  {
+    name: 'Lcom/github/catvod/spider/AppTT;',
+    shortValues: appttPack.values,
+    methods: [
+      { name: '<init>', xorCalls: appttPack.placements.filter(p => p.method === '<init>') },
+      { name: 'sign', xorCalls: appttPack.placements.filter(p => p.method === 'sign') }
+    ]
+  }
+]);
+
+const compactPlainJar = wrapDexAsFtyGuardJar(appttDex, [{ name: 'assets/ftyguard_v8.so', data: compactPlainElf }]);
+const artifactMeta = guardMod.readFtyGuardArtifact(compactPlainJar, false);
+assert.ok(Buffer.isBuffer(artifactMeta.native) && artifactMeta.native.length === compactPlainElf.length, 'readFtyGuardArtifact must retain compact native .so');
+
+// 3. Dynamic RC4 key scan in extractAppTT (plaintext relocated key in compact ELF .rodata + messy fty_0_0_ ext)
+const appttPlainScanCfg = appttExt.extractAppTT(compactPlainJar, messyExt);
+assert.equal(appttPlainScanCfg.origin, 'https://guangying.marco.test');
+assert.equal(appttPlainScanCfg.api, 'https://guangying.marco.test/api.php/app');
+assert.equal(appttPlainScanCfg.signKey, 'GuangYingSignSecretKey_0123456789ABCD');
+
+// 4. Dynamic RC4 key scan with UNKNOWN XOR mask (0x3d) + trailing NUL^0x3d in compact ELF .rodata for BOTH extractAppTT and extractT4
+const keyB = Buffer.from('MaskedKey9876', 'ascii');
+assert.equal(keyB.length, 13);
+const unknownMask = 0x3d;
+const rodataMasked = Buffer.alloc(160, 0x00);
+for (let i = 0; i < 13; i++) {
+  rodataMasked[64 + i] = keyB[i] ^ unknownMask;
+}
+rodataMasked[64 + 13] = 0x00 ^ unknownMask; // XOR-masked NUL terminator
+const compactMaskedElf = buildCompactElfWithRodata(rodataMasked);
+const compactMaskedJar = wrapDexAsFtyGuardJar(appttDex, [{ name: 'assets/ftyguard_v8.so', data: compactMaskedElf }]);
+
+const appttMaskedExt = 'fty_0_0_' + encodeShiftedExt('https://apptt-masked.marco.test/v1', keyB).replace(/=+$/, '');
+const appttMaskedCfg = appttExt.extractAppTT(compactMaskedJar, appttMaskedExt);
+assert.equal(appttMaskedCfg.origin, 'https://apptt-masked.marco.test');
+assert.equal(appttMaskedCfg.api, 'https://apptt-masked.marco.test/v1');
+
+const t4MaskedJson = JSON.stringify({ siteUrl: 'https://t4-masked.marco.test/api/vod', type: 4 });
+const t4MaskedExt = 'fty_0_0_' + encodeShiftedExt(t4MaskedJson, keyB).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const t4MaskedCfg = t4Ext.extractT4(compactMaskedJar, t4MaskedExt);
+assert.equal(t4MaskedCfg.origin, 'https://t4-masked.marco.test');
+assert.equal(t4MaskedCfg.api, 'https://t4-masked.marco.test/api/vod');
+
+// 5. Plaintext JSON / URL / plain Base64 fallback without any .so in extractAppTT and extractT4
+const noSoJar = wrapDexAsFtyGuardJar(appttDex);
+const plainB64AppTT = Buffer.from('https://b64-apptt.marco.test/api', 'utf8').toString('base64').replace(/=+$/, '');
+const appttB64Cfg = appttExt.extractAppTT(noSoJar, plainB64AppTT);
+assert.equal(appttB64Cfg.origin, 'https://b64-apptt.marco.test');
+assert.equal(appttB64Cfg.api, 'https://b64-apptt.marco.test/api');
+
+const plainB64T4 = Buffer.from(JSON.stringify({ siteUrl: 'https://b64-t4.marco.test/t4', type: 4 }), 'utf8').toString('base64').replace(/=+$/, '');
+const t4B64Cfg = t4Ext.extractT4(noSoJar, plainB64T4);
+assert.equal(t4B64Cfg.origin, 'https://b64-t4.marco.test');
+
+console.log(JSON.stringify({
+  ok: true,
+  appttPlainApi: appttPlainScanCfg.api,
+  appttMaskedApi: appttMaskedCfg.api,
+  t4MaskedApi: t4MaskedCfg.api,
+  appttB64Api: appttB64Cfg.api,
+  t4B64Api: t4B64Cfg.api
+}));
+"""
+        res = self._run_node(script)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["appttPlainApi"], "https://guangying.marco.test/api.php/app")
+        self.assertEqual(res["appttMaskedApi"], "https://apptt-masked.marco.test/v1")
+        self.assertEqual(res["t4MaskedApi"], "https://t4-masked.marco.test/api/vod")
+        self.assertEqual(res["appttB64Api"], "https://b64-apptt.marco.test/api")
+        self.assertEqual(res["t4B64Api"], "https://b64-t4.marco.test/t4")
+
+    def test_14_catvodspiderios_start_default_config_companion_imageproxy_and_t4_aggregation(self) -> None:
+        script = r"""
+const http = require('node:http');
+const os = require('node:os');
+const { spawn } = require('node:child_process');
+
+function httpReq(port, method, rawPath, bodyObj) {
+  return new Promise((resolve, reject) => {
+    const payload = bodyObj !== undefined ? Buffer.from(JSON.stringify(bodyObj), 'utf8') : null;
+    const headers = { host: `127.0.0.1:${port}` };
+    if (payload) {
+      headers['content-type'] = 'application/json; charset=utf-8';
+      headers['content-length'] = String(payload.length);
+    }
+    const req = http.request({ host: '127.0.0.1', port, method, path: rawPath, headers }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        headers: res.headers,
+        body: Buffer.concat(chunks).toString('utf8')
+      }));
+      res.on('error', reject);
+    });
+    req.setTimeout(15000, () => req.destroy(new Error('req_timeout')));
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+async function waitForReady(readyFile, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(readyFile)) {
+      try {
+        const data = JSON.parse(fs.readFileSync(readyFile, 'utf8'));
+        if (data && data.port > 0 && typeof data.secret === 'string') return data;
+      } catch (_) {}
+    }
+    await new Promise(r => setTimeout(r, 30));
+  }
+  throw new Error('host.cjs readyFile timeout');
+}
+
+(async () => {
+  const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'marco_catpaw_t14_'));
+  const readyFile = path.join(runtimeRoot, 'ready.json');
+
+  // CatVodSpiderios-style bundle: uses global.catServerFactory, NO catDartServerPort,
+  // async function start(cfg = DEFAULT_CFG)
+  const bundleSourceA = `'use strict';
+const DEFAULT_CFG = {
+  fromDefault: true,
+  alist: ['default_alist_1'],
+  customFlag: 'builtin_default'
+};
+let activeCfg = null;
+let startArgCount = -1;
+let startArgType = '';
+
+async function start(cfg = DEFAULT_CFG) {
+  startArgCount = arguments.length;
+  startArgType = typeof arguments[0];
+  activeCfg = cfg;
+  const server = global.catServerFactory((req, res) => {
+    const u = new URL('http://127.0.0.1' + req.url);
+    if (req.method === 'GET' && u.pathname === '/t4') {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'no_t4' }));
+      return;
+    }
+    if (req.method === 'GET' && u.pathname === '/config') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({
+        video: {
+          sites: [
+            { key: 'nodejs_douban', name: 'Douban', api: '/spider/douban/0' },
+            { key: 'vod_main', name: 'MainVod', api: '/spider/vod_main/0' },
+            { key: 'nodejs_baseset', name: 'BaseSet', api: '/spider/baseset/0' },
+            { key: 'non_spider', name: 'NonSpider', api: '/website' },
+            { key: 'cfg_probe', name: 'CfgProbe', api: '/spider/cfg_probe/0', ext: { activeCfg, startArgCount, startArgType } }
+          ]
+        },
+        pan: {
+          sites: [
+            { key: 'vod_main', name: 'MainVodDupInPan', api: '/spider/vod_main_dup/0' },
+            { key: 'pan_quark', name: 'QuarkPan', api: '/spider/pan_quark/0' },
+            { key: 'nodejs_mypan', name: 'MyPan', api: '/spider/mypan/0' }
+          ]
+        },
+        music: {
+          sites: [
+            { key: 'music_lrc', name: 'LrcMusic', api: '/spider/music_lrc/0' },
+            { name: 'KeylessFirst', api: '/spider/keyless/0' },
+            { name: 'KeylessDup', api: '/spider/keyless/0' },
+            { key: 'nodejs_gengxin', name: 'Gengxin', api: '/spider/gengxin/0' }
+          ]
+        }
+      }));
+      return;
+    }
+    if ((req.method === 'GET' || req.method === 'HEAD') && (u.pathname === '/imageProxy' || u.pathname.startsWith('/imageProxy/'))) {
+      const target = u.searchParams.get('url') || u.pathname;
+      res.writeHead(200, { 'Content-Type': 'image/jpeg', 'X-Image-Target': target });
+      if (req.method === 'HEAD') { res.end(); return; }
+      res.end(Buffer.from('FAKEJPEG:' + target));
+      return;
+    }
+    if ((req.method === 'GET' || req.method === 'HEAD') && (u.pathname === '/lrcproxy' || u.pathname.startsWith('/lrcproxy/'))) {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      if (req.method === 'HEAD') { res.end(); return; }
+      res.end('[00:01.00]Lyric:' + u.pathname);
+      return;
+    }
+    if (req.method === 'POST' && u.pathname.startsWith('/spider/')) {
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        if (u.pathname.endsWith('/init')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (u.pathname.endsWith('/home')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            spider: u.pathname,
+            activeCfg,
+            list: [{ vod_id: '1', vod_name: 'From:' + u.pathname }]
+          }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not_found', path: u.pathname }));
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(3000, '0.0.0.0', resolve);
+  });
+}
+
+module.exports = { start };
+`;
+
+  // Second bundle where both /t4 and /config return 404, exercising /full-config fallback + top-level sites
+  const bundleSourceFullCfg = `'use strict';
+async function start() {
+  const server = global.catServerFactory((req, res) => {
+    const u = new URL('http://127.0.0.1' + req.url);
+    if (req.method === 'GET' && u.pathname === '/full-config') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({
+        video: { sites: [{ key: 'fc_video', name: 'FcVideo', api: '/spider/fc_video/0' }] },
+        pan: { sites: [{ key: 'fc_pan', name: 'FcPan', api: '/spider/fc_pan/0' }, { key: 'nodejs_mypan', name: 'Skip', api: '/spider/mypan/0' }] },
+        music: { sites: [{ key: 'fc_music', name: 'FcMusic', api: '/spider/fc_music/0' }] },
+        sites: [
+          { key: 'fc_pan', name: 'FcPanDup', api: '/spider/fc_pan_dup/0' },
+          { key: 'fc_top', name: 'FcTop', api: '/spider/fc_top/0' }
+        ]
+      }));
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not_found' }));
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(3001, '0.0.0.0', resolve);
+  });
+}
+module.exports = { start };
+`;
+
+  const hashA = crypto.createHash('sha256').update(bundleSourceA, 'utf8').digest('hex');
+  const dirA = path.join(runtimeRoot, hashA);
+  fs.mkdirSync(dirA, { recursive: true });
+  const scriptPathA = path.join(dirA, 'index.cjs');
+  fs.writeFileSync(scriptPathA, bundleSourceA, 'utf8');
+
+  const hashB = crypto.createHash('sha256').update(bundleSourceFullCfg, 'utf8').digest('hex');
+  const dirB = path.join(runtimeRoot, hashB);
+  fs.mkdirSync(dirB, { recursive: true });
+  fs.writeFileSync(path.join(dirB, 'index.cjs'), bundleSourceFullCfg, 'utf8');
+
+  const child = spawn(process.execPath, [path.join(catpawDir, 'host.cjs'), runtimeRoot, readyFile], {
+    stdio: ['pipe', 'pipe', 'pipe']
+  });
+  child.stdout.resume();
+  child.stderr.resume();
+
+  try {
+    const { port, secret } = await waitForReady(readyFile);
+    const baseA = `/${secret}/${hashA}`;
+    const publicBaseA = `http://127.0.0.1:${port}${baseA}`;
+
+    // --- Test A: Without index.config.cjs ---
+    const t4RespA = await httpReq(port, 'GET', `${baseA}/t4`);
+    assert.equal(t4RespA.status, 200, `Expected 200 for /t4 fallback, got ${t4RespA.status}: ${t4RespA.body}`);
+    const t4JsonA = JSON.parse(t4RespA.body);
+    assert.ok(Array.isArray(t4JsonA.sites), 't4 response must include sites array');
+
+    // Verify order (video -> pan -> music), dedup (key + keyless api), and admin key stripping
+    const keysA = t4JsonA.sites.map(s => s.key || s.name);
+    assert.deepEqual(
+      keysA,
+      ['nodejs_douban', 'vod_main', 'cfg_probe', 'pan_quark', 'music_lrc', 'KeylessFirst'],
+      'Sites must preserve video->pan->music order, deduplicate key/api, and strip admin/non-spider entries'
+    );
+
+    const doubanSite = t4JsonA.sites.find(s => s.key === 'nodejs_douban');
+    assert.equal(doubanSite.type, 4);
+    assert.equal(doubanSite.searchable, 0);
+    assert.equal(doubanSite.quickSearch, 0);
+    assert.equal(doubanSite.api, `${publicBaseA}/api/spider/douban/0`);
+
+    const vodMainSite = t4JsonA.sites.find(s => s.key === 'vod_main');
+    assert.equal(vodMainSite.name, 'MainVod', 'First occurrence in video.sites must win over duplicate in pan.sites');
+    assert.equal(vodMainSite.type, 4);
+    assert.equal(vodMainSite.searchable, 1);
+    assert.equal(vodMainSite.quickSearch, 1);
+    assert.equal(vodMainSite.api, `${publicBaseA}/api/spider/vod_main/0`);
+
+    const panSite = t4JsonA.sites.find(s => s.key === 'pan_quark');
+    assert.equal(panSite.api, `${publicBaseA}/api/spider/pan_quark/0`);
+    const musicSite = t4JsonA.sites.find(s => s.key === 'music_lrc');
+    assert.equal(musicSite.api, `${publicBaseA}/api/spider/music_lrc/0`);
+
+    // Verify bundle.start() was invoked with NO arguments (undefined), keeping DEFAULT_CFG intact
+    const probeA = t4JsonA.sites.find(s => s.key === 'cfg_probe');
+    assert.equal(probeA.ext.startArgCount, 0, 'bundle.start() without index.config.cjs must pass 0 arguments');
+    assert.equal(probeA.ext.startArgType, 'undefined', 'bundle.start() first arg must be undefined, never {}');
+    assert.deepEqual(probeA.ext.activeCfg, {
+      fromDefault: true,
+      alist: ['default_alist_1'],
+      customFlag: 'builtin_default'
+    });
+
+    // Verify /imageProxy and /lrcproxy/ route whitelist + security guardrails
+    const imgUrl = 'https://img1.doubanio.com/view/photo/l/public/p1.jpg';
+    const imgGet = await httpReq(
+      port,
+      'GET',
+      `${baseA}/imageProxy?url=${encodeURIComponent(imgUrl)}&headers=${encodeURIComponent('{}')}`
+    );
+    assert.equal(imgGet.status, 200, 'GET /imageProxy?url=... must be allowed');
+    assert.equal(imgGet.body, `FAKEJPEG:${imgUrl}`);
+
+    const imgHead = await httpReq(port, 'HEAD', `${baseA}/imageProxy?url=${encodeURIComponent(imgUrl)}`);
+    assert.equal(imgHead.status, 200, 'HEAD /imageProxy?url=... must be allowed');
+
+    const imgSub = await httpReq(port, 'GET', `${baseA}/imageProxy/thumb/p1.jpg`);
+    assert.equal(imgSub.status, 200, 'GET /imageProxy/... subpath must be allowed');
+
+    const lrcGet = await httpReq(port, 'GET', `${baseA}/lrcproxy/song1`);
+    assert.equal(lrcGet.status, 200, 'GET /lrcproxy/song1 must be allowed');
+    assert.equal(lrcGet.body, '[00:01.00]Lyric:/lrcproxy/song1');
+
+    const lrcHead = await httpReq(port, 'HEAD', `${baseA}/lrcproxy/song1`);
+    assert.equal(lrcHead.status, 200, 'HEAD /lrcproxy/song1 must be allowed');
+
+    const lrcExact = await httpReq(port, 'GET', `${baseA}/lrcproxy`);
+    assert.equal(lrcExact.status, 200, 'GET /lrcproxy exact path must be allowed');
+
+    // Blocked methods & paths must return 403
+    const imgPost = await httpReq(port, 'POST', `${baseA}/imageProxy`, { url: imgUrl });
+    assert.equal(imgPost.status, 403, 'POST /imageProxy must be blocked with 403');
+
+    const lrcPost = await httpReq(port, 'POST', `${baseA}/lrcproxy/song1`, {});
+    assert.equal(lrcPost.status, 403, 'POST /lrcproxy/song1 must be blocked with 403');
+
+    const traversalRoot = await httpReq(port, 'GET', `${baseA}/../etc/passwd`);
+    assert.equal(traversalRoot.status, 403, 'GET /../etc/passwd must be blocked with 403');
+
+    const traversalImg = await httpReq(port, 'GET', `${baseA}/imageProxy/../config`);
+    assert.equal(traversalImg.status, 403, 'GET /imageProxy/../config must be blocked with 403');
+
+    const traversalLrc = await httpReq(port, 'GET', `${baseA}/lrcproxy/%2e%2e/config`);
+    assert.equal(traversalLrc.status, 403, 'GET /lrcproxy/%2e%2e/config must be blocked with 403');
+
+    const adminCfg = await httpReq(port, 'GET', `${baseA}/config`);
+    assert.equal(adminCfg.status, 403, 'Direct GET /config admin route must remain blocked with 403');
+
+    // Direct endpoint fallback site lookup across pan.sites and music.sites
+    const directPan = await httpReq(port, 'POST', `${baseA}/home`, { site: { key: 'pan_quark' } });
+    assert.equal(directPan.status, 200);
+    assert.equal(JSON.parse(directPan.body).spider, '/spider/pan_quark/0/home');
+
+    const directMusic = await httpReq(port, 'POST', `${baseA}/home`, { site: { key: 'paw_music_lrc' } });
+    assert.equal(directMusic.status, 200);
+    assert.equal(JSON.parse(directMusic.body).spider, '/spider/music_lrc/0/home');
+
+    // --- Test B: Companion index.config.cjs with default export (index.cjs SHA-256 untouched) ---
+    const rel1 = await httpReq(port, 'POST', `${baseA}/_release`);
+    assert.equal(rel1.status, 200);
+
+    const companionPathA = path.join(dirA, 'index.config.cjs');
+    fs.writeFileSync(
+      companionPathA,
+      "module.exports = { default: { customFlag: 'from_companion' } };\n",
+      'utf8'
+    );
+    // Assert index.cjs SHA-256 was not modified at all
+    const shaAfterCompanion = crypto.createHash('sha256').update(fs.readFileSync(scriptPathA)).digest('hex');
+    assert.equal(shaAfterCompanion, hashA, 'index.cjs SHA-256 must remain 100% untouched');
+
+    const t4RespB = await httpReq(port, 'GET', `${baseA}/t4`);
+    assert.equal(t4RespB.status, 200, `Expected 200 with companion config, got ${t4RespB.status}: ${t4RespB.body}`);
+    const probeB = JSON.parse(t4RespB.body).sites.find(s => s.key === 'cfg_probe');
+    assert.equal(probeB.ext.startArgCount, 1);
+    assert.deepEqual(probeB.ext.activeCfg, { customFlag: 'from_companion' });
+
+    // Also verify plain CommonJS object export (no .default wrapper) in index.config.cjs
+    const rel2 = await httpReq(port, 'POST', `${baseA}/_release`);
+    assert.equal(rel2.status, 200);
+    fs.writeFileSync(
+      companionPathA,
+      "module.exports = { customFlag: 'from_plain_cjs' };\n",
+      'utf8'
+    );
+    const t4RespPlain = await httpReq(port, 'GET', `${baseA}/t4`);
+    assert.equal(t4RespPlain.status, 200);
+    const probePlain = JSON.parse(t4RespPlain.body).sites.find(s => s.key === 'cfg_probe');
+    assert.deepEqual(probePlain.ext.activeCfg, { customFlag: 'from_plain_cjs' });
+
+    // --- Test C: /full-config fallback + top-level sites aggregation ---
+    const baseB = `/${secret}/${hashB}`;
+    const t4RespFull = await httpReq(port, 'GET', `${baseB}/t4`);
+    assert.equal(t4RespFull.status, 200);
+    const fullKeys = JSON.parse(t4RespFull.body).sites.map(s => s.key);
+    assert.deepEqual(fullKeys, ['fc_video', 'fc_pan', 'fc_music', 'fc_top']);
+
+    console.log(JSON.stringify({
+      ok: true,
+      testASites: keysA,
+      testBFlag: probeB.ext.activeCfg.customFlag,
+      testCKeys: fullKeys
+    }));
+  } finally {
+    try { child.stdin.end(); } catch (_) {}
+    try { child.kill('SIGTERM'); } catch (_) {}
+    await new Promise(resolve => {
+      const t = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch (_) {}
+        resolve();
+      }, 2000);
+      child.once('exit', () => { clearTimeout(t); resolve(); });
+    });
+    fs.rmSync(runtimeRoot, { recursive: true, force: true });
+  }
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        res = self._run_node(script)
+        self.assertTrue(res["ok"])
+        self.assertEqual(
+            res["testASites"],
+            ["nodejs_douban", "vod_main", "cfg_probe", "pan_quark", "music_lrc", "KeylessFirst"],
+        )
+        self.assertEqual(res["testBFlag"], "from_companion")
+        self.assertEqual(res["testCKeys"], ["fc_video", "fc_pan", "fc_music", "fc_top"])
+
+    def test_15_dual_mode_cat_server_factory_without_default_cfg_and_catvodspiderios_default_cfg(self) -> None:
+        script = r"""
+const http = require('node:http');
+const os = require('node:os');
+const { spawn } = require('node:child_process');
+
+function httpReq(port, method, reqPath, bodyObj) {
+  return new Promise((resolve, reject) => {
+    const payload = bodyObj !== undefined ? Buffer.from(JSON.stringify(bodyObj), 'utf8') : null;
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port,
+      path: reqPath,
+      method,
+      headers: payload ? { 'Content-Type': 'application/json', 'Content-Length': payload.length } : {}
+    }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        headers: res.headers,
+        body: Buffer.concat(chunks).toString('utf8')
+      }));
+    });
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+async function waitForReady(readyFile, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(readyFile)) {
+      try {
+        const data = JSON.parse(fs.readFileSync(readyFile, 'utf8'));
+        if (data && data.port && data.secret) return data;
+      } catch (_) {}
+    }
+    await new Promise(r => setTimeout(r, 40));
+  }
+  throw new Error('ready.json timed out');
+}
+
+(async () => {
+  const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'marco-dual-start-'));
+  const readyFile = path.join(runtimeRoot, 'ready.json');
+
+  // Bundle 1: catServerFactory bundle whose start(cfg) throws TypeError when cfg === undefined
+  const bundleCatFactoryStrictCfg = `'use strict';
+let callHistory = [];
+async function start(cfg) {
+  callHistory.push({ argCount: arguments.length, argType: typeof arguments[0] });
+  // Deliberately dereference cfg without default parameter (throws TypeError when cfg is undefined)
+  const keys = Object.keys(cfg);
+  const server = global.catServerFactory((req, res) => {
+    const u = new URL('http://127.0.0.1' + req.url);
+    if (req.method === 'GET' && u.pathname === '/t4') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({
+        sites: [
+          {
+            key: 'strict_cfg_site',
+            name: 'StrictCfgSite',
+            type: 4,
+            api: '/api/spider/strict/0',
+            ext: { callHistory, cfgKeys: keys }
+          }
+        ]
+      }));
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not_found' }));
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(3000, '0.0.0.0', resolve);
+  });
+}
+module.exports = { start };
+`;
+
+  // Bundle 2: CatVodSpiderios bundle with start(cfg = DEFAULT_CFG) calling server.listen() synchronously without awaiting
+  const bundleCatVodDefaultCfg = `'use strict';
+const DEFAULT_CFG = { mode: 'catvod_default', providers: ['quark', 'uc'] };
+let capturedArgs = -1;
+let capturedType = '';
+let capturedCfg = null;
+async function start(cfg = DEFAULT_CFG) {
+  capturedArgs = arguments.length;
+  capturedType = typeof arguments[0];
+  capturedCfg = cfg;
+  const server = global.catServerFactory((req, res) => {
+    const u = new URL('http://127.0.0.1' + req.url);
+    if (req.method === 'GET' && u.pathname === '/config') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({
+        video: {
+          sites: [
+            {
+              key: 'catvod_default_site',
+              name: 'CatVodDefault',
+              api: '/spider/catvod_default/0',
+              ext: { capturedArgs, capturedType, capturedCfg }
+            }
+          ]
+        }
+      }));
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not_found' }));
+  });
+  // Deliberately return before 'listening' fires to verify host.cjs waits up to 200ms before fallback
+  server.listen(3001, '0.0.0.0');
+}
+module.exports = { start };
+`;
+
+  const hashStrict = crypto.createHash('sha256').update(bundleCatFactoryStrictCfg, 'utf8').digest('hex');
+  const dirStrict = path.join(runtimeRoot, hashStrict);
+  fs.mkdirSync(dirStrict, { recursive: true });
+  fs.writeFileSync(path.join(dirStrict, 'index.cjs'), bundleCatFactoryStrictCfg, 'utf8');
+
+  const hashDefault = crypto.createHash('sha256').update(bundleCatVodDefaultCfg, 'utf8').digest('hex');
+  const dirDefault = path.join(runtimeRoot, hashDefault);
+  fs.mkdirSync(dirDefault, { recursive: true });
+  fs.writeFileSync(path.join(dirDefault, 'index.cjs'), bundleCatVodDefaultCfg, 'utf8');
+
+  const child = spawn(process.execPath, [path.join(catpawDir, 'host.cjs'), runtimeRoot, readyFile], {
+    stdio: ['pipe', 'pipe', 'pipe']
+  });
+  child.stdout.resume();
+  child.stderr.resume();
+
+  try {
+    const { port, secret } = await waitForReady(readyFile);
+
+    // 1. Strict cfg bundle must recover via automatic bundle.start({}) fallback and serve /t4
+    const respStrict = await httpReq(port, 'GET', `/${secret}/${hashStrict}/t4`);
+    assert.equal(respStrict.status, 200, `Expected 200 for strict cfg bundle, got ${respStrict.status}: ${respStrict.body}`);
+    const jsonStrict = JSON.parse(respStrict.body);
+    assert.equal(jsonStrict.sites.length, 1);
+    assert.equal(jsonStrict.sites[0].key, 'strict_cfg_site');
+    assert.deepEqual(jsonStrict.sites[0].ext.callHistory, [
+      { argCount: 0, argType: 'undefined' },
+      { argCount: 1, argType: 'object' }
+    ]);
+
+    // 2. CatVodSpiderios default cfg bundle (even without awaiting listen) must preserve 0-arg undefined + DEFAULT_CFG
+    const respDefault = await httpReq(port, 'GET', `/${secret}/${hashDefault}/t4`);
+    assert.equal(respDefault.status, 200, `Expected 200 for CatVodSpiderios default cfg bundle, got ${respDefault.status}: ${respDefault.body}`);
+    const jsonDefault = JSON.parse(respDefault.body);
+    assert.equal(jsonDefault.sites.length, 1);
+    assert.equal(jsonDefault.sites[0].key, 'catvod_default_site');
+    assert.equal(jsonDefault.sites[0].ext.capturedArgs, 0);
+    assert.equal(jsonDefault.sites[0].ext.capturedType, 'undefined');
+    assert.deepEqual(jsonDefault.sites[0].ext.capturedCfg, {
+      mode: 'catvod_default',
+      providers: ['quark', 'uc']
+    });
+
+    console.log(JSON.stringify({
+      ok: true,
+      strictCallCount: jsonStrict.sites[0].ext.callHistory.length,
+      defaultArgs: jsonDefault.sites[0].ext.capturedArgs,
+      defaultMode: jsonDefault.sites[0].ext.capturedCfg.mode
+    }));
+  } finally {
+    try { child.stdin.end(); } catch (_) {}
+    try { child.kill('SIGTERM'); } catch (_) {}
+    await new Promise(resolve => {
+      const t = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch (_) {}
+        resolve();
+      }, 2000);
+      child.once('exit', () => { clearTimeout(t); resolve(); });
+    });
+    fs.rmSync(runtimeRoot, { recursive: true, force: true });
+  }
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        res = self._run_node(script)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["strictCallCount"], 2)
+        self.assertEqual(res["defaultArgs"], 0)
+        self.assertEqual(res["defaultMode"], "catvod_default")
 
 
 if __name__ == "__main__":

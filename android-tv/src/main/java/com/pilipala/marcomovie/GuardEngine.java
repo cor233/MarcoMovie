@@ -81,8 +81,7 @@ final class GuardEngine {
         if (adapter == null) throw new IOException("此插件没有已审阅的移植适配器");
         if (hasUnsupportedOriginOverride(adapter, site))
             throw new IOException("此插件自定义 siteUrl 请使用原 Android 插件宿主");
-        String declaration =
-                site.jar != null && !site.jar.trim().isEmpty() ? site.jar : config.spider;
+        String declaration = site.primaryJar(config);
         // All acquisition, declared digest and ZIP checks occur before any permissible fallback.
         File artifact = CspEngine.obtain(context, declaration);
         if ((android.os.Build.VERSION.SDK_INT > 0 && deviceNodeUnavailable)

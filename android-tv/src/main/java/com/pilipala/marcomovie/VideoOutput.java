@@ -338,6 +338,56 @@ final class VideoOutput extends FrameLayout
         }
     }
 
+    interface EpisodePicture {
+        void accept(Bitmap bitmap);
+    }
+
+    /** One reduced SDR output image from this video surface; never copies the window or overlays. */
+    void readEpisodePicture(int width, int height, EpisodePicture callback) {
+        if (externalNativeRenderer
+                || hdrContent
+                || current == null
+                || !current.isValid()
+                || width <= 0
+                || height <= 0
+                || !isShown()
+                || !hasWindowFocus()
+                || (texture == null && (surfaceView == null || Build.VERSION.SDK_INT < 24))) {
+            callback.accept(null);
+            return;
+        }
+        double scale = Math.min(1, Math.min(240.0 / width, 135.0 / height));
+        final Bitmap bitmap =
+                Bitmap.createBitmap(
+                        Math.max(1, (int) Math.round(width * scale)),
+                        Math.max(1, (int) Math.round(height * scale)),
+                        Bitmap.Config.ARGB_8888);
+        final int token = frameGeneration;
+        try {
+            if (texture != null) {
+                Bitmap result = texture.getBitmap(bitmap);
+                if (result != bitmap) bitmap.recycle();
+                callback.accept(result);
+            } else {
+                PixelCopy.request(
+                        surfaceView,
+                        bitmap,
+                        result -> {
+                            if (result == PixelCopy.SUCCESS && token == frameGeneration)
+                                callback.accept(bitmap);
+                            else {
+                                bitmap.recycle();
+                                callback.accept(null);
+                            }
+                        },
+                        new Handler(Looper.getMainLooper()));
+            }
+        } catch (RuntimeException unavailable) {
+            if (!bitmap.isRecycled()) bitmap.recycle();
+            callback.accept(null);
+        }
+    }
+
     private void finishGlassFrame() {
         java.util.ArrayList<Runnable> callbacks = new java.util.ArrayList<>(frameWaiters);
         frameWaiters.clear();

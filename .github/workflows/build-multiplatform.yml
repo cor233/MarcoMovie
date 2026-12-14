@@ -33,6 +33,7 @@ on:
       - "shared/**"
       - "scripts/**"
       - ".github/workflows/build-multiplatform.yml"
+      - ".github/workflows/build-ios-ipa.yml"
     tags:
       - "v*"
 
@@ -134,9 +135,11 @@ jobs:
       - name: Run standalone macOS runner regression checks
         if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'desktop' || inputs.target == 'macos'
         run: python -m unittest discover -s macos -p "test_*.py"
+      - name: Run Flutter (Windows / HarmonyOS) runner regression checks
+        if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'desktop' || inputs.target == 'windows' || inputs.target == 'harmonyos'
+        run: python -m unittest discover -s flutter -p "test_*.py"
       - name: Run cross-platform script & runner regression checks
         run: |
-          python -m unittest discover -s flutter -p "test_*.py"
           python scripts/test_movie_mirror.py
           python scripts/test_platform_packages.py
           python scripts/test_ios_python_packaging.py
@@ -157,6 +160,7 @@ jobs:
           python scripts/test_guard_bootstrap.py
           python scripts/test_appgz_host.py
       - name: Run Flutter tri-platform conformance tests
+        if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'desktop' || inputs.target == 'windows' || inputs.target == 'harmonyos'
         working-directory: flutter
         run: |
           python prepare_platform.py
@@ -370,7 +374,7 @@ jobs:
     name: Build macOS Desktop (Apple Silicon & Intel)
     needs: [verify-and-checks]
     runs-on: macos-15-intel
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -382,6 +386,8 @@ jobs:
           flutter-version: "3.38.9"
       - name: Generate platform runner & build macOS release
         working-directory: macos
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eo pipefail
           python3 prepare_platform.py
@@ -510,9 +516,32 @@ jobs:
           lipo -info "$UNZIPPED_APP/Contents/Frameworks/node/bin/node" | grep -q "x86_64"
           python3 -c 'import pathlib, sys; assert b"pgssub" in pathlib.Path(sys.argv[1]).read_bytes(), "pgssub decoder missing"' "$UNZIPPED_APP/Contents/Frameworks/Avcodec.framework/Versions/A/Avcodec"
           echo "AVCODEC_PGSSUB_DECODER=PASS" | tee -a "$REPORT"
-          # Ensure ffprobe/ffmpeg are available on macOS runner for separate-audio HLS & unmodified Mpv verification
+          # Ensure ffprobe/ffmpeg are available on macOS runner for separate-audio HLS & unmodified Mpv verification.
+          # Homebrew dropped Intel macOS 15 bottles for ffmpeg/openssl@4 (triggering 1h+ source builds), so fetch
+          # SHA-256 verified prebuilt static macOS x86_64 binaries directly from GitHub Releases.
           if ! command -v ffprobe >/dev/null 2>&1 || ! command -v ffmpeg >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ffmpeg
+            FFBIN_DIR="$RUNNER_TEMP/ffmpeg-prebuilt"
+            mkdir -p "$FFBIN_DIR"
+            gh release download v6.1 --repo ffbinaries/ffbinaries-prebuilt \
+              --pattern 'ffmpeg-6.1-macos-64.zip' \
+              --pattern 'ffprobe-6.1-macos-64.zip' \
+              --dir "$FFBIN_DIR" --clobber
+            python3 - "$FFBIN_DIR" <<'PY'
+          import hashlib, pathlib, sys
+          base = pathlib.Path(sys.argv[1])
+          expected = {
+              "ffmpeg-6.1-macos-64.zip": "ffcd56ce5ef50c4d36d675b0ee80674f5a0869f94746460ff5d058a33cbd3128",
+              "ffprobe-6.1-macos-64.zip": "878ab8787ca6c48a11cb668c01d544be4c1bf655637d719cdf3b3179841545f2",
+          }
+          for name, digest in expected.items():
+              actual = hashlib.sha256((base / name).read_bytes()).hexdigest()
+              if actual != digest:
+                  raise SystemExit(f"SHA-256 mismatch for {name}: expected {digest}, got {actual}")
+          PY
+            unzip -oq "$FFBIN_DIR/ffmpeg-6.1-macos-64.zip" -d "$FFBIN_DIR"
+            unzip -oq "$FFBIN_DIR/ffprobe-6.1-macos-64.zip" -d "$FFBIN_DIR"
+            chmod +x "$FFBIN_DIR/ffmpeg" "$FFBIN_DIR/ffprobe"
+            export PATH="$FFBIN_DIR:$PATH"
           fi
           echo "=== ffprobe Availability ===" | tee -a "$REPORT"
           ffprobe -version | head -n 1 | tee -a "$REPORT"
@@ -582,150 +611,8 @@ jobs:
 
   build-ios:
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'ios'
-    name: Build iOS & iPadOS Native (.ipa unsigned, Xcode 26 / iOS 15.0+ & Liquid Glass SDK)
     needs: [verify-and-checks]
-    runs-on: macos-26
-    timeout-minutes: 60
-    env:
-      MARCOMOVIE_IOS_MIN_TARGET: "15.0"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Select newest installed Xcode 26 (iOS 26 Liquid Glass SDK)
-        run: |
-          BEST_XCODE=""
-          for candidate in $(ls -d /Applications/Xcode_26*.app /Applications/Xcode.app 2>/dev/null | sort -V); do
-            if [ -x "$candidate/Contents/Developer/usr/bin/xcodebuild" ]; then
-              VER=$("$candidate/Contents/Developer/usr/bin/xcodebuild" -version 2>/dev/null | head -n 1 || true)
-              case "$VER" in
-                "Xcode 26"*) BEST_XCODE="$candidate" ;;
-              esac
-            fi
-          done
-          if [ -n "$BEST_XCODE" ]; then
-            echo "Selecting Xcode toolchain: $BEST_XCODE"
-            sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
-          fi
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-      - name: Fetch verified iOS native runtime inputs (CPython + CatPaw + libmpv v0.6.0)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 - <<'PY'
-          import hashlib, subprocess
-          from pathlib import Path
-          from urllib.parse import urlsplit
-          from scripts.ios_cpython.run_cpython_probe import URL, SHA256
-          from scripts.prepare_catpaw_runtime import ASSETS
-          for url, expected, folder in [(URL, SHA256, Path('tools/python-ios')), (*ASSETS['ios'], Path('tools/catpaw'))]:
-              parts = urlsplit(url).path.strip('/').split('/')
-              if urlsplit(url).hostname != 'github.com' or len(parts) != 6 or parts[2:4] != ['releases', 'download']:
-                  raise ValueError('Expected a pinned GitHub release asset')
-              folder.mkdir(parents=True, exist_ok=True)
-              target = folder / parts[-1]
-              if not target.exists():
-                  subprocess.run(['gh', 'release', 'download', parts[4], '--repo', '/'.join(parts[:2]),
-                                  '--pattern', parts[-1], '--dir', str(folder)], check=True, timeout=180)
-              if hashlib.sha256(target.read_bytes()).hexdigest() != expected:
-                  raise ValueError('Runtime asset SHA-256 mismatch')
-          PY
-          python3 ios/prepare_ios.py --fetch-mpv-dir ios/Stage/mpv-xcframeworks
-      - name: Identify iOS Python stage inputs and toolchain
-        id: ios-python-cache-key
-        run: |
-          python3 -m unittest scripts.test_ios_runtime_cache
-          python3 scripts/ios_runtime_cache.py key --target device --arch arm64 --github-output "$GITHUB_OUTPUT"
-      - name: Restore exact iOS Python stage
-        id: ios-python-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ios/Stage/python-runtime
-          key: ${{ steps.ios-python-cache-key.outputs.key }}
-      - name: Prepare verified iOS Python stage
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 scripts/ios_runtime_cache.py validate --stage-dir ios/Stage/python-runtime --target device --arch arm64
-          python3 scripts/prepare_ios_python_runtime.py prepare --stage-dir ios/Stage/python-runtime --frameworks ios/Stage/python-frameworks
-      - name: Save verified iOS Python stage
-        if: steps.ios-python-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ios/Stage/python-runtime
-          key: ${{ steps.ios-python-cache-key.outputs.key }}
-      - name: Stage CatPaw NodeMobile XCFramework & prepare native iOS Xcode project
-        run: |
-          python3 scripts/prepare_catpaw_runtime.py --platform ios --destination ios/Stage/catpaw-frameworks
-          python3 ios/prepare_ios.py \
-            --min-ios 15.0 \
-            --sdk iphoneos \
-            --python-stage-dir ios/Stage/python-runtime \
-            --catpaw-frameworks-dir ios/Stage/catpaw-frameworks \
-            --mpv-xcframeworks-dir ios/Stage/mpv-xcframeworks
-      - name: Run MarcoIOSCore Swift unit & conformance tests
-        working-directory: ios
-        run: swift test --verbose
-      - name: Build native iOS Release .app, embed runtimes & pack verified IPA
-        run: |
-          set -euo pipefail
-          VERSION=$(python3 -c "import json; print(json.load(open('ios/edition-versions.json'))['ios']['versionName'])")
-          BUILD_NUM=$(python3 -c "import json; print(json.load(open('ios/edition-versions.json'))['ios']['buildNumber'])")
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-          if ! xcodebuild \
-            -project ios/RunnerProject/MarcoMovieIOS.xcodeproj \
-            -scheme MarcoMovieIOS \
-            -sdk iphoneos \
-            -configuration Release \
-            -derivedDataPath ios/DerivedData \
-            MARKETING_VERSION="$VERSION" \
-            CURRENT_PROJECT_VERSION="$BUILD_NUM" \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            build > ios/build-ios.log 2>&1; then
-            echo "=== xcodebuild Release failed; last 200 lines of ios/build-ios.log ===" >&2
-            tail -n 200 ios/build-ios.log >&2
-            exit 1
-          fi
-          APP_PATH="ios/DerivedData/Build/Products/Release-iphoneos/MarcoMovieIOS.app"
-          python3 ios/prepare_ios.py \
-            --embed-runtimes \
-            --app "$APP_PATH" \
-            --sdk iphoneos \
-            --python-stage-dir ios/Stage/python-runtime \
-            --catpaw-frameworks-dir ios/Stage/catpaw-frameworks \
-            --mpv-xcframeworks-dir ios/Stage/mpv-xcframeworks
-          mkdir -p ios/dist
-          IPA_NAME="MarcoMovie-$VERSION-ios-unsigned.ipa"
-          python3 ios/patch_ios_ipa.py "$APP_PATH" \
-            --min-ios 15.0 \
-            --expected-version "$VERSION" \
-            --expected-build "$BUILD_NUM" \
-            --ipa "ios/dist/$IPA_NAME"
-          (cd ios/dist && shasum -a 256 "$IPA_NAME" > "$IPA_NAME.sha256")
-          cat "ios/dist/$IPA_NAME.sha256"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: MarcoMovie-iOS-iPadOS-IPA
-          path: |
-            ios/dist/MarcoMovie-*-ios-unsigned.ipa
-            ios/dist/MarcoMovie-*-ios-unsigned.ipa.sha256
-      - name: Retain iOS build diagnostics on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: iOS-build-diagnostics
-          retention-days: 7
-          if-no-files-found: ignore
-          path: |
-            ios/build-ios.log
-            ios/Stage/python-runtime/crypto-logs/*.log
-            ios/Stage/python-runtime/lxml-logs/*.log
-            ios/Stage/python-runtime/lxml-logs/*.json
+    uses: ./.github/workflows/build-ios-ipa.yml
 
   build-ios14:
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'ios'

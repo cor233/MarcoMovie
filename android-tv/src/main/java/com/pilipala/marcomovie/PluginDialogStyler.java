@@ -741,6 +741,7 @@ final class PluginDialogStyler {
     }
 
     private static boolean dispatchingDismissBack;
+
     private static void dismissPluginDecor(ViewGroup decor, ViewGroup content) {
         if (decor == null || !decor.isAttachedToWindow()) return;
         try {
@@ -1062,7 +1063,8 @@ final class PluginDialogStyler {
                         decor.setFocusableInTouchMode(true);
                         decor.setOnKeyListener(
                                 (v, keyCode, event) -> {
-                                    if (!dispatchingDismissBack && keyCode == KeyEvent.KEYCODE_BACK
+                                    if (!dispatchingDismissBack
+                                            && keyCode == KeyEvent.KEYCODE_BACK
                                             && event.getAction() == KeyEvent.ACTION_UP) {
                                         dismissPluginDecor(decor, content);
                                         return true;
@@ -1236,7 +1238,8 @@ final class PluginDialogStyler {
         squareBg.setColor(0xf5191d28);
         squareBg.setCornerRadius(a.dp(16));
         squareBg.setStroke(Math.max(1, a.dp(1)), 0x46ffffff);
-        cardRoot.setBackground(TvGlassTier.createLiquidPanel(a, a.dp(16), TvGlassTier.currentTier(a)));
+        cardRoot.setBackground(
+                TvGlassTier.createLiquidPanel(a, a.dp(16), TvGlassTier.currentTier(a)));
         cardRoot.setPadding(pad, pad, pad, pad);
         cardRoot.setMinimumWidth(0);
         cardRoot.setMinimumHeight(0);
@@ -1279,7 +1282,9 @@ final class PluginDialogStyler {
         cardRoot.setFocusableInTouchMode(true);
         cardRoot.setOnKeyListener(
                 (v, keyCode, event) -> {
-                    if (!dispatchingDismissBack && (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE)
+                    if (!dispatchingDismissBack
+                            && (keyCode == KeyEvent.KEYCODE_BACK
+                                    || keyCode == KeyEvent.KEYCODE_ESCAPE)
                             && event.getAction() == KeyEvent.ACTION_UP) {
                         dismissPluginDecor(decor, content);
                         return true;
@@ -1444,7 +1449,10 @@ final class PluginDialogStyler {
                             new int[] {0xf524242a, 0xf816161b});
             glassCard.setCornerRadius(a.dp(24));
             glassCard.setStroke(Math.max(1, a.dp(0.9f)), 0x34ffffff);
-            cardRoot.setBackground(a.isTvDevice() ? TvGlassTier.createLiquidPanel(a, a.dp(24), TvGlassTier.currentTier(a)) : glassCard);
+            cardRoot.setBackground(
+                    a.isTvDevice()
+                            ? TvGlassTier.createLiquidPanel(a, a.dp(24), TvGlassTier.currentTier(a))
+                            : glassCard);
             boolean tv = a.isTvDevice();
             cardRoot.setPadding(
                     a.dp(tv ? 20 : 16), a.dp(tv ? 16 : 16), a.dp(tv ? 20 : 16), a.dp(tv ? 14 : 14));
@@ -1914,8 +1922,7 @@ final class PluginDialogStyler {
         return false;
     }
 
-    static boolean shouldPreserveRowWidgetWidth(
-            View c, int lpWidthPx, int maxFixedBadgePx) {
+    static boolean shouldPreserveRowWidgetWidth(View c, int lpWidthPx, int maxFixedBadgePx) {
         if (c == null) return false;
         if (isPluginToggleWidget(c)) return true;
         if (c instanceof TextView && !(c instanceof EditText)) {
@@ -2001,7 +2008,8 @@ final class PluginDialogStyler {
         int maxFixedBadgePx = a.dp(64);
         boolean isTwoColWithTrailingControl =
                 visible.size() == 2
-                        && (visible.get(0) instanceof TextView || visible.get(0) instanceof ViewGroup)
+                        && (visible.get(0) instanceof TextView
+                                || visible.get(0) instanceof ViewGroup)
                         && !(visible.get(0) instanceof EditText)
                         && (isPluginToggleWidget(visible.get(1))
                                 || (visible.get(1) instanceof TextView
@@ -2588,8 +2596,7 @@ final class PluginDialogStyler {
             canvas.drawCircle(cx, cy, thumbR, thumbPaint);
 
             textPaint.setTextSize(Math.max(dpPx(10f), Math.min(dpPx(12.5f), h * 0.40f)));
-            textPaint.setColor(
-                    checked ? (drawFocusStroke ? 0xffffffff : 0xff4ade80) : 0xffeef2f7);
+            textPaint.setColor(checked ? (drawFocusStroke ? 0xffffffff : 0xff4ade80) : 0xffeef2f7);
             String label = checked ? "开启" : "关闭";
             float textCenterX =
                     checked
@@ -2970,10 +2977,7 @@ final class PluginDialogStyler {
                         || "停用".equals(label)
                         || "OFF".equalsIgnoreCase(label);
         boolean positive =
-                label.contains("已登录")
-                        || label.contains("启用中")
-                        || label.contains("已启用")
-                        || toggleOn;
+                label.contains("已登录") || label.contains("启用中") || label.contains("已启用") || toggleOn;
         boolean cancel = isCancelLabel(label) || toggleOff;
 
         int fill;

@@ -6,5 +6,6 @@
 #import "MMPythonNativeBridge.h"
 #import "MMCatpawNativeBridge.h"
 #import "MMMpvNativeBridge.h"
+#import "MMFoldableDisplayBridge.h"
 
 #endif /* MARCO_NATIVE_BRIDGES_H */

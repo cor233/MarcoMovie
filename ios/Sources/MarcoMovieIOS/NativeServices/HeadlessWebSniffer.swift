@@ -773,13 +773,42 @@ public final class HeadlessMediaWebSniffer: NSObject, WKNavigationDelegate, WKUI
         completeWithMedia(url: mediaUrl, referer: referer)
     }
 
+    private func deriveOriginHeader(referer: String) -> String? {
+        if let existing = headers.first(where: { $0.key.lowercased() == "origin" })?.value
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !existing.isEmpty
+        {
+            return existing
+        }
+        let candidateUrl = URL(string: referer) ?? targetUrl
+        guard let scheme = candidateUrl.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = candidateUrl.host,
+              !host.isEmpty
+        else {
+            return nil
+        }
+        if let port = candidateUrl.port {
+            let isDefaultPort = (scheme == "http" && port == 80) || (scheme == "https" && port == 443)
+            return isDefaultPort ? "\(scheme)://\(host)" : "\(scheme)://\(host):\(port)"
+        }
+        return "\(scheme)://\(host)"
+    }
+
     private func completeWithMedia(url: URL, referer: String) {
         guard !completed else { return }
         let mediaHost = (url.host ?? "").lowercased()
+        var baseHeaders: [String: String] = [
+            "Referer": referer,
+            "User-Agent": effectiveUa,
+        ]
+        if let origin = deriveOriginHeader(referer: referer) {
+            baseHeaders["Origin"] = origin
+        }
         guard let store = dataStore?.httpCookieStore else {
             finish(with: SniffedMediaResult(
                 url: url.absoluteString,
-                headers: ["Referer": referer, "User-Agent": effectiveUa]
+                headers: baseHeaders
             ))
             return
         }
@@ -799,10 +828,7 @@ public final class HeadlessMediaWebSniffer: NSObject, WKNavigationDelegate, WKUI
                     cookiePairs.append("\(c.name)=\(c.value)")
                 }
             }
-            var outHeaders: [String: String] = [
-                "Referer": referer,
-                "User-Agent": self.effectiveUa,
-            ]
+            var outHeaders = baseHeaders
             if !cookiePairs.isEmpty {
                 outHeaders["Cookie"] = cookiePairs.joined(separator: "; ")
             }

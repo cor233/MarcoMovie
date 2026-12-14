@@ -43,7 +43,7 @@ final class PlaybackControls {
     final LinearLayout dockOverlay;
     final SeekBar timeline;
     final SubtitleOverlayView subtitle;
-    final VideoOutput surface;
+    VideoOutput surface;
     final PlaybackEffects effects = new PlaybackEffects();
     final DanmakuView danmaku;
     boolean danmakuLoaded;
@@ -2674,6 +2674,10 @@ final class PlaybackControls {
     }
 
     private Dialog openMobilePlayerSheet(String title, View content) {
+        return openMobilePlayerSheet(title, content, null);
+    }
+
+    private Dialog openMobilePlayerSheet(String title, View content, Runnable onBack) {
         if (activeDialog != null) {
             activeDialog.dismiss();
             activeDialog = null;
@@ -2688,7 +2692,7 @@ final class PlaybackControls {
         hideButtonTooltip(true);
         if (a.hideControls != null) a.ui.removeCallbacks(a.hideControls);
         final Dialog[] holder = new Dialog[1];
-        holder[0] = MobileBottomSheet.showPlayerSheet(a, title, content, true);
+        holder[0] = MobileBottomSheet.showPlayerSheet(a, title, content, true, onBack);
         holder[0].setOnDismissListener(
                 d -> {
                     if (activeDialog == holder[0]) {
@@ -3367,25 +3371,19 @@ final class PlaybackControls {
             tRow.setBackground(a.bg(rowBg, 11));
             TextView lbl = a.text(toggleNames[i], 13.5f, textPrimary);
             tRow.addView(lbl, new LinearLayout.LayoutParams(0, -2, 1f));
-            final TextView stateBadge = a.text("", 11.5f, textPrimary);
-            stateBadge.setTypeface(null, android.graphics.Typeface.BOLD);
-            stateBadge.setPadding(a.dp(10), a.dp(4), a.dp(10), a.dp(4));
-            final Runnable paintBadge =
-                    () -> {
-                        boolean on = checked[0];
-                        stateBadge.setText(on ? "显示" : "隐藏");
-                        stateBadge.setTextColor(on ? p.accentOnFill : textSecondary);
-                        stateBadge.setBackground(a.bg(on ? accent : pillBg, 999));
-                    };
-            paintBadge.run();
-            tRow.addView(stateBadge);
+            final UiWidgets.IosSwitchView iosSw = new UiWidgets.IosSwitchView(a, checked[0]);
+            iosSw.setForceDarkSurface(darkSurface);
+            iosSw.setTag("ios-switch-view");
+            LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(a.dp(46), a.dp(27));
+            swLp.leftMargin = a.dp(10);
+            tRow.addView(iosSw, swLp);
             MobileMotion.bindPress(tRow, 0.97f);
             tRow.setOnClickListener(
                     v -> {
                         checked[0] = !checked[0];
                         if (checked[0]) toggleMaskHolder[0] |= flag;
                         else toggleMaskHolder[0] &= ~flag;
-                        paintBadge.run();
+                        iosSw.setChecked(checked[0], !MobileMotion.isReduced(a));
                     });
             LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, -2);
             tlp.bottomMargin = a.dp(6);
@@ -3476,10 +3474,14 @@ final class PlaybackControls {
                             a.toast("已恢复默认播放页 HUD 按钮");
                         });
 
-        dlgRef[0] = openMobilePlayerSheet("自定义播放页 HUD 按钮", root);
+        dlgRef[0] = openMobilePlayerSheet("自定义 HUD 按钮", root, this::showMobileMoreSheet);
     }
 
     private void showMobileCornerHudPositionSheet() {
+        showMobileCornerHudPositionSheet(this::showMobileHudDisplaySubSheet);
+    }
+
+    private void showMobileCornerHudPositionSheet(Runnable onBack) {
         final int accent = MobileTheme.of(a).accent;
         final Dialog[] dlgRef = new Dialog[1];
         final int[] curAnchor = {
@@ -3670,7 +3672,7 @@ final class PlaybackControls {
         root.addView(resetBtn, new LinearLayout.LayoutParams(-1, -2));
 
         syncUi.run();
-        dlgRef[0] = openMobilePlayerSheet("调整状态信息显示位置", root);
+        dlgRef[0] = openMobilePlayerSheet("状态信息显示位置", root, onBack);
     }
 
     private String lastVideoTrackSelectionRecord = "";
@@ -3681,10 +3683,9 @@ final class PlaybackControls {
 
     private View buildMobileMoreToggleRow(
             int icon, String title, boolean initialOn, ToggleStateAction action) {
-        final boolean[] state = {initialOn};
         LinearLayout row = a.row();
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(a.dp(14), a.dp(12), a.dp(14), a.dp(12));
+        row.setPadding(a.dp(14), a.dp(11), a.dp(14), a.dp(11));
         MobileIcons.IconView iv = MobileIcons.create(a, icon, 18f, 0xFFD8DEE9);
         LinearLayout.LayoutParams iLp = new LinearLayout.LayoutParams(a.dp(18), a.dp(18));
         iLp.rightMargin = a.dp(12);
@@ -3693,26 +3694,747 @@ final class PlaybackControls {
         titleView.setSingleLine(true);
         titleView.setEllipsize(TextUtils.TruncateAt.END);
         row.addView(titleView, new LinearLayout.LayoutParams(0, -2, 1f));
-        final TextView badge = a.text("", 12f, MainActivity.WHITE);
-        badge.setTypeface(null, android.graphics.Typeface.BOLD);
-        badge.setPadding(a.dp(10), a.dp(4), a.dp(10), a.dp(4));
-        final Runnable paintState =
-                () -> {
-                    boolean on = state[0];
-                    badge.setText(on ? "已开启" : "已关闭");
-                    badge.setTextColor(on ? MobileTheme.of(a).accentOnFill : 0xFFA5B0C2);
-                    badge.setBackground(a.bg(on ? MobileTheme.of(a).accent : 0x26FFFFFF, 999));
-                };
-        paintState.run();
-        row.addView(badge, new LinearLayout.LayoutParams(-2, -2));
+        final UiWidgets.IosSwitchView iosSw = new UiWidgets.IosSwitchView(a, initialOn);
+        iosSw.setForceDarkSurface(true);
+        iosSw.setTag("ios-switch-view");
+        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(a.dp(46), a.dp(27));
+        swLp.leftMargin = a.dp(10);
+        row.addView(iosSw, swLp);
         MobileMotion.bindPress(row, 0.98f);
         row.setOnClickListener(
                 v -> {
-                    state[0] = !state[0];
-                    paintState.run();
-                    action.onToggle(state[0]);
+                    boolean next = !iosSw.isChecked();
+                    iosSw.setChecked(next, !MobileMotion.isReduced(a));
+                    action.onToggle(next);
                 });
         return row;
+    }
+
+    static LinearLayout buildArtisticWatermarkConfigContent(
+            final MainActivity a,
+            final boolean darkSheet,
+            final String previewTitle,
+            final Runnable onChanged) {
+        final MobileTheme.Palette p = MobileTheme.of(a);
+        final int accent = p.accent;
+        final int textPrimary = darkSheet ? MainActivity.WHITE : p.textPrimary;
+        final int textSecondary = darkSheet ? 0xFFB8C0D2 : p.textSecondary;
+        final int pillBg = darkSheet ? 0x1EFFFFFF : (p.isDark ? 0x1EFFFFFF : 0x14000000);
+
+        final int[] curMode = {
+            MobilePlayerOverlay.clampWatermarkMode(
+                    a.mobilePrefs()
+                            .getInt(
+                                    Prefs.PLAYER_ARTISTIC_WATERMARK_MODE,
+                                    MobilePlayerOverlay.WATERMARK_MODE_ALWAYS))
+        };
+        final int[] curPos = {
+            MobilePlayerOverlay.clampWatermarkPos(
+                    a.mobilePrefs()
+                            .getInt(
+                                    Prefs.PLAYER_ARTISTIC_WATERMARK_POS,
+                                    MobilePlayerOverlay.WATERMARK_POS_TOP_LEFT))
+        };
+        final int[] curScale = {
+            MobilePlayerOverlay.clampWatermarkScale(
+                    a.mobilePrefs()
+                            .getInt(
+                                    Prefs.PLAYER_ARTISTIC_WATERMARK_SCALE,
+                                    MobilePlayerOverlay.WATERMARK_SCALE_DEFAULT))
+        };
+
+        LinearLayout root = a.vertical();
+        root.setTag("artistic-watermark-config");
+
+        TextView desc =
+                a.text(
+                        "播放时在角落浮现透明片名艺术字（支持 TMDB ClearLogo 与自动排版），播放栏展开时自动避让。",
+                        12.5f,
+                        textSecondary);
+        desc.setPadding(a.dp(2), 0, a.dp(2), a.dp(10));
+        root.addView(desc);
+
+        // Live 16:9 cinema preview box
+        final FrameLayout previewStage = new FrameLayout(a);
+        previewStage.setBackground(a.bg(0xFF0A0E16, 12));
+        final String sampleText =
+                previewTitle != null && !previewTitle.trim().isEmpty()
+                        ? previewTitle.trim()
+                        : "MARCO 影院";
+        final MobileArtisticTitleView previewWm = new MobileArtisticTitleView(a);
+        previewWm.showFallbackNow(sampleText, "");
+        FrameLayout.LayoutParams pvWmLp =
+                new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.LEFT);
+        previewStage.addView(previewWm, pvWmLp);
+        final TextView previewBadge = a.text("", 10.5f, 0xCCFFFFFF);
+        previewBadge.setPadding(a.dp(8), a.dp(3), a.dp(8), a.dp(3));
+        previewBadge.setBackground(a.bg(0x70000000, 999));
+        FrameLayout.LayoutParams pvBadgeLp =
+                new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.RIGHT);
+        pvBadgeLp.setMargins(0, a.dp(8), a.dp(8), 0);
+        previewStage.addView(previewBadge, pvBadgeLp);
+        LinearLayout.LayoutParams stageLp = new LinearLayout.LayoutParams(-1, a.dp(122));
+        stageLp.bottomMargin = a.dp(12);
+        root.addView(previewStage, stageLp);
+
+        // Mode selector (常显 / 渐隐 / 不显)
+        TextView modeHdr = a.text("显示模式", 13f, textPrimary);
+        modeHdr.setTypeface(null, android.graphics.Typeface.BOLD);
+        modeHdr.setPadding(a.dp(2), 0, a.dp(2), a.dp(7));
+        root.addView(modeHdr);
+
+        final int[] modes = {
+            MobilePlayerOverlay.WATERMARK_MODE_ALWAYS,
+            MobilePlayerOverlay.WATERMARK_MODE_FADE,
+            MobilePlayerOverlay.WATERMARK_MODE_OFF
+        };
+        final TextView[] modeChips = new TextView[modes.length];
+        LinearLayout modeRow = a.row();
+        modeRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        // Position selector (左上角 / 左下角 / 右下角)
+        TextView posHdr = a.text("显示位置", 13f, textPrimary);
+        posHdr.setTypeface(null, android.graphics.Typeface.BOLD);
+        posHdr.setPadding(a.dp(2), a.dp(10), a.dp(2), a.dp(7));
+
+        final int[] positions = {
+            MobilePlayerOverlay.WATERMARK_POS_TOP_LEFT,
+            MobilePlayerOverlay.WATERMARK_POS_BOTTOM_LEFT,
+            MobilePlayerOverlay.WATERMARK_POS_BOTTOM_RIGHT
+        };
+        final TextView[] posChips = new TextView[positions.length];
+        LinearLayout posRow = a.row();
+        posRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        // Linear scale slider (50% - 180%)
+        LinearLayout scaleHeader = a.row();
+        scaleHeader.setGravity(Gravity.CENTER_VERTICAL);
+        scaleHeader.setPadding(a.dp(2), a.dp(12), a.dp(2), a.dp(4));
+        TextView scaleTitle = a.text("艺术字大小", 13f, textPrimary);
+        scaleTitle.setTypeface(null, android.graphics.Typeface.BOLD);
+        scaleHeader.addView(scaleTitle, new LinearLayout.LayoutParams(0, -2, 1f));
+        final TextView scaleValLbl = a.text(curScale[0] + "%", 12.5f, accent);
+        scaleValLbl.setTypeface(null, android.graphics.Typeface.BOLD);
+        scaleHeader.addView(scaleValLbl);
+
+        final SeekBar scaleBar = new SeekBar(a);
+        scaleBar.setMax(
+                MobilePlayerOverlay.WATERMARK_SCALE_MAX - MobilePlayerOverlay.WATERMARK_SCALE_MIN);
+        scaleBar.setProgress(curScale[0] - MobilePlayerOverlay.WATERMARK_SCALE_MIN);
+        UiCompat.tintSeekBar(scaleBar, accent, Color.WHITE);
+
+        final Runnable refreshPreview =
+                () -> {
+                    for (int i = 0; i < modes.length; i++) {
+                        boolean sel = modes[i] == curMode[0];
+                        modeChips[i].setTextColor(sel ? p.accentOnFill : textPrimary);
+                        modeChips[i].setBackground(a.bg(sel ? accent : pillBg, 999));
+                    }
+                    boolean enabled = curMode[0] != MobilePlayerOverlay.WATERMARK_MODE_OFF;
+                    posRow.setAlpha(enabled ? 1f : 0.45f);
+                    scaleBar.setEnabled(enabled);
+                    scaleHeader.setAlpha(enabled ? 1f : 0.45f);
+                    for (int i = 0; i < positions.length; i++) {
+                        boolean sel = positions[i] == curPos[0];
+                        posChips[i].setTextColor(sel ? p.accentOnFill : textPrimary);
+                        posChips[i].setBackground(a.bg(sel ? accent : pillBg, 999));
+                    }
+                    scaleValLbl.setText(curScale[0] + "%");
+                    previewBadge.setText(
+                            MobilePlayerOverlay.describeWatermarkSummary(
+                                    curMode[0], curPos[0], curScale[0]));
+                    if (!enabled) {
+                        previewWm.setVisibility(View.GONE);
+                        return;
+                    }
+                    previewWm.setVisibility(View.VISIBLE);
+                    previewWm.setAlpha(
+                            curMode[0] == MobilePlayerOverlay.WATERMARK_MODE_FADE
+                                    ? MobilePlayerOverlay.WATERMARK_ALPHA_FADE
+                                    : MobilePlayerOverlay.WATERMARK_ALPHA_ALWAYS);
+                    float density = Math.max(1f, a.getResources().getDisplayMetrics().density);
+                    int[] fullBox = MobilePlayerOverlay.computeWatermarkBoxPx(curScale[0], density);
+                    int pvW = Math.max(a.dp(42), Math.round(fullBox[0] * 0.56f));
+                    int pvH = Math.max(a.dp(16), Math.round(fullBox[1] * 0.56f));
+                    previewWm.configureWatermarkLayout(
+                            pvW,
+                            pvH,
+                            curPos[0] == MobilePlayerOverlay.WATERMARK_POS_BOTTOM_RIGHT,
+                            curPos[0] == MobilePlayerOverlay.WATERMARK_POS_TOP_LEFT,
+                            (curScale[0] / 100f) * 0.62f,
+                            true);
+                    previewStage.post(
+                            () -> {
+                                int sw = previewStage.getWidth();
+                                int sh = previewStage.getHeight();
+                                if (sw <= 0 || sh <= 0) return;
+                                previewWm.measure(
+                                        View.MeasureSpec.makeMeasureSpec(
+                                                pvW, View.MeasureSpec.AT_MOST),
+                                        View.MeasureSpec.makeMeasureSpec(
+                                                pvH, View.MeasureSpec.AT_MOST));
+                                int mw = Math.max(a.dp(24), previewWm.getMeasuredWidth());
+                                int mh = Math.max(a.dp(14), previewWm.getMeasuredHeight());
+                                MobilePlayerOverlay.CornerPlacement cp =
+                                        MobilePlayerOverlay.computeWatermarkPlacement(
+                                                sw, sh, mw, mh, 0, 0, 0, 0, curPos[0], a.dp(10),
+                                                a.dp(10), a.dp(4));
+                                FrameLayout.LayoutParams flp =
+                                        (FrameLayout.LayoutParams) previewWm.getLayoutParams();
+                                flp.gravity = Gravity.TOP | Gravity.LEFT;
+                                flp.setMargins(cp.leftPx, cp.topPx, 0, 0);
+                                previewWm.setLayoutParams(flp);
+                            });
+                };
+
+        final Runnable persistAndApply =
+                () -> {
+                    a.mobilePrefs()
+                            .edit()
+                            .putInt(Prefs.PLAYER_ARTISTIC_WATERMARK_MODE, curMode[0])
+                            .putInt(Prefs.PLAYER_ARTISTIC_WATERMARK_POS, curPos[0])
+                            .putInt(Prefs.PLAYER_ARTISTIC_WATERMARK_SCALE, curScale[0])
+                            .apply();
+                    refreshPreview.run();
+                    if (a.mobilePlayerOverlay != null) {
+                        a.mobilePlayerOverlay.applyWatermarkPrefsNow();
+                    }
+                    if (onChanged != null) onChanged.run();
+                };
+
+        for (int i = 0; i < modes.length; i++) {
+            final int modeVal = modes[i];
+            TextView chip =
+                    a.text(MobilePlayerOverlay.watermarkModeLabel(modeVal), 13f, textPrimary);
+            chip.setTypeface(null, android.graphics.Typeface.BOLD);
+            chip.setGravity(Gravity.CENTER);
+            chip.setSingleLine(true);
+            chip.setPadding(a.dp(8), a.dp(9), a.dp(8), a.dp(9));
+            MobileMotion.bindPress(chip, 0.94f);
+            chip.setOnClickListener(
+                    v -> {
+                        curMode[0] = modeVal;
+                        persistAndApply.run();
+                    });
+            modeChips[i] = chip;
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, -2, 1f);
+            if (i > 0) clp.leftMargin = a.dp(8);
+            modeRow.addView(chip, clp);
+        }
+        root.addView(modeRow, new LinearLayout.LayoutParams(-1, -2));
+
+        root.addView(posHdr);
+        for (int i = 0; i < positions.length; i++) {
+            final int posVal = positions[i];
+            TextView chip = a.text(MobilePlayerOverlay.watermarkPosLabel(posVal), 13f, textPrimary);
+            chip.setGravity(Gravity.CENTER);
+            chip.setSingleLine(true);
+            chip.setPadding(a.dp(8), a.dp(9), a.dp(8), a.dp(9));
+            MobileMotion.bindPress(chip, 0.94f);
+            chip.setOnClickListener(
+                    v -> {
+                        curPos[0] = posVal;
+                        if (curMode[0] == MobilePlayerOverlay.WATERMARK_MODE_OFF) {
+                            curMode[0] = MobilePlayerOverlay.WATERMARK_MODE_ALWAYS;
+                        }
+                        persistAndApply.run();
+                    });
+            posChips[i] = chip;
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, -2, 1f);
+            if (i > 0) clp.leftMargin = a.dp(8);
+            posRow.addView(chip, clp);
+        }
+        root.addView(posRow, new LinearLayout.LayoutParams(-1, -2));
+
+        root.addView(scaleHeader, new LinearLayout.LayoutParams(-1, -2));
+        scaleBar.setOnSeekBarChangeListener(
+                new SeekBar.OnSeekBarChangeListener() {
+                    @Override
+                    public void onProgressChanged(SeekBar sb, int prog, boolean fromUser) {
+                        if (!fromUser) return;
+                        curScale[0] =
+                                MobilePlayerOverlay.clampWatermarkScale(
+                                        prog + MobilePlayerOverlay.WATERMARK_SCALE_MIN);
+                        persistAndApply.run();
+                    }
+
+                    @Override
+                    public void onStartTrackingTouch(SeekBar sb) {}
+
+                    @Override
+                    public void onStopTrackingTouch(SeekBar sb) {}
+                });
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(-1, a.dp(34));
+        sbLp.bottomMargin = a.dp(4);
+        root.addView(scaleBar, sbLp);
+
+        LinearLayout scaleAxis = a.row();
+        TextView minAxis = a.text("50% 小巧", 11f, textSecondary);
+        TextView midAxis = a.text("100% 标准", 11f, textSecondary);
+        midAxis.setGravity(Gravity.CENTER);
+        TextView maxAxis = a.text("180% 醒目", 11f, textSecondary);
+        maxAxis.setGravity(Gravity.RIGHT);
+        scaleAxis.addView(minAxis, new LinearLayout.LayoutParams(0, -2, 1f));
+        scaleAxis.addView(midAxis, new LinearLayout.LayoutParams(0, -2, 1f));
+        scaleAxis.addView(maxAxis, new LinearLayout.LayoutParams(0, -2, 1f));
+        LinearLayout.LayoutParams axisLp = new LinearLayout.LayoutParams(-1, -2);
+        axisLp.bottomMargin = a.dp(12);
+        root.addView(scaleAxis, axisLp);
+
+        TextView resetBtn = a.text("恢复默认（常显 · 左上角 · 100%）", 13f, textPrimary);
+        resetBtn.setGravity(Gravity.CENTER);
+        resetBtn.setPadding(a.dp(14), a.dp(10), a.dp(14), a.dp(10));
+        resetBtn.setBackground(a.bg(pillBg, 11));
+        MobileMotion.bindPress(resetBtn, 0.95f);
+        resetBtn.setOnClickListener(
+                v -> {
+                    curMode[0] = MobilePlayerOverlay.WATERMARK_MODE_ALWAYS;
+                    curPos[0] = MobilePlayerOverlay.WATERMARK_POS_TOP_LEFT;
+                    curScale[0] = MobilePlayerOverlay.WATERMARK_SCALE_DEFAULT;
+                    scaleBar.setProgress(curScale[0] - MobilePlayerOverlay.WATERMARK_SCALE_MIN);
+                    persistAndApply.run();
+                    a.toast("已恢复透明艺术字默认设置");
+                });
+        root.addView(resetBtn, new LinearLayout.LayoutParams(-1, -2));
+
+        refreshPreview.run();
+        return root;
+    }
+
+    private void showMobileArtisticWatermarkSheet() {
+        String title = video != null && video.title != null ? video.title : "";
+        LinearLayout content = buildArtisticWatermarkConfigContent(a, true, title, null);
+        openMobilePlayerSheet("透明艺术字", content, this::showMobileMoreSheet);
+    }
+
+    private static String summarizeCornerHudShort(int mask) {
+        int visible = mask & MobilePlayerOverlay.REAL_CORNER_HUD_MASK;
+        if (visible == 0) return "已关闭";
+        List<String> parts = new ArrayList<>();
+        if ((visible & Prefs.HUD_CLOCK) != 0) parts.add("时间");
+        if ((visible & Prefs.HUD_BATTERY) != 0) parts.add("电量");
+        if ((visible & Prefs.HUD_NET_SPEED) != 0) parts.add("网速");
+        if ((visible & Prefs.HUD_RESOLUTION) != 0) parts.add("分辨率");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.size(); i++) {
+            if (i > 0) sb.append("·");
+            sb.append(parts.get(i));
+        }
+        return sb.toString();
+    }
+
+    private void addMoreSectionLabel(LinearLayout parent, String label) {
+        TextView tv = a.text(label, 12f, 0xFF8B93A7);
+        tv.setTypeface(null, android.graphics.Typeface.BOLD);
+        tv.setPadding(a.dp(6), a.dp(2), a.dp(6), a.dp(6));
+        parent.addView(tv, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    /** Level 2 — Picture, aspect ratio, color style, audio track & danmu/AI tools. */
+    private void showMobileAvDisplaySubSheet() {
+        final boolean live = "live".equals(site.key);
+        final Dialog[] dlgRef = new Dialog[1];
+        LinearLayout body = a.vertical();
+        body.setTag("mobile-more-sub-av");
+
+        String[] aspectNames = {"适应画面", "铺满屏幕", "16:9", "4:3", "裁切填充"};
+        int aspectIdx =
+                Math.max(0, Math.min(aspectNames.length - 1, a.prefs.getInt(Prefs.ASPECT, 0)));
+        String[] picNames = {"原始色彩", "明亮鲜活", "影院质感", "柔和护眼"};
+        int picIdx =
+                Math.max(0, Math.min(picNames.length - 1, a.prefs.getInt(Prefs.PICTURE_EFFECT, 0)));
+
+        List<View> visualRows = new ArrayList<>();
+        visualRows.add(
+                buildMobileMoreToolRow(
+                        MobileIcons.IC_ASPECT,
+                        "画面比例",
+                        aspectNames[aspectIdx],
+                        () -> {
+                            if (dlgRef[0] != null) dlgRef[0].dismiss();
+                            aspect();
+                        }));
+        visualRows.add(
+                buildMobileMoreToolRow(
+                        MobileIcons.IC_PALETTE,
+                        "画面色彩",
+                        picNames[picIdx],
+                        () -> {
+                            if (dlgRef[0] != null) dlgRef[0].dismiss();
+                            pictureEffect();
+                        }));
+        if (!live) {
+            visualRows.add(
+                    buildMobileMoreToolRow(
+                            MobileIcons.IC_AUDIO_TRACK,
+                            "音轨选择",
+                            "",
+                            () -> {
+                                if (dlgRef[0] != null) dlgRef[0].dismiss();
+                                tracks(1);
+                            }));
+        }
+        addMoreGroupCard(body, visualRows);
+
+        if (!live) {
+            List<View> assistRows = new ArrayList<>();
+            assistRows.add(
+                    buildMobileMoreToolRow(
+                            MobileIcons.IC_DANMAKU,
+                            "手动匹配本集弹幕",
+                            "",
+                            () -> {
+                                if (dlgRef[0] != null) dlgRef[0].dismiss();
+                                openManualDanmuMatch();
+                            }));
+            if (AiBetaGate.isUnlocked(a)) {
+                assistRows.add(
+                        buildMobileMoreToolRow(
+                                MobileIcons.IC_SPARKLE,
+                                "AI 剧情与台词助手",
+                                "防剧透 · 问答",
+                                () -> {
+                                    if (dlgRef[0] != null) dlgRef[0].dismiss();
+                                    long curPos =
+                                            a.player != null && a.prepared
+                                                    ? Math.max(0L, a.player.getCurrentPosition())
+                                                    : 0L;
+                                    AiCinemaCopilot.showPlayerCopilotSheet(
+                                            a, video, a.activeEpisode, curPos, activeSubtitleFile);
+                                }));
+            }
+            addMoreGroupCard(body, assistRows);
+        }
+
+        dlgRef[0] = openMobilePlayerSheet("画面与音轨", body, this::showMobileMoreSheet);
+    }
+
+    /** Level 2 — Corner HUD switches (one-click master off incl. battery), follow-controls hide (#243), position & slim bar. */
+    private void showMobileHudDisplaySubSheet() {
+        final boolean live = "live".equals(site.key);
+        final Dialog[] dlgRef = new Dialog[1];
+        LinearLayout body = a.vertical();
+        body.setTag("mobile-more-sub-hud");
+
+        final int[] hudMaskHolder = {a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD, 7)};
+        boolean masterHudOn = (hudMaskHolder[0] & MobilePlayerOverlay.REAL_CORNER_HUD_MASK) != 0;
+        boolean clockOn = (hudMaskHolder[0] & Prefs.HUD_CLOCK) != 0;
+        boolean batteryOn = (hudMaskHolder[0] & Prefs.HUD_BATTERY) != 0;
+        boolean netSpeedOn = (hudMaskHolder[0] & Prefs.HUD_NET_SPEED) != 0;
+        boolean resolutionOn = (hudMaskHolder[0] & Prefs.HUD_RESOLUTION) != 0;
+        boolean followControlsOn =
+                a.mobilePrefs().getBoolean(Prefs.PLAYER_CORNER_HUD_FOLLOW_CONTROLS, false);
+        boolean slimBarOn =
+                com.pilipala.marcomovie.hud.PlayerHudPrefs.isUnifiedSlimProgressEnabled(
+                        a, a.mobilePrefs());
+
+        final UiWidgets.IosSwitchView[] masterSwRef = new UiWidgets.IosSwitchView[1];
+        final UiWidgets.IosSwitchView[] subSwRefs = new UiWidgets.IosSwitchView[4];
+        final int[] subBits = {
+            Prefs.HUD_CLOCK, Prefs.HUD_BATTERY, Prefs.HUD_NET_SPEED, Prefs.HUD_RESOLUTION
+        };
+        final Runnable applyCornerMaskAndSync =
+                () -> {
+                    int m = hudMaskHolder[0] & MobilePlayerOverlay.REAL_CORNER_HUD_MASK;
+                    android.content.SharedPreferences.Editor ed =
+                            a.mobilePrefs().edit().putInt(Prefs.PLAYER_CORNER_HUD, m);
+                    if (m != 0) {
+                        ed.putInt(Prefs.PLAYER_CORNER_HUD_SAVED_MASK, m);
+                    }
+                    ed.apply();
+                    a.prefs
+                            .edit()
+                            .putBoolean(Prefs.PLAYER_ALWAYS_SHOW_CLOCK, (m & Prefs.HUD_CLOCK) != 0)
+                            .apply();
+                    boolean animate = !MobileMotion.isReduced(a);
+                    if (masterSwRef[0] != null && masterSwRef[0].isChecked() != (m != 0)) {
+                        masterSwRef[0].setChecked(m != 0, animate);
+                    }
+                    for (int idx = 0; idx < subBits.length; idx++) {
+                        boolean bitOn = (m & subBits[idx]) != 0;
+                        if (subSwRefs[idx] != null && subSwRefs[idx].isChecked() != bitOn) {
+                            subSwRefs[idx].setChecked(bitOn, animate);
+                        }
+                    }
+                    if (a.mobilePlayerOverlay != null) {
+                        a.mobilePlayerOverlay.syncControlsVisibility();
+                    }
+                    if (a.playerChrome != null) a.playerChrome.syncClockViews();
+                };
+
+        addMoreSectionLabel(body, "小悬浮窗状态项");
+        List<View> statusRows = new ArrayList<>();
+        View masterHudRow =
+                buildMobileMoreToggleRow(
+                        MobileIcons.IC_INFO,
+                        "悬浮状态信息",
+                        masterHudOn,
+                        on -> {
+                            int prev = hudMaskHolder[0] & MobilePlayerOverlay.REAL_CORNER_HUD_MASK;
+                            if (!on && prev != 0) {
+                                a.mobilePrefs()
+                                        .edit()
+                                        .putInt(Prefs.PLAYER_CORNER_HUD_SAVED_MASK, prev)
+                                        .apply();
+                            }
+                            int saved =
+                                    a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD_SAVED_MASK, 7);
+                            hudMaskHolder[0] =
+                                    MobilePlayerOverlay.toggleCornerHudMasterMask(prev, saved, on);
+                            applyCornerMaskAndSync.run();
+                        });
+        masterSwRef[0] = MobileSectionGroup.findSwitch(masterHudRow);
+        statusRows.add(masterHudRow);
+
+        View clockRow =
+                buildMobileMoreToggleRow(
+                        MobileIcons.IC_TIMER,
+                        "显示系统时间",
+                        clockOn,
+                        on -> {
+                            hudMaskHolder[0] =
+                                    on
+                                            ? (hudMaskHolder[0] | Prefs.HUD_CLOCK)
+                                            : (hudMaskHolder[0] & ~Prefs.HUD_CLOCK);
+                            applyCornerMaskAndSync.run();
+                        });
+        subSwRefs[0] = MobileSectionGroup.findSwitch(clockRow);
+        statusRows.add(clockRow);
+
+        View batteryRow =
+                buildMobileMoreToggleRow(
+                        MobileIcons.IC_BATTERY,
+                        "显示电池电量",
+                        batteryOn,
+                        on -> {
+                            hudMaskHolder[0] =
+                                    on
+                                            ? (hudMaskHolder[0] | Prefs.HUD_BATTERY)
+                                            : (hudMaskHolder[0] & ~Prefs.HUD_BATTERY);
+                            applyCornerMaskAndSync.run();
+                        });
+        subSwRefs[1] = MobileSectionGroup.findSwitch(batteryRow);
+        statusRows.add(batteryRow);
+
+        View netRow =
+                buildMobileMoreToggleRow(
+                        MobileIcons.IC_SPEED,
+                        "显示实时网速",
+                        netSpeedOn,
+                        on -> {
+                            hudMaskHolder[0] =
+                                    on
+                                            ? (hudMaskHolder[0] | Prefs.HUD_NET_SPEED)
+                                            : (hudMaskHolder[0] & ~Prefs.HUD_NET_SPEED);
+                            applyCornerMaskAndSync.run();
+                        });
+        subSwRefs[2] = MobileSectionGroup.findSwitch(netRow);
+        statusRows.add(netRow);
+
+        View resRow =
+                buildMobileMoreToggleRow(
+                        MobileIcons.IC_ASPECT,
+                        "显示视频分辨率",
+                        resolutionOn,
+                        on -> {
+                            hudMaskHolder[0] =
+                                    on
+                                            ? (hudMaskHolder[0] | Prefs.HUD_RESOLUTION)
+                                            : (hudMaskHolder[0] & ~Prefs.HUD_RESOLUTION);
+                            applyCornerMaskAndSync.run();
+                        });
+        subSwRefs[3] = MobileSectionGroup.findSwitch(resRow);
+        statusRows.add(resRow);
+
+        statusRows.add(
+                buildMobileMoreToggleRow(
+                        MobileIcons.IC_EXIT_FULLSCREEN,
+                        "随播放栏同步隐藏",
+                        followControlsOn,
+                        on -> {
+                            a.mobilePrefs()
+                                    .edit()
+                                    .putBoolean(Prefs.PLAYER_CORNER_HUD_FOLLOW_CONTROLS, on)
+                                    .apply();
+                            if (a.mobilePlayerOverlay != null) {
+                                a.mobilePlayerOverlay.syncControlsVisibility();
+                            }
+                        }));
+        addMoreGroupCard(body, statusRows);
+
+        addMoreSectionLabel(body, "位置与进度显示");
+        List<View> layoutRows = new ArrayList<>();
+        String posDesc =
+                MobilePlayerOverlay.describeCornerPosition(
+                        a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD_ANCHOR, 0),
+                        a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD_OFFSET_X, 0),
+                        a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD_OFFSET_Y, 0));
+        layoutRows.add(
+                buildMobileMoreToolRow(
+                        MobileIcons.IC_ASPECT,
+                        "状态信息位置",
+                        posDesc,
+                        () -> {
+                            if (dlgRef[0] != null) dlgRef[0].dismiss();
+                            showMobileCornerHudPositionSheet(this::showMobileHudDisplaySubSheet);
+                        }));
+        if (!live) {
+            layoutRows.add(
+                    buildMobileMoreToggleRow(
+                            MobileIcons.IC_SLIDERS,
+                            "底部进度细线",
+                            slimBarOn,
+                            on -> {
+                                com.pilipala.marcomovie.hud.PlayerHudPrefs
+                                        .setUnifiedSlimProgressEnabled(a, a.mobilePrefs(), on);
+                                if (a.mobilePlayerOverlay != null) {
+                                    a.mobilePlayerOverlay.syncControlsVisibility();
+                                }
+                                if (a.playerChrome != null) a.playerChrome.update();
+                            }));
+        }
+        layoutRows.add(
+                buildMobileMoreToggleRow(
+                        MobileIcons.IC_ASPECT,
+                        "折叠屏半折分屏",
+                        a.mobilePrefs().getBoolean(Prefs.FOLDABLE_TABLETOP_SPLIT_HUD, true),
+                        on -> {
+                            a.mobilePrefs()
+                                    .edit()
+                                    .putBoolean(Prefs.FOLDABLE_TABLETOP_SPLIT_HUD, on)
+                                    .apply();
+                            if (a.foldableTabletop != null) {
+                                a.foldableTabletop.onPreferenceChanged();
+                            }
+                        }));
+        addMoreGroupCard(body, layoutRows);
+
+        dlgRef[0] = openMobilePlayerSheet("悬浮状态与进度", body, this::showMobileMoreSheet);
+    }
+
+    /** Level 2 — Intro/outro skip, sleep timer, loop mode & replay. */
+    private void showMobileTimingAndLoopSubSheet() {
+        final boolean live = "live".equals(site.key);
+        final Dialog[] dlgRef = new Dialog[1];
+        LinearLayout body = a.vertical();
+        body.setTag("mobile-more-sub-timing");
+
+        String[] repeatNames = {"关闭", "单集循环", "列表循环"};
+        int repeatIdx =
+                Math.max(0, Math.min(repeatNames.length - 1, a.prefs.getInt(Prefs.REPEAT_MODE, 0)));
+        String sleepSummary =
+                SESSION_SLEEP_TIMER.summaryLabel(android.os.SystemClock.uptimeMillis());
+        int introSec = live ? 0 : getVideoIntro(a, site, video);
+        int outroSec = live ? 0 : getVideoOutro(a, site, video);
+
+        List<View> rows = new ArrayList<>();
+        if (!live) {
+            rows.add(
+                    buildMobileMoreToolRow(
+                            MobileIcons.IC_SKIP,
+                            "跳过片头",
+                            skipLabel(introSec),
+                            () -> {
+                                if (dlgRef[0] != null) dlgRef[0].dismiss();
+                                skip(true);
+                            }));
+            rows.add(
+                    buildMobileMoreToolRow(
+                            MobileIcons.IC_SKIP,
+                            "跳过片尾",
+                            skipLabel(outroSec),
+                            () -> {
+                                if (dlgRef[0] != null) dlgRef[0].dismiss();
+                                skip(false);
+                            }));
+        }
+        rows.add(
+                buildMobileMoreToolRow(
+                        MobileIcons.IC_TIMER,
+                        "睡眠定时",
+                        sleepSummary,
+                        () -> {
+                            if (dlgRef[0] != null) dlgRef[0].dismiss();
+                            sleepTimerMenu();
+                        }));
+        if (!live) {
+            rows.add(
+                    buildMobileMoreToolRow(
+                            MobileIcons.IC_REPEAT,
+                            "循环播放",
+                            repeatNames[repeatIdx],
+                            () -> {
+                                if (dlgRef[0] != null) dlgRef[0].dismiss();
+                                repeat();
+                            }));
+            rows.add(
+                    buildMobileMoreToolRow(
+                            MobileIcons.IC_REPLAY,
+                            "重播本集",
+                            "",
+                            () -> {
+                                if (dlgRef[0] != null) dlgRef[0].dismiss();
+                                pendingResumeMs = 0;
+                                if (a.playingBookmark != null) a.playingBookmark.position = 0;
+                                if (a.player != null && a.prepared) {
+                                    recordUserSeek(0);
+                                    a.player.seekTo(0);
+                                    a.player.start();
+                                    a.playing = true;
+                                } else {
+                                    a.resumeAt = -1;
+                                    reload(false);
+                                }
+                            }));
+        }
+        addMoreGroupCard(body, rows);
+
+        dlgRef[0] = openMobilePlayerSheet("定时与片头片尾", body, this::showMobileMoreSheet);
+    }
+
+    /** Level 2 — Portrait short-drama mode, TV casting & external player handoff. */
+    private void showMobileCastAndModeSubSheet() {
+        final boolean live = "live".equals(site.key);
+        final Dialog[] dlgRef = new Dialog[1];
+        LinearLayout body = a.vertical();
+        body.setTag("mobile-more-sub-cast");
+
+        List<View> rows = new ArrayList<>();
+        if (!live) {
+            boolean inShortDrama = PlaybackController.isShortDramaMode(a) || a.isPortrait();
+            rows.add(
+                    buildMobileMoreToolRow(
+                            inShortDrama ? MobileIcons.IC_FULLSCREEN : MobileIcons.IC_SHORT_DRAMA,
+                            inShortDrama ? "横屏影院模式" : "短剧竖屏模式",
+                            inShortDrama ? "当前竖屏" : "单手竖屏",
+                            () -> {
+                                if (dlgRef[0] != null) dlgRef[0].dismiss();
+                                a.togglePlayerOrientation();
+                            }));
+        }
+        if (!a.privateMode && !a.isCast()) {
+            rows.add(
+                    buildMobileMoreToolRow(
+                            MobileIcons.IC_CAST,
+                            "投屏到电视",
+                            "搜索局域网",
+                            () -> {
+                                if (dlgRef[0] != null) dlgRef[0].dismiss();
+                                chooseCastDevice();
+                            }));
+        }
+        rows.add(
+                buildMobileMoreToolRow(
+                        MobileIcons.IC_EXTERNAL,
+                        "外部播放器打开",
+                        "",
+                        () -> {
+                            if (dlgRef[0] != null) dlgRef[0].dismiss();
+                            openInExternalPlayer();
+                        }));
+        addMoreGroupCard(body, rows);
+
+        dlgRef[0] = openMobilePlayerSheet("投屏与播放模式", body, this::showMobileMoreSheet);
     }
 
     void showQualityAndVideoTrackSheet() {
@@ -3848,31 +4570,54 @@ final class PlaybackControls {
                 });
     }
 
-    /** Layer 4 — Frosted Side/Bottom Panel housing secondary cinema tools with vector icons. */
+    /** Layer 4 — Hierarchical multi-level Frosted Side/Bottom Panel housing cinema tools. */
     void showMobileMoreSheet() {
         final boolean live = "live".equals(site.key);
         final Dialog[] dlgRef = new Dialog[1];
         LinearLayout body = a.vertical();
         body.setTag("mobile-more-sheet");
 
-        String[] aspectNames = {"适应画面", "铺满屏幕", "16:9", "4:3", "裁切填充"};
+        String[] aspectNames = {"适应", "铺满", "16:9", "4:3", "裁切"};
         int aspectIdx =
                 Math.max(0, Math.min(aspectNames.length - 1, a.prefs.getInt(Prefs.ASPECT, 0)));
-        String[] repeatNames = {"关闭", "单集循环", "列表循环"};
-        int repeatIdx =
-                Math.max(0, Math.min(repeatNames.length - 1, a.prefs.getInt(Prefs.REPEAT_MODE, 0)));
+        String[] picNames = {"原始", "明亮", "影院", "柔和"};
+        int picIdx =
+                Math.max(0, Math.min(picNames.length - 1, a.prefs.getInt(Prefs.PICTURE_EFFECT, 0)));
         String sleepSummary =
                 SESSION_SLEEP_TIMER.summaryLabel(android.os.SystemClock.uptimeMillis());
         int introSec = live ? 0 : getVideoIntro(a, site, video);
         int outroSec = live ? 0 : getVideoOutro(a, site, video);
-        String skipSummary =
-                (introSec <= 0 && outroSec <= 0)
-                        ? "未设置"
-                        : ("头 " + skipLabel(introSec) + " · 尾 " + skipLabel(outroSec));
+        String timingSummary;
+        if (live) {
+            timingSummary = sleepSummary;
+        } else if (introSec > 0 || outroSec > 0) {
+            timingSummary = "头 " + skipLabel(introSec) + " · 尾 " + skipLabel(outroSec);
+        } else if (!"关闭".equals(sleepSummary) && !sleepSummary.isEmpty()) {
+            timingSummary = sleepSummary;
+        } else {
+            timingSummary = "未设置";
+        }
         String qualitySummary =
                 (a.player != null && a.prepared) ? a.player.activeDecodedResolution() : "";
+        String wmSummary =
+                MobilePlayerOverlay.describeWatermarkSummary(
+                        a.mobilePrefs()
+                                .getInt(
+                                        Prefs.PLAYER_ARTISTIC_WATERMARK_MODE,
+                                        MobilePlayerOverlay.WATERMARK_MODE_ALWAYS),
+                        a.mobilePrefs()
+                                .getInt(
+                                        Prefs.PLAYER_ARTISTIC_WATERMARK_POS,
+                                        MobilePlayerOverlay.WATERMARK_POS_TOP_LEFT),
+                        a.mobilePrefs()
+                                .getInt(
+                                        Prefs.PLAYER_ARTISTIC_WATERMARK_SCALE,
+                                        MobilePlayerOverlay.WATERMARK_SCALE_DEFAULT));
+        int hudMask = a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD, 7);
+        String hudSummary = summarizeCornerHudShort(hudMask);
 
-        // Group 1: Video, Quality, Audio & Danmu
+        // Level 1 · Group 1: 画面与音频
+        addMoreSectionLabel(body, "画面与音频");
         List<View> avRows = new ArrayList<>();
         avRows.add(
                 buildMobileMoreToolRow(
@@ -3885,245 +4630,40 @@ final class PlaybackControls {
                         }));
         avRows.add(
                 buildMobileMoreToolRow(
-                        MobileIcons.IC_ASPECT,
-                        "画面比例",
-                        aspectNames[aspectIdx],
-                        () -> {
-                            if (dlgRef[0] != null) dlgRef[0].dismiss();
-                            aspect();
-                        }));
-        if (!live) {
-            avRows.add(
-                    buildMobileMoreToolRow(
-                            MobileIcons.IC_AUDIO_TRACK,
-                            "音轨选择",
-                            "",
-                            () -> {
-                                if (dlgRef[0] != null) dlgRef[0].dismiss();
-                                tracks(1);
-                            }));
-        }
-        avRows.add(
-                buildMobileMoreToolRow(
                         MobileIcons.IC_PALETTE,
-                        "画面色彩",
-                        "",
+                        live ? "画面比例与色彩" : "画面、音轨与弹幕",
+                        aspectNames[aspectIdx] + " · " + picNames[picIdx],
                         () -> {
                             if (dlgRef[0] != null) dlgRef[0].dismiss();
-                            pictureEffect();
+                            showMobileAvDisplaySubSheet();
                         }));
-        if (!live) {
-            avRows.add(
-                    buildMobileMoreToolRow(
-                            MobileIcons.IC_DANMAKU,
-                            "手动匹配本集弹幕",
-                            "",
-                            () -> {
-                                if (dlgRef[0] != null) dlgRef[0].dismiss();
-                                openManualDanmuMatch();
-                            }));
-            if (AiBetaGate.isUnlocked(a)) {
-                avRows.add(
-                        buildMobileMoreToolRow(
-                                MobileIcons.IC_SPARKLE,
-                                "AI 剧情与台词助手",
-                                "防剧透 · 台词问答",
-                                () -> {
-                                    if (dlgRef[0] != null) dlgRef[0].dismiss();
-                                    long curPos =
-                                            a.player != null && a.prepared
-                                                    ? Math.max(0L, a.player.getCurrentPosition())
-                                                    : 0L;
-                                    AiCinemaCopilot.showPlayerCopilotSheet(
-                                            a, video, a.activeEpisode, curPos, activeSubtitleFile);
-                                }));
-            }
-        }
         addMoreGroupCard(body, avRows);
 
-        // Group 1b: Instant HUD switches (原 8, 11: 点击即生效、返回即保存)
-        int hudMask = a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD, 7);
-        boolean clockOn = (hudMask & Prefs.HUD_CLOCK) != 0;
-        boolean netSpeedOn = (hudMask & Prefs.HUD_NET_SPEED) != 0;
-        boolean slimBarOn =
-                com.pilipala.marcomovie.hud.PlayerHudPrefs.isUnifiedSlimProgressEnabled(
-                        a, a.mobilePrefs());
-        List<View> hudRows = new ArrayList<>();
-        hudRows.add(
-                buildMobileMoreToggleRow(
-                        MobileIcons.IC_TIMER,
-                        "显示系统时间",
-                        clockOn,
-                        on -> {
-                            int cur = a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD, 7);
-                            int next = on ? (cur | Prefs.HUD_CLOCK) : (cur & ~Prefs.HUD_CLOCK);
-                            a.mobilePrefs().edit().putInt(Prefs.PLAYER_CORNER_HUD, next).apply();
-                            a.prefs.edit().putBoolean(Prefs.PLAYER_ALWAYS_SHOW_CLOCK, on).apply();
-                            if (a.mobilePlayerOverlay != null) {
-                                a.mobilePlayerOverlay.syncControlsVisibility();
-                            }
-                            if (a.playerChrome != null) a.playerChrome.syncClockViews();
-                        }));
-        hudRows.add(
-                buildMobileMoreToggleRow(
-                        MobileIcons.IC_SPEED,
-                        "显示实时网速",
-                        netSpeedOn,
-                        on -> {
-                            int cur = a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD, 7);
-                            int next =
-                                    on ? (cur | Prefs.HUD_NET_SPEED) : (cur & ~Prefs.HUD_NET_SPEED);
-                            a.mobilePrefs().edit().putInt(Prefs.PLAYER_CORNER_HUD, next).apply();
-                            if (a.mobilePlayerOverlay != null) {
-                                a.mobilePlayerOverlay.syncControlsVisibility();
-                            }
-                        }));
-        if (!live) {
-            hudRows.add(
-                    buildMobileMoreToggleRow(
-                            MobileIcons.IC_SLIDERS,
-                            "底部进度细线",
-                            slimBarOn,
-                            on -> {
-                                com.pilipala.marcomovie.hud.PlayerHudPrefs
-                                        .setUnifiedSlimProgressEnabled(a, a.mobilePrefs(), on);
-                                if (a.mobilePlayerOverlay != null) {
-                                    a.mobilePlayerOverlay.syncControlsVisibility();
-                                }
-                                if (a.playerChrome != null) a.playerChrome.update();
-                            }));
-        }
-        hudRows.add(
-                buildMobileMoreToggleRow(
-                        MobileIcons.IC_ASPECT,
-                        "折叠屏半折画面与控制分离",
-                        a.mobilePrefs().getBoolean(Prefs.FOLDABLE_TABLETOP_SPLIT_HUD, true),
-                        on -> {
-                            a.mobilePrefs()
-                                    .edit()
-                                    .putBoolean(Prefs.FOLDABLE_TABLETOP_SPLIT_HUD, on)
-                                    .apply();
-                            if (a.foldableTabletop != null) {
-                                a.foldableTabletop.onPreferenceChanged();
-                            }
-                        }));
-        String posDesc =
-                MobilePlayerOverlay.describeCornerPosition(
-                        a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD_ANCHOR, 0),
-                        a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD_OFFSET_X, 0),
-                        a.mobilePrefs().getInt(Prefs.PLAYER_CORNER_HUD_OFFSET_Y, 0));
-        hudRows.add(
+        // Level 1 · Group 2: 显示与浮窗 (Transparent Artistic Watermark + Floating HUD + Buttons)
+        addMoreSectionLabel(body, "显示与浮窗");
+        List<View> displayRows = new ArrayList<>();
+        displayRows.add(
                 buildMobileMoreToolRow(
-                        MobileIcons.IC_ASPECT,
-                        "状态信息显示位置",
-                        posDesc,
+                        MobileIcons.IC_SPARKLE,
+                        "透明艺术字",
+                        wmSummary,
                         () -> {
                             if (dlgRef[0] != null) dlgRef[0].dismiss();
-                            showMobileCornerHudPositionSheet();
+                            showMobileArtisticWatermarkSheet();
                         }));
-        addMoreGroupCard(body, hudRows);
-
-        // Group 2: Playback utilities
-        List<View> playRows = new ArrayList<>();
-        if (!live) {
-            boolean inShortDrama = PlaybackController.isShortDramaMode(a) || a.isPortrait();
-            playRows.add(
-                    buildMobileMoreToolRow(
-                            inShortDrama ? MobileIcons.IC_FULLSCREEN : MobileIcons.IC_SHORT_DRAMA,
-                            inShortDrama ? "切换横屏影院模式" : "短剧竖屏模式",
-                            inShortDrama ? "当前竖屏" : "竖屏单手播放",
-                            () -> {
-                                if (dlgRef[0] != null) dlgRef[0].dismiss();
-                                a.togglePlayerOrientation();
-                            }));
-        }
-        if (!a.privateMode && !a.isCast()) {
-            playRows.add(
-                    buildMobileMoreToolRow(
-                            MobileIcons.IC_CAST,
-                            "投屏到电视",
-                            "搜索局域网设备",
-                            () -> {
-                                if (dlgRef[0] != null) dlgRef[0].dismiss();
-                                chooseCastDevice();
-                            }));
-        }
-        if (!live) {
-            playRows.add(
-                    buildMobileMoreToolRow(
-                            MobileIcons.IC_SKIP,
-                            "片头片尾设置",
-                            skipSummary,
-                            () -> {
-                                if (dlgRef[0] != null) dlgRef[0].dismiss();
-                                choose(
-                                        "片头片尾设置（本片独立）",
-                                        new String[] {
-                                            "设置跳过片头 · " + skipLabel(introSec),
-                                            "设置跳过片尾 · " + skipLabel(outroSec)
-                                        },
-                                        -1,
-                                        n -> skip(n == 0));
-                            }));
-        }
-        playRows.add(
+        displayRows.add(
                 buildMobileMoreToolRow(
-                        MobileIcons.IC_TIMER,
-                        "睡眠定时",
-                        sleepSummary,
+                        MobileIcons.IC_BATTERY,
+                        "悬浮状态与进度",
+                        hudSummary,
                         () -> {
                             if (dlgRef[0] != null) dlgRef[0].dismiss();
-                            sleepTimerMenu();
+                            showMobileHudDisplaySubSheet();
                         }));
-        if (!live) {
-            playRows.add(
-                    buildMobileMoreToolRow(
-                            MobileIcons.IC_REPEAT,
-                            "单集循环",
-                            repeatNames[repeatIdx],
-                            () -> {
-                                if (dlgRef[0] != null) dlgRef[0].dismiss();
-                                repeat();
-                            }));
-        }
-        playRows.add(
-                buildMobileMoreToolRow(
-                        MobileIcons.IC_EXTERNAL,
-                        "外部播放器",
-                        "",
-                        () -> {
-                            if (dlgRef[0] != null) dlgRef[0].dismiss();
-                            openInExternalPlayer();
-                        }));
-        if (!live) {
-            playRows.add(
-                    buildMobileMoreToolRow(
-                            MobileIcons.IC_REPLAY,
-                            "重播",
-                            "",
-                            () -> {
-                                if (dlgRef[0] != null) dlgRef[0].dismiss();
-                                pendingResumeMs = 0;
-                                if (a.playingBookmark != null) a.playingBookmark.position = 0;
-                                if (a.player != null && a.prepared) {
-                                    recordUserSeek(0);
-                                    a.player.seekTo(0);
-                                    a.player.start();
-                                    a.playing = true;
-                                } else {
-                                    a.resumeAt = -1;
-                                    reload(false);
-                                }
-                            }));
-        }
-        addMoreGroupCard(body, playRows);
-
-        // Group 3: Toolbar customization & playback info
-        List<View> sysRows = new ArrayList<>();
-        sysRows.add(
+        displayRows.add(
                 buildMobileMoreToolRow(
                         MobileIcons.IC_SORT,
-                        "自定义播放页 HUD 按钮",
+                        "自定义 HUD 按钮",
                         MobilePlayerHudButtons.summary(
                                 a.mobilePrefs().getString(Prefs.MOBILE_HUD_BUTTONS, ""),
                                 a.mobilePrefs()
@@ -4138,7 +4678,31 @@ final class PlaybackControls {
                             if (dlgRef[0] != null) dlgRef[0].dismiss();
                             showMobileToolbarOrderSheet();
                         }));
-        sysRows.add(
+        addMoreGroupCard(body, displayRows);
+
+        // Level 1 · Group 3: 播放与扩展
+        addMoreSectionLabel(body, "播放与扩展");
+        List<View> utilRows = new ArrayList<>();
+        utilRows.add(
+                buildMobileMoreToolRow(
+                        MobileIcons.IC_TIMER,
+                        live ? "睡眠定时" : "定时与片头片尾",
+                        timingSummary,
+                        () -> {
+                            if (dlgRef[0] != null) dlgRef[0].dismiss();
+                            if (live) sleepTimerMenu();
+                            else showMobileTimingAndLoopSubSheet();
+                        }));
+        utilRows.add(
+                buildMobileMoreToolRow(
+                        MobileIcons.IC_CAST,
+                        "投屏与播放模式",
+                        live ? "投屏 · 外播" : "竖屏 · 投屏 · 外播",
+                        () -> {
+                            if (dlgRef[0] != null) dlgRef[0].dismiss();
+                            showMobileCastAndModeSubSheet();
+                        }));
+        utilRows.add(
                 buildMobileMoreToolRow(
                         MobileIcons.IC_INFO,
                         "播放信息",
@@ -4157,7 +4721,7 @@ final class PlaybackControls {
                                                     + surface.outputName()
                                                     + extraTrack);
                         }));
-        addMoreGroupCard(body, sysRows);
+        addMoreGroupCard(body, utilRows);
 
         dlgRef[0] = openMobilePlayerSheet(live ? "直播更多工具" : "更多工具", body);
     }
@@ -4519,10 +5083,31 @@ final class PlaybackControls {
         return true;
     }
 
+    void replaceSurface(VideoOutput nextSurface) {
+        if (nextSurface == null) return;
+        this.surface = nextSurface;
+        if (videoWidth > 0 && videoHeight > 0) {
+            resize(videoWidth, videoHeight);
+        }
+    }
+
     void reload(boolean preserve) {
         int position =
                 preserve && a.prepared && a.player != null ? a.player.getCurrentPosition() : 0;
+        if (position <= 0 && preserve && a.playingBookmark != null) {
+            position = Math.max(0, a.playingBookmark.position);
+        }
         markSleepTimerInPlaceSwitch();
+        if (resolved != null && resolved.media != null) {
+            PlaybackController.clearAllManualSwitchFlags(resolved.media);
+        }
+        if (a.activeEpisode != null && a.activeEpisode.media != null) {
+            PlaybackController.clearAllManualSwitchFlags(a.activeEpisode.media);
+        }
+        if (PlaybackController.swapFullscreenPlayerInPlace(
+                a, site, video, resolved, position, true)) {
+            return;
+        }
         if (a.activeLine != null && a.activeEpisode != null)
             a.changeEpisode(site, video, a.activeLine, a.activeEpisode, position);
         else {
@@ -6286,28 +6871,46 @@ final class PlaybackControls {
                 });
     }
 
+    static int resolveEffectiveSkipSeconds(int perVideoSeconds, int globalSeconds) {
+        int per = Prefs.clampSkipSeconds(perVideoSeconds);
+        if (per > 0) return per;
+        return Prefs.clampSkipSeconds(globalSeconds);
+    }
+
     static int getVideoIntro(MainActivity a, Cms.Site site, Cms.Video video) {
         if (a == null) return 0;
         String siteKey = site == null ? "" : site.key;
         String videoId = VideoSkipStore.videoKeyFrom(video, a.activeEpisode);
+        int perVideo;
         if (a.privateMode) {
-            return VideoSkipStore.getPrivateSkip(siteKey, videoId, true);
+            perVideo = VideoSkipStore.getPrivateSkip(siteKey, videoId, true);
+        } else if (a.prefs != null) {
+            perVideo =
+                    VideoSkipStore.readIntro(
+                            a.prefs.getString(Prefs.VIDEO_SKIP_RECORDS, "[]"), siteKey, videoId);
+        } else {
+            perVideo = 0;
         }
-        if (a.prefs == null) return 0;
-        return VideoSkipStore.readIntro(
-                a.prefs.getString(Prefs.VIDEO_SKIP_RECORDS, "[]"), siteKey, videoId);
+        int global = a.prefs != null ? a.prefs.getInt(Prefs.SKIP_INTRO, 0) : 0;
+        return resolveEffectiveSkipSeconds(perVideo, global);
     }
 
     static int getVideoOutro(MainActivity a, Cms.Site site, Cms.Video video) {
         if (a == null) return 0;
         String siteKey = site == null ? "" : site.key;
         String videoId = VideoSkipStore.videoKeyFrom(video, a.activeEpisode);
+        int perVideo;
         if (a.privateMode) {
-            return VideoSkipStore.getPrivateSkip(siteKey, videoId, false);
+            perVideo = VideoSkipStore.getPrivateSkip(siteKey, videoId, false);
+        } else if (a.prefs != null) {
+            perVideo =
+                    VideoSkipStore.readOutro(
+                            a.prefs.getString(Prefs.VIDEO_SKIP_RECORDS, "[]"), siteKey, videoId);
+        } else {
+            perVideo = 0;
         }
-        if (a.prefs == null) return 0;
-        return VideoSkipStore.readOutro(
-                a.prefs.getString(Prefs.VIDEO_SKIP_RECORDS, "[]"), siteKey, videoId);
+        int global = a.prefs != null ? a.prefs.getInt(Prefs.SKIP_OUTRO, 0) : 0;
+        return resolveEffectiveSkipSeconds(perVideo, global);
     }
 
     static void setVideoSkip(
@@ -7702,6 +8305,10 @@ final class PlaybackControls {
     }
 
     void prepared() {
+        prepared(false);
+    }
+
+    void prepared(boolean skipInitialSeek) {
         resetEpisodeTransientState();
         if (a.isTvDevice() && !a.isLive() && !a.isCast()) {
             markerObservedPlayer = a.player;
@@ -7767,33 +8374,44 @@ final class PlaybackControls {
         timeline.setMax(duration > 0 ? duration : 100);
         if (duration <= 0) timeline.setProgress(0);
         timeline.setKeyProgressIncrement(15000);
-        boolean explicitRestart = a.resumeAt < 0;
-        boolean historyResume = a.resumeAt > 0;
-        int seek =
-                ("live".equals(site.key) || explicitRestart)
-                        ? 0
-                        : historyResume ? a.resumeAt : introPosition(a.player.getDuration());
-        a.resumeAt = 0;
-        if (seek > 0) {
+        if (skipInitialSeek) {
+            a.resumeAt = 0;
+            pendingResumeMs = 0;
+            int curPos = Math.max(0, a.player.getCurrentPosition());
             if (duration > 0) {
-                if (seek < duration - 1000) {
-                    pendingResumeMs = 0;
-                    if (!historyResume
-                            && !a.miniMode
-                            && skipCountdownPill != null
-                            && PlayerHudPrefs.isSkipCountdownEnabled(a)) {
-                        pendingIntroSkipMs = seek;
-                        boolean hasModalDialog = activeDialog != null && activeDialog.isShowing();
-                        if (canRunSkipCountdown()) {
-                            skipCountdownPill.start(true, seek, !a.controlsVisible, hasModalDialog);
+                timeline.setProgress(Math.min(curPos, duration));
+            }
+        } else {
+            boolean explicitRestart = a.resumeAt < 0;
+            boolean historyResume = a.resumeAt > 0;
+            int seek =
+                    ("live".equals(site.key) || explicitRestart)
+                            ? 0
+                            : historyResume ? a.resumeAt : introPosition(a.player.getDuration());
+            a.resumeAt = 0;
+            if (seek > 0) {
+                if (duration > 0) {
+                    if (seek < duration - 1000) {
+                        pendingResumeMs = 0;
+                        if (!historyResume
+                                && !a.miniMode
+                                && skipCountdownPill != null
+                                && PlayerHudPrefs.isSkipCountdownEnabled(a)) {
+                            pendingIntroSkipMs = seek;
+                            boolean hasModalDialog =
+                                    activeDialog != null && activeDialog.isShowing();
+                            if (canRunSkipCountdown()) {
+                                skipCountdownPill.start(
+                                        true, seek, !a.controlsVisible, hasModalDialog);
+                            }
+                        } else {
+                            recordUserSeek(seek);
+                            a.player.seekTo(seek);
                         }
-                    } else {
-                        recordUserSeek(seek);
-                        a.player.seekTo(seek);
                     }
+                } else {
+                    pendingResumeMs = seek;
                 }
-            } else {
-                pendingResumeMs = seek;
             }
         }
         if ("live".equals(site.key)) {

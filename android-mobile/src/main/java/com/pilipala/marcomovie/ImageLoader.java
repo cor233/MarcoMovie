@@ -367,53 +367,38 @@ final class ImageLoader {
 
     private static String queryTmdbHdPosterUrl(MainActivity a, String cleanTitle) {
         try {
+            if (!TmdbService.isConfigured(a)) return "";
             String lang = a.mobilePrefs().getString(Prefs.TMDB_LANGUAGE, "zh-CN");
             String key = a.secretsPrefs().getString(Prefs.SECRET_TMDB_API_KEY, "").trim();
             if (key.isEmpty()) return "";
+            boolean bearer = key.length() > 64 || key.startsWith("eyJ");
             String url =
                     TmdbService.apiBase(a)
                             + "/search/multi?language="
                             + lang
                             + "&query="
                             + java.net.URLEncoder.encode(cleanTitle, "UTF-8")
-                            + (key.length() <= 64 ? "&api_key=" + key : "");
-            HttpURLConnection conn = ProxyAddress.openHttpConnection(new URL(url));
-            try {
-                conn.setConnectTimeout(3500);
-                conn.setReadTimeout(4500);
-                conn.setRequestProperty("Accept", "application/json");
-                if (key.length() > 64) {
-                    conn.setRequestProperty("Authorization", "Bearer " + key);
+                            + (bearer
+                                    ? ""
+                                    : "&api_key=" + java.net.URLEncoder.encode(key, "UTF-8"));
+            Map<String, String> headers = new java.util.HashMap<>();
+            if (bearer) {
+                headers.put("Authorization", "Bearer " + key);
+            }
+            String body = TmdbService.httpGet(url, headers);
+            if (body == null || body.isEmpty()) return "";
+            org.json.JSONObject obj = new org.json.JSONObject(body);
+            org.json.JSONArray results = obj.optJSONArray("results");
+            if (results == null) return "";
+            for (int i = 0; i < results.length(); i++) {
+                org.json.JSONObject item = results.optJSONObject(i);
+                if (item == null) continue;
+                String mt = item.optString("media_type", "");
+                if (!"movie".equals(mt) && !"tv".equals(mt)) continue;
+                String pPath = item.optString("poster_path", "");
+                if (!pPath.isEmpty() && !"null".equals(pPath)) {
+                    return TmdbService.imageUrl(a, pPath, "w780");
                 }
-                RequestScope.attach(conn);
-                if (conn.getResponseCode() != 200) return "";
-                ByteArrayOutputStream out = new ByteArrayOutputStream();
-                try (InputStream in = conn.getInputStream()) {
-                    byte[] buf = new byte[4096];
-                    int n;
-                    while ((n = in.read(buf)) != -1) {
-                        RequestScope.current().check();
-                        if (out.size() + n > 512 * 1024) break;
-                        out.write(buf, 0, n);
-                    }
-                }
-                org.json.JSONObject obj =
-                        new org.json.JSONObject(new String(out.toByteArray(), "UTF-8"));
-                org.json.JSONArray results = obj.optJSONArray("results");
-                if (results == null) return "";
-                for (int i = 0; i < results.length(); i++) {
-                    org.json.JSONObject item = results.optJSONObject(i);
-                    if (item == null) continue;
-                    String mt = item.optString("media_type", "");
-                    if (!"movie".equals(mt) && !"tv".equals(mt)) continue;
-                    String pPath = item.optString("poster_path", "");
-                    if (!pPath.isEmpty() && !"null".equals(pPath)) {
-                        return TmdbService.imageUrl(a, pPath, "w780");
-                    }
-                }
-            } finally {
-                RequestScope.detach(conn);
-                conn.disconnect();
             }
         } catch (Throwable ignored) {
         }
@@ -968,23 +953,26 @@ final class ImageLoader {
             String targetUrl,
             boolean detail)
             throws Exception {
+        String rewrittenTarget = TmdbService.rewriteImageUrl(a, targetUrl);
+        String rewrittenResolved = TmdbService.rewriteImageUrl(a, resolvedUrl);
         java.util.List<String> candidateList = new java.util.ArrayList<>(6);
-        candidateList.add(targetUrl);
-        if (detail && targetUrl != null && targetUrl.contains("doubanio.com")) {
-            if (targetUrl.endsWith(".jpg")) {
-                candidateList.add(targetUrl.substring(0, targetUrl.length() - 4) + ".webp");
+        candidateList.add(rewrittenTarget);
+        if (detail && rewrittenTarget != null && rewrittenTarget.contains("doubanio.com")) {
+            if (rewrittenTarget.endsWith(".jpg")) {
+                candidateList.add(
+                        rewrittenTarget.substring(0, rewrittenTarget.length() - 4) + ".webp");
             }
-            if (targetUrl.contains("://img3.doubanio.com/")) {
+            if (rewrittenTarget.contains("://img3.doubanio.com/")) {
                 candidateList.add(
-                        targetUrl.replace("://img3.doubanio.com/", "://img9.doubanio.com/"));
+                        rewrittenTarget.replace("://img3.doubanio.com/", "://img9.doubanio.com/"));
                 candidateList.add(
-                        targetUrl.replace("://img3.doubanio.com/", "://img1.doubanio.com/"));
+                        rewrittenTarget.replace("://img3.doubanio.com/", "://img1.doubanio.com/"));
             }
         }
-        if (detail && !targetUrl.equals(resolvedUrl)) {
-            candidateList.add(upgradePosterUrl(resolvedUrl, false));
+        if (detail && !rewrittenTarget.equals(rewrittenResolved)) {
+            candidateList.add(upgradePosterUrl(rewrittenResolved, false));
         }
-        candidateList.add(resolvedUrl);
+        candidateList.add(rewrittenResolved);
         String[] candidates = candidateList.toArray(new String[0]);
         Exception lastError = null;
         java.util.HashSet<String> tried = new java.util.HashSet<>();
@@ -997,6 +985,15 @@ final class ImageLoader {
             if (candidate == null || candidate.isEmpty() || !tried.add(candidate)) continue;
             byte[] cached = readDiskCachedPoster(a, candidate);
             if (cached != null) return cached;
+            if (candidate.contains("image.tmdb.org/")) {
+                byte[] dohBytes =
+                        TmdbService.fetchImageBytesWithDoh(
+                                candidate, source.headers, (detail ? 8 : 3) * 1024 * 1024);
+                if (dohBytes != null && dohBytes.length > 128) {
+                    writeDiskCachedPoster(a, candidate, dohBytes);
+                    return dohBytes;
+                }
+            }
             for (String ua : userAgents) {
                 HttpURLConnection connection = null;
                 try {
@@ -1100,7 +1097,7 @@ final class ImageLoader {
                                 .replace("/view/photo/spic/", "/view/photo/mpic/");
             }
         }
-        if (url.contains("image.tmdb.org/t/p/")) {
+        if (url.contains("/t/p/")) {
             if (detail) {
                 url =
                         url.replace("/t/p/w185/", "/t/p/w780/")

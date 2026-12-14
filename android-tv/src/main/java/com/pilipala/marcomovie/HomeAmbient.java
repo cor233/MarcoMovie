@@ -69,7 +69,8 @@ final class HomeAmbient extends View {
     private boolean shadersDirty = true;
     private int lastBaseW = -1, lastBaseH = -1;
     boolean loopRunning;
-    private boolean stagePaused;
+    private boolean stagePaused, navigationPaused, hasDeferredColors;
+    private int deferredLeft, deferredRight;
     private float scrollReveal = 1f;
 
     static float computeScrollReveal(int scrollY, int heroHeightPx) {
@@ -282,7 +283,7 @@ final class HomeAmbient extends View {
     }
 
     void posterReady(ImageView image) {
-        if (!adaptivePosterMode || image != wanted) return;
+        if (navigationPaused || !adaptivePosterMode || image != wanted) return;
         if (pending != null) removeCallbacks(pending);
         pending =
                 () -> {
@@ -423,8 +424,7 @@ final class HomeAmbient extends View {
                     double satBoost = hsv[1] * hsv[1] * 3.8;
                     double midBright = Math.max(0.28, 1.0 - Math.abs(hsv[2] - 0.50) * 0.72);
                     double w =
-                            (hsv[1] < 0.18f && hsv[2] > 0.72f ? 0.02 : 0.05)
-                                    + satBoost * midBright;
+                            (hsv[1] < 0.18f && hsv[2] > 0.72f ? 0.02 : 0.05) + satBoost * midBright;
                     red += Color.red(c) * w;
                     green += Color.green(c) * w;
                     blue += Color.blue(c) * w;
@@ -500,7 +500,19 @@ final class HomeAmbient extends View {
     }
 
     void transition(int first, int second) {
-        if (left == first && right == second) return;
+        if (navigationPaused) {
+            deferredLeft = first;
+            deferredRight = second;
+            hasDeferredColors = true;
+            return;
+        }
+        if (left == first && right == second) {
+            if (a.reduced && morphProgress < 1f) {
+                snapColors(first, second);
+                syncMotionLoop();
+            }
+            return;
+        }
         applied++;
         startLeft = curLeft;
         startRight = curRight;
@@ -510,6 +522,7 @@ final class HomeAmbient extends View {
         targetMid = deriveTertiary(first, second);
         if (a.reduced) {
             snapColors(first, second);
+            syncMotionLoop();
             if (!a.isTvDevice() && a.root != null) {
                 com.pilipala.glass.GlassworkSurface.invalidateBackdrop(a.root);
             }
@@ -678,7 +691,8 @@ final class HomeAmbient extends View {
     }
 
     private boolean shouldAnimate() {
-        if (stagePaused
+        if (navigationPaused
+                || stagePaused
                 || !isAttachedToWindow()
                 || getVisibility() != View.VISIBLE
                 || getWindowVisibility() != View.VISIBLE
@@ -692,6 +706,29 @@ final class HomeAmbient extends View {
             return morphProgress < 1f;
         }
         return true;
+    }
+
+    void setNavigationPaused(boolean paused) {
+        if (navigationPaused == paused) return;
+        navigationPaused = paused;
+        if (paused) {
+            if (pending != null) removeCallbacks(pending);
+            pending = null;
+            // The TV renderer now draws a single existing texture instead of compositing two.
+            if (morphProgress < 1f) {
+                morphProgress = 1f;
+                curLeft = left;
+                curRight = right;
+                curMid = targetMid;
+                cachedPrevBitmap = null;
+                invalidate();
+            }
+        } else if (!stagePaused && isAttachedToWindow()) {
+            if (wanted != null) posterReady(wanted);
+            else if (hasDeferredColors) transition(deferredLeft, deferredRight);
+        }
+        hasDeferredColors = false;
+        syncMotionLoop();
     }
 
     /**

@@ -42,6 +42,8 @@ private final class CinemaDecodedLogoCacheStore: @unchecked Sendable {
         let normalizedTitle: String
         let effectiveYear: String
         let directLogoUrl: String
+        let wantMotionComic: Bool
+        let isAnime: Bool
         let primaryKey: String
         let exactTitleKey: String
         let yearlessTitleKey: String
@@ -130,11 +132,16 @@ private final class CinemaDecodedLogoCacheStore: @unchecked Sendable {
             ? overrideYear
             : extractFourDigitYear(extractedVideoYear)
 
-        let exactTitleKey = normalizedTitle.isEmpty ? "" : "title|\(normalizedTitle)|\(effectiveYear)"
-        let yearlessTitleKey = normalizedTitle.isEmpty ? "" : "title|\(normalizedTitle)|"
+        let animeDecision = AnimeContextResolver.resolve(video: video, override: override)
+        let wantMotionComic = animeDecision.isMotionComic
+        let isAnime = animeDecision.isAnime
+        let workTag = AnimeContextResolver.cacheKeySuffix(wantMotionComic: wantMotionComic, isAnime: isAnime)
+
+        let exactTitleKey = normalizedTitle.isEmpty ? "" : "title|\(normalizedTitle)|\(effectiveYear)|\(workTag)"
+        let yearlessTitleKey = normalizedTitle.isEmpty ? "" : "title|\(normalizedTitle)||\(workTag)"
         let primaryKey: String
         if !directLogoUrl.isEmpty {
-            primaryKey = "direct|\(directLogoUrl)|\(normalizedTitle)|\(effectiveYear)"
+            primaryKey = "direct|\(directLogoUrl)|\(normalizedTitle)|\(effectiveYear)|\(workTag)"
         } else {
             primaryKey = exactTitleKey
         }
@@ -142,6 +149,8 @@ private final class CinemaDecodedLogoCacheStore: @unchecked Sendable {
             normalizedTitle: normalizedTitle,
             effectiveYear: effectiveYear,
             directLogoUrl: directLogoUrl,
+            wantMotionComic: wantMotionComic,
+            isAnime: isAnime,
             primaryKey: primaryKey,
             exactTitleKey: exactTitleKey,
             yearlessTitleKey: yearlessTitleKey
@@ -666,6 +675,7 @@ public final class CinemaDepthTitleView: UIView {
 
     public private(set) var currentDisplayTitle: String = ""
     public private(set) var isShowingClearLogo: Bool = false
+    public var isResolvingClearLogo: Bool { resolveTask != nil }
     public private(set) var currentArchetype: TypographyArchetype = .geometricSciFiAction
 
     private var configuredMaxWidth: CGFloat = 320
@@ -677,6 +687,9 @@ public final class CinemaDepthTitleView: UIView {
     private var activeNormalizedTitleKey: String = ""
     private var activeDirectLogoUrl: String = ""
     private var activeIsPrivate: Bool = false
+    private var activeWantMotionComic: Bool = false
+    private var activeIsAnime: Bool = false
+    private var activeTmdbApiKey: String = ""
     private var originalLogoImage: UIImage?
     private var darkBackdropLogoImage: UIImage?
     private var currentLogoMetrics: LogoColorMetrics?
@@ -886,7 +899,9 @@ public final class CinemaDepthTitleView: UIView {
         isPrivate: Bool = false,
         maxWidth: CGFloat = 320,
         maxHeight: CGFloat = 78,
-        alignment: NSTextAlignment = .center
+        alignment: NSTextAlignment = .center,
+        forceRetryWithEnrichedMetadata: Bool = false,
+        ignoreMissCache: Bool = false
     ) {
         let cacheStore = CinemaDecodedLogoCacheStore.shared
         let keys = cacheStore.makeDecodedLogoKeys(for: video, override: override)
@@ -897,14 +912,25 @@ public final class CinemaDepthTitleView: UIView {
         let effectiveDisplayTitle = cleanedDisplayTitle.isEmpty ? resolvedTitle : cleanedDisplayTitle
         let displayTitle = effectiveDisplayTitle.isEmpty ? video.title : effectiveDisplayTitle
 
-        // No-self-cancel guard: when normalizedTitle, directLogoUrl & privacy scope are unchanged
-        // (e.g. async year/metadata backfill or geometry update), preserve active logo / in-flight task with zero flash!
+        let trimmedTmdbKey = tmdbApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tmdbApiKeyChanged = (!activeNormalizedTitleKey.isEmpty && trimmedTmdbKey != activeTmdbApiKey)
+        let effectiveIgnoreMissCache = ignoreMissCache || tmdbApiKeyChanged
+        let forceFullRefresh = forceRetryWithEnrichedMetadata && ignoreMissCache
+
+        // No-self-cancel guard: when normalizedTitle, directLogoUrl, privacy scope & TMDB API key are unchanged
+        // (e.g. geometry update), preserve active logo / in-flight task with zero flash!
+        // When `forceRetryWithEnrichedMetadata == true` and ClearLogo is NOT yet shown, or when `tmdbApiKeyChanged`,
+        // or when an explicit pull-to-refresh (`forceFullRefresh`) is triggered, allow re-triggering resolution.
         let hasValidIdentity = !keys.normalizedTitle.isEmpty || !keys.directLogoUrl.isEmpty
         if hasValidIdentity,
+           !tmdbApiKeyChanged,
+           !forceFullRefresh,
            keys.normalizedTitle == activeNormalizedTitleKey,
            keys.directLogoUrl == activeDirectLogoUrl,
+           keys.wantMotionComic == activeWantMotionComic,
+           keys.isAnime == activeIsAnime,
            isPrivate == activeIsPrivate,
-           (isShowingClearLogo || resolveTask != nil)
+           (isShowingClearLogo || (resolveTask != nil && !forceRetryWithEnrichedMetadata))
         {
             configuredMaxWidth = max(140, maxWidth)
             configuredMaxHeight = max(44, maxHeight)
@@ -939,7 +965,10 @@ public final class CinemaDepthTitleView: UIView {
 
         activeNormalizedTitleKey = keys.normalizedTitle
         activeDirectLogoUrl = keys.directLogoUrl
+        activeWantMotionComic = keys.wantMotionComic
+        activeIsAnime = keys.isAnime
         activeIsPrivate = isPrivate
+        activeTmdbApiKey = trimmedTmdbKey
 
         configuredMaxWidth = max(140, maxWidth)
         configuredMaxHeight = max(44, maxHeight)
@@ -952,7 +981,10 @@ public final class CinemaDepthTitleView: UIView {
         let renderWidth = bounds.width > 40 ? min(bounds.width, configuredMaxWidth) : configuredMaxWidth
 
         // 0ms fast-path synchronous hit from pre-decoded UIImage NSCache (ZERO main-thread PNG decode!)
-        if let decodedHit = cacheStore.cachedDecodedPayload(for: keys, isPrivate: isPrivate) {
+        if !tmdbApiKeyChanged,
+           !forceFullRefresh,
+           let decodedHit = cacheStore.cachedDecodedPayload(for: keys, isPrivate: isPrivate)
+        {
             applyClearLogoPayload(decodedHit, animated: false)
             return
         }
@@ -974,17 +1006,21 @@ public final class CinemaDepthTitleView: UIView {
 
         let displayScale = max(window?.screen.scale ?? UIScreen.main.scale, 1.0)
         let extractedYear = CanonicalTitleCleaner.extractYear(from: video.title, fallbackYear: video.year)
-        let rawCached = StylizedTitleLogoService.shared.cachedLogo(
-            for: video,
-            override: override,
-            isPrivate: isPrivate
-        ) ?? (keys.directLogoUrl.isEmpty
-            ? StylizedTitleLogoService.shared.cachedLogo(
-                title: displayTitle,
-                year: extractedYear,
+        let rawCached: StylizedLogoResolved? = (tmdbApiKeyChanged || forceFullRefresh) ? nil : (
+            StylizedTitleLogoService.shared.cachedLogo(
+                for: video,
+                override: override,
                 isPrivate: isPrivate
-            )
-            : nil)
+            ) ?? (keys.directLogoUrl.isEmpty
+                ? StylizedTitleLogoService.shared.cachedLogo(
+                    title: displayTitle,
+                    year: extractedYear,
+                    wantMotionComic: keys.wantMotionComic,
+                    isAnime: keys.isAnime,
+                    isPrivate: isPrivate
+                )
+                : nil)
+        )
 
         // Asynchronous resolution + off-main-thread PNG decode, color sampling & dark-field processing
         resolveTask = Task.detached(priority: .userInitiated) { [weak self] in
@@ -998,8 +1034,9 @@ public final class CinemaDepthTitleView: UIView {
                     for: video,
                     override: override,
                     headers: headers,
-                    tmdbApiKey: tmdbApiKey,
-                    isPrivate: isPrivate
+                    tmdbApiKey: trimmedTmdbKey,
+                    isPrivate: isPrivate,
+                    ignoreMissCache: effectiveIgnoreMissCache
                 )
                 wasAlreadyInRawCache = false
             }
@@ -1291,7 +1328,10 @@ public final class CinemaDepthTitleView: UIView {
         activeRequestToken &+= 1
         activeNormalizedTitleKey = ""
         activeDirectLogoUrl = ""
+        activeWantMotionComic = false
+        activeIsAnime = false
         activeIsPrivate = false
+        activeTmdbApiKey = ""
         originalLogoImage = nil
         darkBackdropLogoImage = nil
         currentLogoMetrics = nil

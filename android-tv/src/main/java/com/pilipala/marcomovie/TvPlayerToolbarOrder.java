@@ -196,9 +196,11 @@ final class TvPlayerToolbarOrder {
     }
 
     static List<String> editableKeys(boolean modern, boolean live) {
-        List<String> result = live
-                ? new ArrayList<>(modern ? LIVE_APPLICABLE_MODERN_KEYS : LIVE_APPLICABLE_CLASSIC_KEYS)
-                : availableKeys(modern);
+        List<String> result =
+                live
+                        ? new ArrayList<>(
+                                modern ? LIVE_APPLICABLE_MODERN_KEYS : LIVE_APPLICABLE_CLASSIC_KEYS)
+                        : availableKeys(modern);
         result.remove(KEY_MORE);
         if (live) result.remove(KEY_EPG);
         return result;

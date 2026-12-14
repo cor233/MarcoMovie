@@ -317,6 +317,29 @@ class NetdiskService {
     }
   }
 
+  /// Clears cached one-use tickets and active QR attempts for [driveKey] so
+  /// clearing cookies or starting a fresh QR flow can never replay stale auth.
+  void resetDriveSession(String driveKey) {
+    final normalized = driveKey.trim().toLowerCase();
+    if (normalized.isEmpty || normalized == 'quark') {
+      _cachedQuarkTickets.clear();
+      _quarkAccounts.invalidate();
+    }
+    if (normalized.isEmpty || normalized == 'uc') {
+      _cachedCloudTickets.removeWhere((k, _) => k.startsWith('uc:'));
+    }
+    if (normalized.isEmpty || normalized == 'baidu') {
+      _baiduGeneration++;
+      abortBaiduLongPoll();
+      _baiduAttempts.clear();
+    }
+    if (normalized.isEmpty) {
+      _cachedCloudTickets.clear();
+    } else {
+      _cachedCloudTickets.removeWhere((k, _) => k.startsWith('$normalized:'));
+    }
+  }
+
   NetdiskService({http.Client? httpClient, QuarkAccountProvider? quarkAccounts})
       : _http = httpClient ?? http.Client(),
         _ownsClient = httpClient == null {

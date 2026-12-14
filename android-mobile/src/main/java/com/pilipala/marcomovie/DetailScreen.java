@@ -159,7 +159,9 @@ final class DetailScreen {
                         v.id = listing.id.trim();
                     }
                     if (v.poster == null || v.poster.isEmpty()) v.poster = listing.poster;
-                    if (v.title == null || v.title.isEmpty()) v.title = listing.title;
+                    if (Cms.isPlaceholderTitle(v.title) && !Cms.isPlaceholderTitle(listing.title)) {
+                        v.title = listing.title;
+                    }
                     if (v.year == null || v.year.isEmpty()) v.year = listing.year;
                     if (v.remarks == null || v.remarks.isEmpty()) v.remarks = listing.remarks;
                     if (v.doubanScore == null || v.doubanScore.isEmpty()) {

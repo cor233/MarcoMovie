@@ -50,9 +50,11 @@ final class LiveController {
                 a != null && a.prefs != null ? a.prefs.getString(Prefs.LIVE_UDPXY_URL, "") : "";
         boolean preferHq =
                 a == null || a.prefs == null || a.prefs.getBoolean(Prefs.LIVE_HIGH_QUALITY, true);
+        boolean mergeSameName =
+                a == null || a.prefs == null || a.prefs.getBoolean(Prefs.LIVE_MERGE_SOURCES, true);
         String epg = a != null && a.prefs != null ? a.prefs.getString(Prefs.LIVE_EPG_URL, "") : "";
         int epoch = a != null ? a.engineEpoch : 0;
-        return epoch + "|" + url + "|" + udpxy + "|" + preferHq + "|" + epg;
+        return epoch + "|" + url + "|" + udpxy + "|" + preferHq + "|" + mergeSameName + "|" + epg;
     }
 
     static LiveCatalog.Catalog peekCachedCatalog(MainActivity a, LiveCatalog.Source source) {
@@ -372,7 +374,15 @@ final class LiveController {
             return merged;
         }
         LiveCatalog.Catalog single = loadSingleCatalog(a, source);
-        LiveQualityPolicy.rankCatalogInPlace(single, udpxy, hasIpv6, metrics, preferHq);
+        boolean mergeSameName =
+                a.prefs == null || a.prefs.getBoolean(Prefs.LIVE_MERGE_SOURCES, true);
+        if (mergeSameName) {
+            single =
+                    LiveQualityPolicy.mergeChannelsInCatalog(
+                            single, udpxy, hasIpv6, metrics, preferHq);
+        } else {
+            LiveQualityPolicy.rankCatalogInPlace(single, udpxy, hasIpv6, metrics, preferHq);
+        }
         LiveEpgService.Guide guide = enrichCatalogWithEpg(a, single);
         synchronized (CATALOG_CACHE) {
             CATALOG_CACHE.put(

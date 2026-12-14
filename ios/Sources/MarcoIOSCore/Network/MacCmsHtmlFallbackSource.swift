@@ -19,7 +19,7 @@ public final class MacCmsHtmlFallbackSource: @unchecked Sendable {
         "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
     private static let supportedApiRegex = try! NSRegularExpression(
-        pattern: #"^csp_(?:czzy|czspp|ddys|subaibai|saohuo|zxzj|kuaikan|ikanbot|jianpian|libvio|nnyy|bdys|bt|auete|dygang|mp4us|freeok|netflix|hdmoli|novipnoad|lowend|yfsp|olevod|duboku|sixv|xb6v|dy6v)[a-z0-9_]*(?:guard)?$"#,
+        pattern: #"^csp_(?:czzy|czspp|ddys|subaibai|saohuo|zxzj|kuaikan|ikanbot|jianpian|libvio|nnyy|bdys|bt|auete|dygang|mp4us|freeok|netflix|hdmoli|novipnoad|lowend|yfsp|olevod|duboku|sixv|xb6v|dy6v|6v|guanying|ainewguanying)[a-z0-9_]*(?:guard)?$"#,
         options: [.caseInsensitive]
     )
 
@@ -70,6 +70,7 @@ public final class MacCmsHtmlFallbackSource: @unchecked Sendable {
             || lowerApi.hasPrefix("csp_xb6v")
             || lowerApi.hasPrefix("csp_dy6v")
             || lowerApi == "csp_6v"
+            || lowerApi == "csp_6vguard"
     }
 
     // MARK: - Origin Resolution (`site.ext` + `JarDexAnalyzer`)

@@ -14,6 +14,7 @@ import org.json.*;
 public final class HomeProbe extends Instrumentation {
     MainActivity a;
     String fixtureNamespace;
+    String fixturePoster;
     SharedPreferences fixturePrefs;
     boolean isolatedTarget;
     volatile boolean failAnimeCategory;
@@ -104,16 +105,16 @@ public final class HomeProbe extends Instrumentation {
     }
 
     boolean ui(Callable<Boolean> call) {
-        boolean[] out = {false};
-        runOnMainSync(
-                () -> {
-                    try {
-                        out[0] = call.call();
-                    } catch (Exception e) {
-                        throw new RuntimeException(e);
-                    }
-                });
-        return out[0];
+        FutureTask<Boolean> task = new FutureTask<>(call);
+        runOnMainSync(task);
+        try {
+            return task.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        } catch (ExecutionException e) {
+            throw new AssertionError(e.getCause());
+        }
     }
 
     void check(String name, boolean value) throws Exception {
@@ -135,13 +136,15 @@ public final class HomeProbe extends Instrumentation {
     }
 
     void click(String name) {
-        runOnMainSync(
-                () -> {
-                    View v = tag(name);
-                    if (v == null) throw new AssertionError(name);
-                    v.requestFocus();
-                    v.performClick();
-                });
+        boolean clicked =
+                ui(
+                        () -> {
+                            View v = tag(name);
+                            if (v == null) return false;
+                            v.requestFocus();
+                            return v.performClick();
+                        });
+        if (!clicked) throw new AssertionError("Unavailable click target: " + name);
         SystemClock.sleep(200);
     }
 
@@ -173,6 +176,14 @@ public final class HomeProbe extends Instrumentation {
         SystemClock.sleep(300);
     }
 
+    void climbToFeatured() throws Exception {
+        for (int step = 0; step < 12; step++) {
+            if (ui(() -> tag("home-curated-hero-play").hasFocus())) return;
+            pacedUp();
+        }
+        throw new AssertionError("D-pad Up did not return to the featured action");
+    }
+
     void pacedUp() {
         key(KeyEvent.KEYCODE_DPAD_UP);
         SystemClock.sleep(300);
@@ -181,6 +192,28 @@ public final class HomeProbe extends Instrumentation {
     void fastUp() {
         sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
         SystemClock.sleep(70);
+    }
+
+    boolean reducedPosterDrawsFocus() {
+        boolean previous = a.reduced;
+        Bitmap sample = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888);
+        try {
+            a.reduced = true;
+            FrameLayout poster = new FrameLayout(a);
+            TvV17PosterCard.focus(a, poster, null, true);
+            android.graphics.drawable.Drawable rim = poster.getForeground();
+            rim.setBounds(0, 0, 96, 96);
+            rim.draw(new Canvas(sample));
+            int focused = Color.alpha(sample.getPixel(48, 0));
+            boolean stationary = poster.getScaleX() == 1f && poster.getTranslationZ() == 0f;
+            TvV17PosterCard.focus(a, poster, null, false);
+            sample.eraseColor(Color.TRANSPARENT);
+            rim.draw(new Canvas(sample));
+            return stationary && focused > 200 && Color.alpha(sample.getPixel(48, 0)) < 45;
+        } finally {
+            sample.recycle();
+            a.reduced = previous;
+        }
     }
 
     boolean noNav() {
@@ -210,14 +243,54 @@ public final class HomeProbe extends Instrumentation {
 
     String listing(String prefix, int count, int page) throws Exception {
         JSONArray list = new JSONArray();
-        for (int i = 0; i < count; i++)
-            list.put(
+        for (int i = 0; i < count; i++) {
+            JSONObject video =
                     new JSONObject()
                             .put("vod_id", prefix + "-" + page + "-" + i)
                             .put("vod_name", prefix + " · " + (i + 1))
-                            .put("vod_pic", "https://fixture.test/poster.png")
-                            .put("vod_remarks", "合成样本"));
+                            .put("vod_pic", fixturePoster)
+                            .put("vod_remarks", "合成样本");
+            // The fixture site ignores remote filters. Its listing still has enough metadata for
+            // the production local fallback to narrow the first page to 9, 7 and then 5 matches.
+            if ("c2".equals(prefix)) {
+                video.put("vod_class", i < 9 ? "剧情" : "喜剧");
+                video.put("vod_area", i < 7 ? "美国" : "法国");
+                video.put("vod_year", i < 5 ? "2026" : "2025");
+            }
+            list.put(video);
+        }
         return new JSONObject().put("page", page).put("pagecount", 2).put("list", list).toString();
+    }
+
+    boolean filterPanelLaidOut() {
+        int[] position = new int[2];
+        int bottom = Integer.MIN_VALUE;
+        for (String name :
+                new String[] {
+                    "home-category-scroll",
+                    "home-filter:class:0",
+                    "home-filter:area:0",
+                    "home-filter:year:0",
+                    "home-filter-reset"
+                }) {
+            View row = tag(name);
+            if (row == null || !row.isShown() || row.getHeight() == 0) return false;
+            row.getLocationOnScreen(position);
+            if (position[1] < bottom) return false;
+            bottom = position[1] + row.getHeight();
+        }
+        View collapse = tag("home-filter-collapse");
+        return a.appDialog == null && collapse != null && collapse.isShown();
+    }
+
+    boolean visibleFilterResultsMatch(int lastDimension) {
+        if (a.current.homeState.videos.size() < 3) return false;
+        for (Cms.Video video : a.current.homeState.videos) {
+            if (!"剧情".equals(video.genre)
+                    || (lastDimension >= 1 && !"美国".equals(video.area))
+                    || (lastDimension >= 2 && !"2026".equals(video.year))) return false;
+        }
+        return true;
     }
 
     boolean fullLabel(TextView label) {
@@ -250,7 +323,7 @@ public final class HomeProbe extends Instrumentation {
             check(
                     "fixture_defaults_written",
                     fixture.edit()
-                            .putInt(Prefs.TV_NAVIGATION_MODE, 0)
+                            .putInt(Prefs.TV_NAVIGATION_MODE, 1)
                             .putInt(Prefs.TV_DOCK_POSITION, 0)
                             .putBoolean(Prefs.CAST_ENABLED, false)
                             .putBoolean(Prefs.STARTUP_ANIMATION, false)
@@ -287,14 +360,19 @@ public final class HomeProbe extends Instrumentation {
             p.setTextSize(28);
             p.setTextAlign(Paint.Align.CENTER);
             canvas.drawText("山海之间", 150, 340, p);
-            a.images.put("https://fixture.test/poster.png", art);
+            File posterFile = new File(a.getCacheDir(), "home-probe-poster.png");
+            try (FileOutputStream out = new FileOutputStream(posterFile)) {
+                if (!art.compress(Bitmap.CompressFormat.PNG, 100, out))
+                    throw new IOException("fixture poster");
+            }
+            fixturePoster = android.net.Uri.fromFile(posterFile).toString();
             JSONArray records = new JSONArray();
             for (int i = 0; i < 4; i++) {
                 WatchHistory.Entry e = new WatchHistory.Entry();
                 e.site = site.key;
                 e.id = "history-" + i;
                 e.title = "继续观看 · " + (i + 1);
-                e.poster = "https://fixture.test/poster.png";
+                e.poster = fixturePoster;
                 e.episode = "第 6 集";
                 e.line = "样本";
                 e.position = 1200000;
@@ -411,7 +489,7 @@ public final class HomeProbe extends Instrumentation {
                                                                                         "详情样本")
                                                                                 .put(
                                                                                         "vod_pic",
-                                                                                        "https://fixture.test/poster.png")
+                                                                                        fixturePoster)
                                                                                 .put(
                                                                                         "vod_content",
                                                                                         "用于检查返回后分类、焦点与位置恢复。")
@@ -430,12 +508,21 @@ public final class HomeProbe extends Instrumentation {
             await(() -> tag("home-video:11") != null);
             SystemClock.sleep(300);
             check(
+                    "startup_keeps_saved_left_navigation",
+                    ui(() -> a.homeDock.tvLeft && a.useLeftDock()));
+            check(
                     "initial_category_is_recommended",
                     ui(
                             () ->
                                     a.current.homeState.category.isEmpty()
                                             && tag("home-tab:0").isSelected()));
-            check("initial_focus_on_recommended", ui(() -> tag("home-tab:0").hasFocus()));
+            check(
+                    "initial_focus_on_featured_play",
+                    ui(() -> tag("home-curated-hero-play").hasFocus()));
+            // The library has its own recommended tab below the featured shelves.
+            runOnMainSync(() -> tag("source-switcher").requestFocus());
+            key(KeyEvent.KEYCODE_DPAD_DOWN);
+            check("source_down_enters_recommended_tab", ui(() -> tag("home-tab:0").hasFocus()));
             // Dispatch through the Activity: home navigation consumes these keys before
             // any tab OnKeyListener. No confirmation key should be needed to switch.
             key(KeyEvent.KEYCODE_DPAD_RIGHT);
@@ -469,6 +556,9 @@ public final class HomeProbe extends Instrumentation {
             key(KeyEvent.KEYCODE_DPAD_LEFT);
             await(() -> a.current.homeState.ready && a.current.homeState.category.equals("c1"));
             check("left_focus_selects_movie", ui(() -> tag("home-tab:1").hasFocus()));
+            check(
+                    "reduced_motion_draws_a_visible_stationary_poster_rim",
+                    ui(this::reducedPosterDrawsFocus));
             SystemClock.sleep(400);
             runOnMainSync(() -> tag("home-tab:2").requestFocus());
             await(() -> a.current.homeState.ready && a.current.homeState.category.equals("c2"));
@@ -481,32 +571,43 @@ public final class HomeProbe extends Instrumentation {
                     "confirm_after_focus_does_not_reload",
                     categoryRequests.get() == requestsAfterFocus);
             check(
-                    "category_selection_is_immediate",
+                    "category_focus_highlight_moves_before_loading",
                     ui(
                             () -> {
-                                tag("home-tab:1").requestFocus();
-                                return a.current.homeState.category.equals("c1")
-                                        && tag("home-tab:1").isSelected();
+                                View movie = tag("home-tab:1");
+                                movie.requestFocus();
+                                return movie.hasFocus()
+                                        && a.current.retainedHome.filters.selection.target == movie
+                                        && a.current.homeState.category.equals("c2");
                             }));
             runOnMainSync(() -> tag("source-switcher").requestFocus());
             SystemClock.sleep(250);
             check(
-                    "leaving_category_keeps_immediate_selection",
+                    "leaving_before_dwell_preserves_previous_category",
                     ui(
                             () ->
-                                    a.current.homeState.category.equals("c1")
+                                    a.current.homeState.category.equals("c2")
                                             && tag("source-switcher").hasFocus()));
+            runOnMainSync(() -> tag("home-tab:1").requestFocus());
+            await(
+                    () ->
+                            a.current.homeState.category.equals("c1")
+                                    && tag("home-tab:1").isSelected());
             check(
                     "concrete_category_collapses_inline_filters_by_default",
                     ui(
                             () ->
-                                    tag("home-filters") == null
+                                    tag("home-filters").isShown()
                                             && tag("home-category-more") == null
                                             && tag("home-tab:7") != null
                                             && !tag("home-inline-filters").isShown()));
             click("home-tab:1");
             check(
-                    "clicking_selected_category_expands_inline_filters",
+                    "confirming_a_category_keeps_filters_closed",
+                    ui(() -> !tag("home-inline-filters").isShown()));
+            click("home-filters");
+            check(
+                    "explicit_filter_button_expands_inline_filters",
                     ui(() -> tag("home-inline-filters").isShown()));
             runOnMainSync(() -> tag("home-filter:class:0").requestFocus());
             SystemClock.sleep(250);
@@ -521,45 +622,27 @@ public final class HomeProbe extends Instrumentation {
                                     && !tag("home-inline-filters").isShown()
                                     && tag("home-video:11") != null);
             check(
-                    "history_has_four_cards_in_one_list",
+                    "two_recent_resume_cards_share_the_first_shelf",
                     ui(
                             () ->
-                                    ((ViewGroup) tag("home-history-list")).getChildCount() == 4
-                                            && tag("home-history:3") != null
-                                            && tag("home-history:4") == null));
+                                    tag("home-curated-history:0").getParent()
+                                                    == tag("home-curated-history:1").getParent()
+                                            && tag("home-curated-history:2") == null
+                                            && tag("home-curated-first-split") != null));
             check(
                     "newest_history_is_first_and_resumable",
                     ui(
-                            () -> {
-                                ViewGroup historyRow = (ViewGroup) tag("home-history-list");
-                                return historyRow.getChildAt(0) == tag("home-history:0")
-                                        && historyRow.getChildAt(0).hasOnClickListeners()
-                                        && ((TextView) tag("home-history-title"))
-                                                .getText()
-                                                .toString()
-                                                .equals("历史记录")
-                                        && ((ViewGroup) tag("home-history-section")).getChildCount()
-                                                == 3;
-                            }));
-            check(
-                    "history_does_not_duplicate_latest",
-                    ui(
                             () ->
-                                    tag("home-history:0")
+                                    tag("home-curated-history:0").hasOnClickListeners()
+                                            && tag("home-curated-history:0")
                                                     .getContentDescription()
                                                     .toString()
                                                     .startsWith("继续观看 · 1")
-                                            && tag("home-history:1")
+                                            && tag("home-curated-history:1")
                                                     .getContentDescription()
                                                     .toString()
                                                     .startsWith("继续观看 · 2")));
             check("home_has_navigation", ui(() -> tag("nav-home") != null));
-            check(
-                    "history_compact_landscape",
-                    ui(
-                            () ->
-                                    tag("home-history:0").getWidth()
-                                            > tag("home-history:0").getHeight() * 2));
             check(
                     "five_columns",
                     ui(() -> ((ViewGroup) tag("home-video:0").getParent()).getChildCount() == 5));
@@ -579,82 +662,47 @@ public final class HomeProbe extends Instrumentation {
                                             >= a.dp(145)));
             check("dock_fixed_outside_scroll", ui(() -> tag("home-dock").getParent() == a.root));
             check(
-                    "dock_right_and_compact",
-                    ui(
-                            () ->
-                                    tag("home-dock").getWidth() <= a.dp(56)
-                                            && tag("home-dock").getRight()
-                                                    <= a.root.getWidth() - a.dp(19)));
-            check(
-                    "dock_does_not_overlap_posters",
+                    "collapsed_left_dock_clears_poster_grid",
                     ui(
                             () -> {
-                                int[] card = {0, 0}, dock = {0, 0};
-                                tag("home-video:4").getLocationOnScreen(card);
-                                tag("home-dock").getLocationOnScreen(dock);
-                                return card[0] + tag("home-video:4").getWidth() + a.dp(12)
-                                        < dock[0];
+                                View dock = tag("home-dock"), first = tag("home-video:0");
+                                int[] xy = {0, 0};
+                                first.getLocationOnScreen(xy);
+                                return a.homeDock.tvLeft
+                                        && !a.homeDock.expanded
+                                        && dock.getRight() < xy[0];
                             }));
             check(
                     "icon_labels_accessible",
-                    ui(
-                            () ->
-                                    tag("nav-search")
-                                                    .getContentDescription()
-                                                    .toString()
-                                                    .equals("搜索")
-                                            && !(tag("nav-search") instanceof TextView)));
-            runOnMainSync(() -> tag("home-video:4").requestFocus());
-            key(KeyEvent.KEYCODE_DPAD_RIGHT);
-            check("row_right_enters_dock", ui(() -> tag("nav-home").hasFocus()));
+                    ui(() -> "搜索".contentEquals(tag("nav-search").getContentDescription())));
+            runOnMainSync(() -> tag("home-video:0").requestFocus());
+            key(KeyEvent.KEYCODE_DPAD_LEFT);
+            check(
+                    "grid_left_edge_enters_navigation",
+                    ui(() -> tag("nav-home").hasFocus() && a.homeDock.expanded));
+            key(KeyEvent.KEYCODE_DPAD_DOWN);
+            check("dock_down_moves_to_sources", ui(() -> tag("nav-sources").hasFocus()));
             key(KeyEvent.KEYCODE_DPAD_DOWN);
             check("dock_down_moves_to_search", ui(() -> tag("nav-search").hasFocus()));
             check(
-                    "focus_label_visible",
-                    ui(
-                            () ->
-                                    tag("home-dock-label").getVisibility() == View.VISIBLE
-                                            && ((TextView) tag("home-dock-label"))
-                                                    .getText()
-                                                    .toString()
-                                                    .equals("搜索")));
-            check(
                     "page_marker_independent_of_focus",
                     ui(() -> tag("nav-home").isSelected() && !tag("nav-search").isSelected()));
-            check(
-                    "label_compact_and_aligned",
-                    ui(
-                            () -> {
-                                View label = tag("home-dock-label"), icon = tag("nav-search");
-                                int[] l = {0, 0}, i = {0, 0};
-                                label.getLocationOnScreen(l);
-                                icon.getLocationOnScreen(i);
-                                return label.getHeight() <= a.dp(28)
-                                        && Math.abs(
-                                                        l[1]
-                                                                + label.getHeight() / 2
-                                                                - i[1]
-                                                                - icon.getHeight() / 2)
-                                                <= 2
-                                        && l[0] + label.getWidth() < i[0];
-                            }));
             frame("dock-focus");
-            key(KeyEvent.KEYCODE_DPAD_LEFT);
-            check("dock_left_restores_exact_card", ui(() -> tag("home-video:4").hasFocus()));
-            check(
-                    "focus_label_hides_in_content",
-                    ui(() -> tag("home-dock-label").getVisibility() != View.VISIBLE));
-            runOnMainSync(() -> tag("home-video:11").requestFocus());
             key(KeyEvent.KEYCODE_DPAD_RIGHT);
+            check(
+                    "dock_right_restores_exact_card",
+                    ui(() -> tag("home-video:0").hasFocus() && !a.homeDock.expanded));
+            runOnMainSync(() -> tag("home-video:10").requestFocus());
+            key(KeyEvent.KEYCODE_DPAD_LEFT);
             check("partial_row_enters_dock", ui(() -> tag("nav-home").hasFocus()));
             click("nav-settings");
-            check("dock_hidden_on_secondary", ui(() -> tag("home-dock") == null));
+            check("dock_hidden_on_secondary", ui(this::noNav));
             key(KeyEvent.KEYCODE_BACK);
             await(() -> tag("nav-settings") != null);
-            key(KeyEvent.KEYCODE_DPAD_LEFT);
+            key(KeyEvent.KEYCODE_DPAD_RIGHT);
             check(
-                    "secondary_back_then_left_restores_card",
-                    ui(() -> tag("home-video:11").hasFocus()));
+                    "secondary_back_then_right_restores_card",
+                    ui(() -> tag("home-video:10").hasFocus()));
             click("nav-accounts");
             SystemClock.sleep(350);
             check(
@@ -672,12 +720,12 @@ public final class HomeProbe extends Instrumentation {
             frame("accounts");
             runOnMainSync(() -> a.accountDialog.dismiss());
             check("account_dismiss_restores_icon", ui(() -> tag("nav-accounts").hasFocus()));
-            key(KeyEvent.KEYCODE_DPAD_LEFT);
-            check("account_left_restores_card", ui(() -> tag("home-video:11").hasFocus()));
+            key(KeyEvent.KEYCODE_DPAD_RIGHT);
+            check("account_right_restores_card", ui(() -> tag("home-video:10").hasFocus()));
             runOnMainSync(
                     () -> {
                         a.scroll.scrollTo(0, 0);
-                        tag("home-history:0").requestFocus();
+                        tag("home-curated-history:0").requestFocus();
                     });
             check(
                     "source_beside_discover",
@@ -736,14 +784,30 @@ public final class HomeProbe extends Instrumentation {
             check(
                     "ambient_home_only",
                     ui(() -> a.homeAmbient != null && tag("home-ambient") != null));
-            runOnMainSync(() -> tag("home-video:0").requestFocus());
-            await(() -> a.homeAmbient.applied > 0);
+            runOnMainSync(
+                    () -> {
+                        View card = tag("home-video:0");
+                        Rect bounds = new Rect(0, 0, card.getWidth(), card.getHeight());
+                        a.scroll.offsetDescendantRectToMyCoords(card, bounds);
+                        a.scroll.scrollTo(0, bounds.top);
+                        card.requestFocus();
+                    });
+            await(
+                    () -> {
+                        ImageView poster = TvV17PosterCard.findPosterView(tag("home-video:0"));
+                        return a.homeAmbient.wanted == poster
+                                && poster.getDrawable()
+                                        instanceof android.graphics.drawable.BitmapDrawable
+                                && a.homeAmbient.left
+                                        == HomeAmbient.sample(
+                                                ((android.graphics.drawable.BitmapDrawable)
+                                                                poster.getDrawable())
+                                                        .getBitmap(),
+                                                0);
+                    });
             check(
                     "ambient_uses_loaded_poster",
-                    ui(
-                            () ->
-                                    a.homeAmbient.wanted
-                                            == ((ViewGroup) tag("home-video:0")).getChildAt(0)));
+                    ui(() -> a.homeAmbient.adaptivePosterMode && a.homeAmbient.applied > 0));
             final int[] warm = {0}, cool = {0};
             runOnMainSync(
                     () -> {
@@ -758,7 +822,29 @@ public final class HomeProbe extends Instrumentation {
                     });
             check(
                     "ambient_colors_follow_art_and_stay_dim",
-                    warm[0] != cool[0] && Color.red(warm[0]) <= 64 && Color.blue(cool[0]) <= 64);
+                    Color.red(warm[0]) > Color.blue(warm[0])
+                            && Color.blue(cool[0]) > Color.red(cool[0])
+                            && Color.red(warm[0]) <= 159
+                            && Color.blue(cool[0]) <= 159);
+            check(
+                    "navigation_defers_new_poster_colors",
+                    ui(
+                            () -> {
+                                a.dispatchKeyEvent(
+                                        new KeyEvent(
+                                                KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT));
+                                a.dispatchKeyEvent(
+                                        new KeyEvent(
+                                                KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_RIGHT));
+                                int left = a.homeAmbient.left;
+                                int right = a.homeAmbient.right;
+                                a.homeAmbient.transition(warm[0], cool[0]);
+                                return retained().isNavigating()
+                                        && !a.homeAmbient.loopRunning
+                                        && a.homeAmbient.left == left
+                                        && a.homeAmbient.right == right;
+                            }));
+            await(() -> !retained().isNavigating());
             check(
                     "ambient_reduced_motion_is_static",
                     ui(
@@ -776,6 +862,21 @@ public final class HomeProbe extends Instrumentation {
             check(
                     "ambient_pending_poster_remains_static",
                     ui(() -> !a.homeAmbient.loopRunning && a.homeAmbient.morphProgress >= 1f));
+            check(
+                    "reducing_motion_finishes_an_active_transition_to_the_same_colors",
+                    ui(
+                            () -> {
+                                a.reduced = false;
+                                a.homeAmbient.transition(cool[0], warm[0]);
+                                boolean transitioning = a.homeAmbient.morphProgress < 1f;
+                                a.reduced = true;
+                                a.homeAmbient.transition(cool[0], warm[0]);
+                                return transitioning
+                                        && !a.homeAmbient.loopRunning
+                                        && a.homeAmbient.morphProgress >= 1f
+                                        && a.homeAmbient.left == cool[0]
+                                        && a.homeAmbient.right == warm[0];
+                            }));
             runOnMainSync(() -> a.reduced = a.prefs.getBoolean("reduced", false));
             frame("overview");
             runOnMainSync(() -> tag("home-video:0").requestFocus());
@@ -794,7 +895,7 @@ public final class HomeProbe extends Instrumentation {
             pacedUp();
             check("category_up_to_source", ui(() -> tag("source-switcher").hasFocus()));
             pacedUp();
-            check("source_up_to_history", ui(() -> tag("home-history:0").hasFocus()));
+            check("source_up_to_movie_shelf", ui(() -> tag("home-curated-movie:0").hasFocus()));
             runOnMainSync(() -> a.current.homeState.categoryCache.remove("c1"));
             click("home-tab:1");
             click("home-tab:2");
@@ -803,6 +904,7 @@ public final class HomeProbe extends Instrumentation {
             check(
                     "late_category_cannot_overwrite",
                     ui(() -> a.current.homeState.videos.get(0).id.startsWith("c2")));
+            await(() -> tag("home-video:11") != null);
             View beforeAppend = tag("home-video:0");
             check(
                     "load_more_button_not_shown_before_auto_page",
@@ -820,25 +922,34 @@ public final class HomeProbe extends Instrumentation {
             runOnMainSync(() -> tag("home-video:14").requestFocus());
             SystemClock.sleep(300);
             check("scrolled_down_before_return", ui(() -> a.scroll.getScrollY() > a.dp(100)));
-            for (int i = 0; i < 5; i++) pacedUp();
-            SystemClock.sleep(500);
-            check("up_from_deep_grid_reaches_history", ui(() -> tag("home-history:0").hasFocus()));
-            check("up_restores_absolute_top", ui(() -> a.scroll.getScrollY() == 0));
+            for (int i = 0; i < 3; i++) fastUp();
             check(
-                    "logo_and_history_visible_after_up",
+                    "rapid_up_returns_to_category_without_opening_filters",
+                    ui(() -> tag("home-tab:2").hasFocus() && !a.current.homeState.filtersExpanded));
+            key(KeyEvent.KEYCODE_DPAD_CENTER);
+            check(
+                    "confirm_after_rapid_return_keeps_filters_closed",
+                    ui(() -> !a.current.homeState.filtersExpanded));
+            runOnMainSync(() -> tag("home-video:14").requestFocus());
+            SystemClock.sleep(300);
+            climbToFeatured();
+            check(
+                    "up_from_deep_grid_reaches_featured",
+                    ui(() -> tag("home-curated-hero-play").hasFocus()));
+            await(() -> a.scroll.getScrollY() == 0);
+            check(
+                    "featured_visible_after_up",
                     ui(
                             () -> {
-                                android.graphics.Rect logo = new android.graphics.Rect(),
-                                        historyBox = new android.graphics.Rect();
-                                return tag("home-brand").getGlobalVisibleRect(logo)
-                                        && logo.height() == tag("home-brand").getHeight()
-                                        && tag("home-history:0").getGlobalVisibleRect(historyBox)
-                                        && historyBox.height()
-                                                >= tag("home-history:0").getHeight() - 2;
+                                View hero = tag("home-curated-hero-play");
+                                Rect bounds = new Rect();
+                                Rect screen = new Rect();
+                                return a.root.getGlobalVisibleRect(screen)
+                                        && hero.getGlobalVisibleRect(bounds)
+                                        && screen.contains(bounds)
+                                        && bounds.width() >= hero.getWidth()
+                                        && bounds.height() >= hero.getHeight();
                             }));
-            pacedUp();
-            SystemClock.sleep(300);
-            check("top_up_keeps_logo_visible", ui(() -> a.scroll.getScrollY() == 0));
             frame("history-top");
             runOnMainSync(() -> tag("nav-settings").requestFocus());
             fastUp();
@@ -891,7 +1002,7 @@ public final class HomeProbe extends Instrumentation {
                         watched.site = "home-fixture";
                         watched.id = "c2-1-11";
                         watched.title = "刚看完的新片";
-                        watched.poster = "https://fixture.test/poster.png";
+                        watched.poster = fixturePoster;
                         watched.line = "样本";
                         watched.episode = "第 1 集";
                         watched.position = 120000;
@@ -907,13 +1018,13 @@ public final class HomeProbe extends Instrumentation {
                                 .commit();
                     });
             key(KeyEvent.KEYCODE_BACK);
-            await(() -> tag("home-history:0") != null);
+            await(() -> tag("home-curated-history:0") != null);
             check(
                     "resume_refreshes_watch_history_immediately",
                     ui(
                             () ->
                                     a.root == retainedHome
-                                            && tag("home-history:0")
+                                            && tag("home-curated-history:0")
                                                     .getContentDescription()
                                                     .toString()
                                                     .startsWith("刚看完的新片")));
@@ -921,24 +1032,15 @@ public final class HomeProbe extends Instrumentation {
             check(
                     "focus_category_keeps_filters_collapsed",
                     ui(() -> !tag("home-inline-filters").isShown()));
-            click("home-tab:2");
+            click("home-filters");
             await(
                     () ->
                             tag("home-inline-filters").isShown()
                                     && tag("home-filter:class:0") != null
                                     && tag("home-filter:class:0").getWidth() > 0);
+            check("filters_expand_as_three_inline_rows", ui(this::filterPanelLaidOut));
             check(
-                    "filters_expand_as_three_inline_rows",
-                    ui(
-                            () ->
-                                    a.appDialog == null
-                                            && a.current.retainedHome.inlineFilters.getChildCount()
-                                                    == 3
-                                            && tag("home-inline-filters").getTop()
-                                                    >= tag("home-category-scroll").getBottom()));
-            key(KeyEvent.KEYCODE_DPAD_DOWN);
-            check(
-                    "category_down_enters_first_filter_row",
+                    "opening_filters_focuses_first_filter_row",
                     ui(
                             () ->
                                     String.valueOf(a.getCurrentFocus().getTag())
@@ -969,6 +1071,9 @@ public final class HomeProbe extends Instrumentation {
                 check(
                         "filter_selection_keeps_row_focus_" + choice,
                         ui(() -> tag(option).hasFocus() && tag(option).isSelected()));
+                check(
+                        "visible_filter_results_match_" + choice,
+                        ui(() -> visibleFilterResultsMatch(choice)));
             }
             frame("inline-filters-expanded");
             check(
@@ -976,7 +1081,16 @@ public final class HomeProbe extends Instrumentation {
                     receivedFilters.size() == 3 && receivedFilters.get("year").equals("2026"));
             key(KeyEvent.KEYCODE_DPAD_DOWN);
             check(
-                    "last_filter_row_down_enters_posters_and_folds_summary",
+                    "last_filter_row_down_enters_actions",
+                    ui(
+                            () ->
+                                    (tag("home-filter-reset").hasFocus()
+                                                    || tag("home-filter-collapse").hasFocus())
+                                            && a.current.homeState.filtersExpanded
+                                            && a.current.homeState.selectedFilters.size() == 3));
+            key(KeyEvent.KEYCODE_DPAD_DOWN);
+            check(
+                    "filter_actions_down_enters_posters_and_folds_summary",
                     ui(
                             () ->
                                     String.valueOf(a.getCurrentFocus().getTag())
@@ -987,7 +1101,7 @@ public final class HomeProbe extends Instrumentation {
                                             && ((TextView) tag("home-filter-summary-text"))
                                                     .getText()
                                                     .toString()
-                                                    .startsWith("已选：")));
+                                                    .contains("2026")));
             key(KeyEvent.KEYCODE_DPAD_UP);
             check(
                     "poster_up_targets_filter_summary_expand",
@@ -1021,7 +1135,11 @@ public final class HomeProbe extends Instrumentation {
                                             && tag("home-filter:year:1") != null
                                             && tag("home-filter:year:1").isSelected()));
             runOnMainSync(() -> tag("home-video:0").requestFocus());
-            await(() -> tag("home-filter-reset") != null);
+            await(
+                    () ->
+                            !a.current.homeState.filtersExpanded
+                                    && tag("home-filter-summary") != null
+                                    && tag("home-filter-reset") != null);
             click("home-filter-reset");
             await(
                     () ->
@@ -1073,12 +1191,18 @@ public final class HomeProbe extends Instrumentation {
             click("home-tab:0");
             await(() -> tag("home-video:0") != null);
             click("nav-search");
+            await(() -> tag("search-keyboard-scroll") != null);
             check("search_hides_nav", ui(this::noNav));
             check("search_has_focus", ui(() -> a.getCurrentFocus() != null));
             key(KeyEvent.KEYCODE_BACK);
             await(() -> tag("nav-home") != null);
             click("nav-favorites");
+            await(() -> tag("mine-favorites") != null);
+            click("mine-favorites");
+            await(() -> tag("favorites-modern-header") != null);
             check("favorites_hide_nav", ui(this::noNav));
+            key(KeyEvent.KEYCODE_BACK);
+            await(() -> tag("mine-favorites") != null);
             key(KeyEvent.KEYCODE_BACK);
             await(() -> tag("nav-home") != null);
             click("nav-live");
@@ -1090,16 +1214,20 @@ public final class HomeProbe extends Instrumentation {
             check("settings_has_focus", ui(() -> a.getCurrentFocus() != null));
             frame("settings");
             click("settings-appearance");
+            await(() -> tag("setting-tv_dock_position") != null);
+            click("setting-tv_dock_position");
+            await(() -> a.appDialog != null && a.appDialog.isShowing());
             check("nested_settings_hide_nav", ui(this::noNav));
             key(KeyEvent.KEYCODE_BACK);
+            await(() -> a.appDialog == null && tag("setting-tv_dock_position") != null);
             check("back_to_settings_no_nav", ui(this::noNav));
             key(KeyEvent.KEYCODE_BACK);
-            await(() -> tag("nav-home") != null);
+            await(() -> tag("nav-settings") != null && tag("nav-settings").hasFocus());
             check("home_restores_nav_focus", ui(() -> tag("nav-settings").hasFocus()));
-            click("home-history-all");
+            click("nav-history");
             check("history_hides_nav", ui(this::noNav));
             key(KeyEvent.KEYCODE_BACK);
-            await(() -> tag("home-history:0") != null);
+            await(() -> tag("home-curated-history:0") != null);
             final String singleRecord = new JSONArray().put(records.getJSONObject(0)).toString();
             runOnMainSync(
                     () -> {
@@ -1111,48 +1239,60 @@ public final class HomeProbe extends Instrumentation {
                     "one_history_entry_has_no_empty_continuation_area",
                     ui(
                             () ->
-                                    ((ViewGroup) tag("home-history-list")).getChildCount() == 1
-                                            && tag("home-history:0") != null
-                                            && tag("home-history:1") == null
-                                            && ((ViewGroup) tag("home-history-section"))
-                                                            .getChildCount()
-                                                    == 3));
+                                    tag("home-curated-history:0") != null
+                                            && tag("home-curated-history:1") == null));
+            click("nav-history");
+            await(() -> tag("history-clear") != null);
+            click("history-clear");
+            await(() -> a.appDialog != null && a.appDialog.isShowing());
             runOnMainSync(
-                    () -> {
-                        a.prefs.edit().putString("watch_history", "[]").commit();
-                        a.refresh();
-                    });
+                    () -> a.appDialog.getButton(DialogInterface.BUTTON_POSITIVE).performClick());
+            await(() -> a.appDialog == null && a.watchHistory().isEmpty());
+            key(KeyEvent.KEYCODE_BACK);
             await(() -> tag("home-video:11") != null);
-            check("no_history_no_blank_section", ui(() -> tag("home-history:0") == null));
+            check("no_history_no_blank_section", ui(() -> tag("home-curated-history:0") == null));
             runOnMainSync(() -> tag("home-video:11").requestFocus());
             SystemClock.sleep(250);
-            for (int i = 0; i < 5; i++) pacedUp();
-            SystemClock.sleep(400);
+            climbToFeatured();
+            await(() -> a.scroll.getScrollY() == 0);
             check("no_history_up_reveals_logo", ui(() -> a.scroll.getScrollY() == 0));
             runOnMainSync(() -> tag("nav-settings").requestFocus());
-            fastUp();
-            fastUp();
-            fastUp();
+            int previousNav =
+                    a.homeDock.horizontal ? KeyEvent.KEYCODE_DPAD_LEFT : KeyEvent.KEYCODE_DPAD_UP;
+            key(previousNav);
+            key(previousNav);
+            key(previousNav);
             check(
-                    "tv_no_history_three_up_keeps_navigation_focus",
+                    "tv_no_history_three_steps_follow_visible_dock",
                     ui(() -> tag("nav-favorites").hasFocus()));
             frame("no-history");
-            runOnMainSync(
-                    () -> {
-                        a.prefs.edit().putBoolean("wallpaper_enabled", true).commit();
-                        a.refresh();
-                    });
-            check("custom_wallpaper_takes_priority", ui(() -> tag("home-ambient") == null));
-            runOnMainSync(
-                    () -> {
-                        a.prefs
-                                .edit()
-                                .putBoolean("wallpaper_enabled", false)
-                                .putBoolean("home_ambient", false)
-                                .commit();
-                        a.refresh();
-                    });
-            check("ambient_can_be_disabled", ui(() -> tag("home-ambient") == null));
+            try (FileOutputStream out =
+                    new FileOutputStream(new File(a.getFilesDir(), "wallpaper.jpg"))) {
+                check(
+                        "isolated_wallpaper_fixture",
+                        art.compress(Bitmap.CompressFormat.JPEG, 85, out));
+            }
+            for (int mode : new int[] {Prefs.BG_MODE_WALLPAPER, Prefs.BG_MODE_DARK}) {
+                click("nav-settings");
+                click("settings-appearance");
+                String modeTag = "tv-bg-mode:" + mode;
+                await(() -> tag(modeTag) != null);
+                click(modeTag);
+                await(() -> a.prefs.getInt(Prefs.TV_BG_MODE, -1) == mode);
+                key(KeyEvent.KEYCODE_BACK);
+                await(() -> tag("home-video:11") != null);
+                check(
+                        mode == Prefs.BG_MODE_WALLPAPER
+                                ? "custom_wallpaper_takes_priority"
+                                : "ambient_can_be_disabled",
+                        ui(
+                                () ->
+                                        !a.prefs.getBoolean(Prefs.HOME_AMBIENT, true)
+                                                && a.prefs.getBoolean(
+                                                                Prefs.WALLPAPER_ENABLED, false)
+                                                        == (mode == Prefs.BG_MODE_WALLPAPER)
+                                                && tag("home-ambient") == null));
+            }
             SourceEngine originalFixture = a.engines.get(site.key);
             for (int round = 0; round < 10; round++) {
                 CountDownLatch requested = new CountDownLatch(1), deliver = new CountDownLatch(1);
@@ -1216,6 +1356,19 @@ public final class HomeProbe extends Instrumentation {
                         .put("error", e.toString())
                         .put("error_stack", android.util.Log.getStackTraceString(e));
             } catch (Exception ignored) {
+            }
+            if (a != null) {
+                runOnMainSync(
+                        () -> {
+                            try {
+                                View focus = a.getCurrentFocus();
+                                result.put(
+                                        "failure_focus",
+                                        focus == null ? "none" : String.valueOf(focus.getTag()));
+                                result.put("failure_window_focused", a.hasWindowFocus());
+                            } catch (org.json.JSONException ignored) {
+                            }
+                        });
             }
             if (activeSectionFixture != null) captureSectionFailure();
         } finally {
@@ -1549,6 +1702,12 @@ public final class HomeProbe extends Instrumentation {
         SystemClock.sleep(400);
     }
 
+    void placeSectionTargetInViewport(View target) {
+        Rect bounds = new Rect(0, 0, target.getWidth(), target.getHeight());
+        a.scroll.offsetDescendantRectToMyCoords(target, bounds);
+        a.scroll.scrollTo(0, Math.max(0, bounds.centerY() - a.scroll.getHeight() / 2));
+    }
+
     void lastCardDown() throws Exception {
         sectionWait = "await-last-card-created";
         result.put(
@@ -1558,7 +1717,10 @@ public final class HomeProbe extends Instrumentation {
                 this,
                 a,
                 this::retained,
-                () -> tag("home-video:" + (retained().windowEnd() - 1)) != null,
+                () -> {
+                    View tail = tag("home-video:" + (retained().windowEnd() - 1));
+                    return tail != null && tail.getHeight() > 0;
+                },
                 result,
                 result.optString("section_stage"));
         sectionWait = "last-card-focus-and-dispatch";
@@ -1573,6 +1735,7 @@ public final class HomeProbe extends Instrumentation {
                     h.busy = true;
                     try {
                         View target = tag("home-video:" + (h.windowEnd() - 1));
+                        placeSectionTargetInViewport(target);
                         JSONObject drive =
                                 new JSONObject()
                                         .put("target_before", sectionViewDiagnostic(target));
@@ -1698,13 +1861,11 @@ public final class HomeProbe extends Instrumentation {
 
     void sectionPagingRegression() throws Exception {
         verifySectionPageContract();
-        // Keep every old right/top assertion above; add independent explicit layouts here.
-        for (int layout = 0; layout < 3; layout++) {
+        // Exercise both navigation positions offered on TV.
+        for (int layout = 0; layout < 2; layout++) {
             for (boolean wide : new boolean[] {false, true}) {
                 final int selectedLayout = layout;
-                String name =
-                        (layout == 0 ? "left" : layout == 1 ? "right" : "top")
-                                + (wide ? "-window" : "-page");
+                String name = (layout == 0 ? "left" : "top") + (wide ? "-window" : "-page");
                 SectionFixture engine = new SectionFixture(wide);
                 activeSectionFixture = engine;
                 sectionWait = "scenario-setup";
@@ -1718,7 +1879,6 @@ public final class HomeProbe extends Instrumentation {
                             a.prefs
                                     .edit()
                                     .putInt(Prefs.TV_NAVIGATION_MODE, selectedLayout == 0 ? 1 : 0)
-                                    .putInt(Prefs.TV_DOCK_POSITION, selectedLayout == 2 ? 1 : 0)
                                     .putInt(Prefs.NAV_SCALE_PERCENT, 100)
                                     .putInt(Prefs.HOME_COLUMNS, 5)
                                     .putString("watch_history", "[]")
@@ -1735,7 +1895,13 @@ public final class HomeProbe extends Instrumentation {
                             a.open(new MainActivity.Screen(a::home), false);
                         });
                 await(() -> tag("home-tab:1") != null && a.current.homeState.ready);
-                if (layout == 0) click("nav-library");
+                check(
+                        name + "_navigation_position",
+                        ui(
+                                () ->
+                                        selectedLayout == 0
+                                                ? a.homeDock.tvLeft
+                                                : a.homeDock.tvTopLabeled));
                 result.put("section_stage", name + "-first-page");
                 sectionWait = "await-first-page-ready";
                 click("home-tab:1");
@@ -1749,47 +1915,48 @@ public final class HomeProbe extends Instrumentation {
                                                         == (wide ? 500 : 40)));
                 if (wide) accumulateSectionWindow(name, engine);
                 result.put("section_stage", name + "-section-navigation");
+                // The featured shelves and source library share a scrollable page.
+                // Moving around the shelves must leave the library cursor and request count alone.
+                runOnMainSync(() -> tag("home-curated-hero-play").requestFocus());
+                final int beforeRequests = engine.requests.get();
+                final int[] beforeShelf = new int[3];
+                runOnMainSync(
+                        () -> {
+                            beforeShelf[0] = a.current.homeState.page;
+                            beforeShelf[1] = a.current.homeState.windowStart;
+                            beforeShelf[2] = a.current.homeState.videos.size();
+                        });
+                key(KeyEvent.KEYCODE_DPAD_DOWN);
+                check(
+                        name + "_featured_down_reaches_first_shelf",
+                        ui(() -> tag("home-curated-drama:0").hasFocus()));
+                key(KeyEvent.KEYCODE_DPAD_DOWN);
+                check(
+                        name + "_shelf_navigation_preserves_library",
+                        ui(
+                                () ->
+                                        a.current.retainedHome.curatedMovieCards.contains(
+                                                        a.getCurrentFocus())
+                                                && engine.requests.get() == beforeRequests
+                                                && a.current.homeState.page == beforeShelf[0]
+                                                && a.current.homeState.windowStart == beforeShelf[1]
+                                                && a.current.homeState.videos.size()
+                                                        == beforeShelf[2]));
                 if (layout == 0) {
-                    click("nav-home");
-                    await(() -> tag("home-preview:0") != null && tag("home-preview:0").isShown());
-                    runOnMainSync(() -> tag("home-preview:0").requestFocus());
-                    SystemClock.sleep(300);
-                    final int beforeRequests = engine.requests.get();
-                    final int[] before = new int[3];
-                    runOnMainSync(
-                            () -> {
-                                before[0] = a.current.homeState.page;
-                                before[1] = a.current.homeState.windowStart;
-                                before[2] = a.current.homeState.videos.size();
-                            });
-                    sectionState(name + "-before-down", engine, true);
-                    previewDownBurst();
-                    sectionState(name + "-after-down", engine, true);
-                    check(
-                            name + "_home_down_preserves_hidden_library",
-                            ui(
-                                    () ->
-                                            engine.requests.get() == beforeRequests
-                                                    && !retained().busy
-                                                    && a.current.homeState.page == before[0]
-                                                    && a.current.homeState.windowStart == before[1]
-                                                    && a.current.homeState.videos.size()
-                                                            == before[2]
-                                                    && tag("home-preview:0").hasFocus()));
+                    runOnMainSync(() -> tag("home-curated-movie:0").requestFocus());
                     key(KeyEvent.KEYCODE_DPAD_LEFT);
                     check(
                             name + "_left_recalls_dock",
                             ui(() -> a.homeDock.contains(a.getCurrentFocus())));
                     key(KeyEvent.KEYCODE_DPAD_RIGHT);
                     check(
-                            name + "_right_restores_preview",
-                            ui(() -> tag("home-preview:0").hasFocus()));
+                            name + "_right_restores_shelf",
+                            ui(() -> tag("home-curated-movie:0").hasFocus()));
                     key(KeyEvent.KEYCODE_DPAD_LEFT);
                     key(KeyEvent.KEYCODE_BACK);
                     check(
-                            name + "_back_restores_preview",
-                            ui(() -> tag("home-preview:0").hasFocus()));
-                    click("nav-library");
+                            name + "_back_restores_shelf",
+                            ui(() -> tag("home-curated-movie:0").hasFocus()));
                 }
                 final int beforeVisible = engine.requests.get();
                 if (!wide) {
@@ -1817,8 +1984,9 @@ public final class HomeProbe extends Instrumentation {
                                 engine.requests.get() == beforeVisible + 1);
                         runOnMainSync(
                                 () -> {
-                                    tag("home-tab:1").requestFocus();
-                                    a.scroll.scrollTo(0, 0);
+                                    View tab = tag("home-tab:1");
+                                    tab.requestFocus();
+                                    placeSectionTargetInViewport(tab);
                                 });
                         engine.hold.countDown();
                         readySection();
@@ -1835,10 +2003,7 @@ public final class HomeProbe extends Instrumentation {
                         engine.hold = new CountDownLatch(1);
                         click("home-load-more");
                         await(() -> engine.requests.get() == beforeVisible + 2 && retained().busy);
-                        if (layout == 0) {
-                            click("nav-home");
-                            runOnMainSync(() -> tag("home-preview:0").requestFocus());
-                        }
+                        runOnMainSync(() -> tag("home-curated-hero-play").requestFocus());
                         engine.hold.countDown();
                         readySection();
                         check(
@@ -1848,8 +2013,7 @@ public final class HomeProbe extends Instrumentation {
                                                 a.current.homeState.page == 2
                                                         && a.current.homeState.videos.size()
                                                                 == 45));
-                        if (layout == 0) previewDownBurst();
-                        else lastCardDown();
+                        lastCardDown();
                         check(
                                 name + "_tail_does_not_request_extra",
                                 engine.requests.get() == beforeVisible + 2);
@@ -1871,93 +2035,140 @@ public final class HomeProbe extends Instrumentation {
                                 true));
         await(() -> tag("setting-tv_dock_position") != null);
         check("settings_use_reading_scroll", ui(() -> ((TvScrollView) a.scroll).readingMode));
-        runOnMainSync(
-                () ->
-                        a.open(
-                                new MainActivity.Screen(
-                                        () -> {
-                                            new UpdateScreen(a).show();
-                                            StringBuilder notes = new StringBuilder();
-                                            for (int n = 1; n <= 100; n++)
-                                                notes.append(n)
-                                                        .append(". 电视端更新内容：分类导航、清晰图标和遥控器体验。\n");
-                                            ((TextView) tag("update-notes"))
-                                                    .setText(notes.toString());
-                                        }),
-                                true));
-        await(
-                () ->
-                        tag("update-notes") != null
-                                && tag("update-notes").getHeight() > a.scroll.getHeight() * 2);
-        runOnMainSync(
-                () -> {
-                    tag("update-notes").requestFocus();
-                    a.scroll.scrollTo(0, 0);
-                });
-        key(KeyEvent.KEYCODE_DPAD_DOWN);
-        TvScrollView scroll = (TvScrollView) a.scroll;
-        int readingStep =
-                TvReadingScrollPolicy.step(
-                        scroll.getHeight() - a.dp(24),
-                        ((TextView) tag("update-notes")).getLineHeight(),
-                        a.dp(48));
-        check(
-                "long_update_down_scrolls_one_reading_page",
-                ui(
-                        () ->
-                                scroll.readingMode
-                                        && scroll.goal > 0
-                                        && scroll.goal <= readingStep
-                                        && tag("update-notes").hasFocus()));
-        await(() -> scroll.motion == null);
-        check(
-                "reading_step_does_not_skip_to_bottom",
-                ui(
-                        () ->
-                                scroll.getScrollY() <= readingStep
-                                        && scroll.getScrollY() < scroll.limit() / 4));
-        check(
-                "held_remote_does_not_queue_large_reading_jump",
-                ui(
-                        () -> {
-                            int before = scroll.getScrollY();
-                            long now = SystemClock.uptimeMillis();
-                            for (int n = 0; n < 12; n++)
-                                a.dispatchKeyEvent(
+        StringBuilder notes = new StringBuilder();
+        for (int n = 1; n <= 64; n++) {
+            notes.append("- 改进电视遥控器操作，第").append(n).append("条阅读样本。\n");
+        }
+        UpdateManager.Release sample =
+                new UpdateManager.Release(
+                        new JSONObject()
+                                .put("schema", 1)
+                                .put("versionName", "9.9.9")
+                                .put("versionCode", 999)
+                                .put("minSdk", 23)
+                                .put("size", 1024)
+                                .put("sha256", new String(new char[64]).replace('\0', 'a'))
+                                .put("url", UpdatePolicy.downloads("9.9.9", false)[1])
+                                .put("prerelease", false)
+                                .put("notes", notes.toString()),
+                        "stable",
+                        false);
+        UpdateManager updates = UpdateManager.get(a);
+        UpdateManager.Release original = updates.available;
+        try {
+            runOnMainSync(
+                    () -> {
+                        updates.available = sample;
+                        a.open(new MainActivity.Screen(() -> new UpdateScreen(a).show()), true);
+                    });
+            await(
+                    () ->
+                            tag("update-view-all-notes") != null
+                                    && tag("update-view-all-notes").isShown());
+            check(
+                    "update_page_shows_compact_preview",
+                    ui(
+                            () ->
+                                    !((TextView) tag("update-notes"))
+                                            .getText()
+                                            .toString()
+                                            .contains("第64条")));
+            click("update-view-all-notes");
+            await(
+                    () ->
+                            a.appDialog != null
+                                    && a.appDialog.getWindow().getDecorView().hasWindowFocus()
+                                    && a.appDialog
+                                                    .getWindow()
+                                                    .getDecorView()
+                                                    .findViewWithTag("update-full-notes")
+                                            != null);
+            TextView body =
+                    a.appDialog.getWindow().getDecorView().findViewWithTag("update-full-notes");
+            FrameLayout clip =
+                    a.appDialog.getWindow().getDecorView().findViewWithTag("scroll-viewport-clip");
+            TvScrollView scroll = (TvScrollView) clip.getChildAt(0);
+            await(() -> body.hasFocus() && scroll.limit() > scroll.getHeight() * 2);
+            check(
+                    "full_update_notes_include_last_item",
+                    ui(() -> scroll.readingMode && body.getText().toString().contains("第64条")));
+            int readingStep =
+                    TvReadingScrollPolicy.step(
+                            scroll.getHeight() - a.dp(24), body.getLineHeight(), a.dp(48));
+            int startY = scroll.getScrollY();
+            key(KeyEvent.KEYCODE_DPAD_DOWN);
+            await(() -> scroll.motion == null);
+            check(
+                    "long_update_down_scrolls_one_reading_page",
+                    ui(
+                            () ->
+                                    body.hasFocus()
+                                            && scroll.getScrollY() > startY
+                                            && scroll.getScrollY() - startY <= readingStep
+                                            && scroll.getScrollY() < scroll.limit()));
+            check(
+                    "held_remote_does_not_queue_large_reading_jump",
+                    ui(
+                            () -> {
+                                int before = scroll.getScrollY();
+                                long now = SystemClock.uptimeMillis();
+                                for (int n = 0; n < 12; n++) {
+                                    a.appDialog.dispatchKeyEvent(
+                                            new KeyEvent(
+                                                    now,
+                                                    now + n * 5,
+                                                    KeyEvent.ACTION_DOWN,
+                                                    KeyEvent.KEYCODE_DPAD_DOWN,
+                                                    n));
+                                }
+                                a.appDialog.dispatchKeyEvent(
                                         new KeyEvent(
                                                 now,
-                                                now + n * 5,
-                                                KeyEvent.ACTION_DOWN,
+                                                now + 60,
+                                                KeyEvent.ACTION_UP,
                                                 KeyEvent.KEYCODE_DPAD_DOWN,
-                                                n));
-                            return scroll.goal <= before + readingStep;
-                        }));
-        await(() -> scroll.motion == null);
-        int beforeUp = scroll.getScrollY();
-        key(KeyEvent.KEYCODE_DPAD_UP);
-        check(
-                "reading_up_reverses_by_one_reading_page",
-                ui(() -> scroll.goal < beforeUp && beforeUp - scroll.goal <= readingStep));
-        frame("long-update-reading");
-        runOnMainSync(
-                () -> {
-                    View action = tag("update-check");
-                    Rect area = new Rect(0, 0, action.getWidth(), action.getHeight());
-                    scroll.offsetDescendantRectToMyCoords(action, area);
-                    scroll.scrollTo(0, area.bottom - scroll.getHeight() + a.dp(40));
-                });
-        key(KeyEvent.KEYCODE_DPAD_DOWN);
-        check(
-                "reading_reaches_update_action_when_visible",
-                ui(() -> tag("update-check").hasFocus()));
-        runOnMainSync(
-                () -> {
-                    scroll.scrollTo(0, scroll.limit());
-                    tag("update-check").requestFocus();
-                    scroll.scrollTo(0, scroll.limit());
-                });
-        key(KeyEvent.KEYCODE_DPAD_DOWN);
-        check("reading_bottom_stays_bounded", ui(() -> scroll.goal <= scroll.limit()));
+                                                0));
+                                return scroll.goal > before && scroll.goal <= before + readingStep;
+                            }));
+            await(() -> scroll.motion == null);
+            int beforeUp = scroll.getScrollY();
+            key(KeyEvent.KEYCODE_DPAD_UP);
+            await(() -> scroll.motion == null);
+            check(
+                    "reading_up_reverses_by_one_reading_page",
+                    ui(
+                            () ->
+                                    body.hasFocus()
+                                            && scroll.getScrollY() < beforeUp
+                                            && beforeUp - scroll.getScrollY() <= readingStep));
+            frame("long-update-reading");
+            int maxSteps = scroll.limit() / Math.max(1, readingStep) + 2;
+            for (int n = 0; n < maxSteps && ui(() -> scroll.getScrollY() < scroll.limit()); n++) {
+                key(KeyEvent.KEYCODE_DPAD_DOWN);
+                await(() -> scroll.motion == null);
+            }
+            check(
+                    "reading_reaches_bottom_with_body_focused",
+                    ui(() -> body.hasFocus() && scroll.getScrollY() == scroll.limit()));
+            key(KeyEvent.KEYCODE_DPAD_DOWN);
+            check(
+                    "reading_reaches_close_action_at_bottom",
+                    ui(
+                            () ->
+                                    a.appDialog
+                                            .getWindow()
+                                            .getDecorView()
+                                            .findViewWithTag("dialog-action:-1")
+                                            .hasFocus()));
+            key(KeyEvent.KEYCODE_BACK);
+            await(() -> a.appDialog == null && tag("update-view-all-notes").hasFocus());
+        } finally {
+            runOnMainSync(
+                    () -> {
+                        if (a.appDialog != null) a.appDialog.dismiss();
+                        updates.available = original;
+                    });
+        }
         runOnMainSync(() -> a.open(new MainActivity.Screen(a::home), false));
         await(() -> tag("home-video:11") != null);
         check(
@@ -1965,12 +2176,57 @@ public final class HomeProbe extends Instrumentation {
                 ui(() -> !((TvScrollView) a.scroll).readingMode));
     }
 
+    private boolean topBarFits() {
+        View brand = tag("home-brand");
+        View bar = tag("home-dock");
+        if (bar == null || brand == null || bar.getWidth() == 0) return false;
+        Rect railBounds = new Rect(), brandBounds = new Rect();
+        if (!bar.getGlobalVisibleRect(railBounds) || !brand.getGlobalVisibleRect(brandBounds))
+            return false;
+        return bar.getParent() == a.root
+                && brand.getParent() == a.root
+                && railBounds.left >= brandBounds.right
+                && Math.abs(railBounds.centerY() - brandBounds.centerY()) <= a.dp(4)
+                && railBounds.right <= a.root.getWidth()
+                && railBounds.width() > railBounds.height();
+    }
+
+    private void chooseDockPosition(int choice) throws Exception {
+        runOnMainSync(
+                () ->
+                        a.open(
+                                new MainActivity.Screen(() -> new SettingsScreen(a).appearance()),
+                                true));
+        await(() -> tag("setting-" + Prefs.TV_DOCK_POSITION) != null);
+        click("setting-" + Prefs.TV_DOCK_POSITION);
+        String option = "dialog-option:" + choice;
+        await(
+                () ->
+                        a.appDialog != null
+                                && a.appDialog.getWindow().getDecorView().findViewWithTag(option)
+                                        != null);
+        runOnMainSync(
+                () ->
+                        a.appDialog
+                                .getWindow()
+                                .getDecorView()
+                                .findViewWithTag(option)
+                                .performClick());
+        await(() -> a.useLeftDock() == (choice == 1) && a.appDialog == null);
+        runOnMainSync(a::onBackPressed);
+        await(
+                () ->
+                        a.homeDock != null
+                                && a.homeDock.tvLeft == (choice == 1)
+                                && tag("home-dock").getWidth() > 0);
+    }
+
     void glassNavigation() throws Exception {
         runOnMainSync(
                 () -> {
                     a.prefs
                             .edit()
-                            .putInt(Prefs.TV_DOCK_POSITION, 0)
+                            .putInt(Prefs.TV_NAVIGATION_MODE, 0)
                             .putInt(Prefs.NAV_SCALE_PERCENT, 100)
                             .putString(Prefs.WATCH_HISTORY, "[]")
                             .apply();
@@ -1979,163 +2235,81 @@ public final class HomeProbe extends Instrumentation {
                 });
         await(
                 () ->
-                        tag("home-video:11") != null
+                        tag("home-tab:1") != null
+                                && a.homeDock != null
+                                && a.homeDock.tvTopLabeled
                                 && a.current.retainedHome.filters.selection.positioned);
-        GlassSelection category = a.current.retainedHome.filters.selection;
-        check(
-                "category_glass_retargets_without_fading_buttons",
-                ui(
-                        () -> {
-                            float previous = category.left.value;
-                            tag("home-tab:1").requestFocus();
-                            return category.target == tag("home-tab:1")
-                                    && category.animator != null
-                                    && category.left.value == previous
-                                    && a.current.homeState.category.equals("c1")
-                                    && tag("home-tab:0").getAlpha() == 1f
-                                    && tag("home-tab:1").getAlpha() == 1f
-                                    && tag("home-tab:0").getBackground() == null
-                                    && tag("home-tab:1").getBackground() == null;
-                        }));
-        SystemClock.sleep(45);
-        frame("glass-category-moving");
-        check(
-                "category_glass_reverses_from_current_position",
-                ui(
-                        () -> {
-                            float position = category.left.value;
-                            tag("home-tab:2").requestFocus();
-                            tag("home-tab:0").requestFocus();
-                            return category.left.value == position
-                                    && category.target == tag("home-tab:0")
-                                    && a.current.homeState.category.isEmpty();
-                        }));
-        await(() -> category.animator == null);
-        check(
-                "category_glass_settles_on_selected_bounds",
-                ui(
-                        () ->
-                                Math.abs(
-                                                category.left.value
-                                                        - tag("home-tab:0").getLeft()
-                                                        - a.dp(1))
-                                        < 1));
-        runOnMainSync(() -> tag("nav-home").requestFocus());
-        await(() -> a.homeDock.selection.animator == null);
-        GlassSelection dock = a.homeDock.selection;
-        check(
-                "dock_uses_one_sliding_glass_lens",
-                ui(
-                        () -> {
-                            float previous = dock.top.value;
-                            tag("nav-search").requestFocus();
-                            return dock.target == tag("nav-search")
-                                    && dock.animator != null
-                                    && dock.top.value == previous
-                                    && tag("nav-home").getBackground() == null
-                                    && tag("nav-search").getBackground() == null;
-                        }));
-        await(() -> dock.animator == null);
-        check(
-                "tv_dock_icons_slightly_larger",
-                ui(
-                        () ->
-                                tag("nav-home").getWidth() == a.dp(42)
-                                        && tag("home-dock").getWidth() == a.dp(56)));
-        frame("glass-right-dock");
-
-        runOnMainSync(
-                () ->
-                        a.open(
-                                new MainActivity.Screen(() -> new SettingsScreen(a).appearance()),
-                                true));
-        await(() -> tag("setting-tv_dock_position") != null);
-        check("dock_position_setting_visible", ui(() -> tag("setting-tv_dock_position").isShown()));
-        runOnMainSync(() -> tag("setting-tv_dock_position").performClick());
+        runOnMainSync(() -> tag("home-tab:1").requestFocus());
         await(
                 () ->
-                        a.appDialog != null
-                                && a.appDialog
-                                                .findViewById(android.R.id.content)
-                                                .findViewWithTag("dialog-option:1")
-                                        != null);
+                        a.current.homeState.category.equals("c1")
+                                && a.current.retainedHome.filters.selection.target
+                                        == tag("home-tab:1"));
         runOnMainSync(
-                () ->
-                        a.appDialog
-                                .findViewById(android.R.id.content)
-                                .findViewWithTag("dialog-option:1")
-                                .performClick());
-        check(
-                "top_position_preference_saved",
-                ui(() -> a.prefs.getInt(Prefs.TV_DOCK_POSITION, 0) == 1));
-        runOnMainSync(a::onBackPressed);
+                () -> {
+                    tag("home-tab:2").requestFocus();
+                    tag("home-tab:0").requestFocus();
+                });
         await(
                 () ->
-                        a.homeDock != null
-                                && a.homeDock.topMode
-                                && tag("home-video:11") != null
-                                && tag("home-dock").getWidth() > 0);
+                        a.current.homeState.category.isEmpty()
+                                && a.current.retainedHome.filters.selection.target
+                                        == tag("home-tab:0")
+                                && a.current.retainedHome.filters.selection.animator == null);
         check(
-                "top_dock_is_horizontal_and_fixed",
-                ui(
-                        () ->
-                                tag("home-dock").getParent() == a.root
-                                        && tag("home-dock").getWidth()
-                                                > tag("home-dock").getHeight()
-                                        && tag("home-dock").getTop() == a.dp(16)));
-        check(
-                "top_dock_logo_fixed_and_level_with_dock",
+                "category_lens_settles_on_selected_tab",
                 ui(
                         () -> {
-                            View brand = tag("home-brand");
-                            View dockBar = tag("home-dock");
-                            return brand != null
-                                    && brand.getParent() == a.root
-                                    && brand.getTop() == dockBar.getTop()
+                            GlassSelection glass = a.current.retainedHome.filters.selection;
+                            return glass.positioned
                                     && Math.abs(
-                                                    (brand.getTop() + brand.getBottom())
-                                                            - (dockBar.getTop()
-                                                                    + dockBar.getBottom()))
-                                            <= 2
-                                    && brand.getRight() + a.dp(12) <= dockBar.getLeft();
+                                                    glass.left.value
+                                                            - tag("home-tab:0").getLeft()
+                                                            - a.dp(1))
+                                            < 1.1f;
                         }));
+        runOnMainSync(() -> tag("nav-home").requestFocus());
+        await(this::topBarFits);
         check(
-                "top_dock_reserves_content_viewport",
-                ui(() -> a.scroll.getTop() >= tag("home-dock").getBottom() + a.dp(12)));
-        runOnMainSync(() -> tag("source-switcher").requestFocus());
-        key(KeyEvent.KEYCODE_DPAD_UP);
-        check("up_from_content_enters_top_dock", ui(() -> tag("nav-home").hasFocus()));
-        key(KeyEvent.KEYCODE_DPAD_RIGHT);
-        check("top_dock_right_moves_to_search", ui(() -> tag("nav-search").hasFocus()));
-        key(KeyEvent.KEYCODE_DPAD_LEFT);
-        check("top_dock_left_moves_between_icons", ui(() -> tag("nav-home").hasFocus()));
-        key(KeyEvent.KEYCODE_DPAD_UP);
-        check("top_dock_up_stays_inside_navigation", ui(() -> tag("nav-home").hasFocus()));
-        key(KeyEvent.KEYCODE_DPAD_DOWN);
-        check("top_dock_down_restores_content_focus", ui(() -> tag("source-switcher").hasFocus()));
-        runOnMainSync(() -> tag("nav-settings").requestFocus());
-        await(() -> a.homeDock.selection.animator == null);
-        frame("glass-top-dock");
-        check(
-                "top_dock_label_inside_screen",
+                "top_dock_shows_brand_and_label",
                 ui(
                         () -> {
-                            View hint = tag("home-dock-label");
-                            return hint.getVisibility() == View.VISIBLE
-                                    && hint.getLeft() >= 0
-                                    && hint.getRight() <= a.root.getWidth()
-                                    && hint.getTop() >= tag("home-dock").getBottom();
+                            View home = tag("nav-home");
+                            return home.hasFocus()
+                                    && home.getContentDescription().equals("首页")
+                                    && ((ViewGroup) home).getChildAt(1) instanceof TextView
+                                    && ((TextView) ((ViewGroup) home).getChildAt(1))
+                                            .getText()
+                                            .equals("首页");
                         }));
+        key(KeyEvent.KEYCODE_DPAD_RIGHT);
+        check("top_right_moves_to_sources", ui(() -> tag("nav-sources").hasFocus()));
+        key(KeyEvent.KEYCODE_DPAD_RIGHT);
+        check("top_right_moves_to_search", ui(() -> tag("nav-search").hasFocus()));
+        key(KeyEvent.KEYCODE_DPAD_LEFT);
+        check("top_left_moves_to_sources", ui(() -> tag("nav-sources").hasFocus()));
+        key(KeyEvent.KEYCODE_DPAD_DOWN);
+        check(
+                "top_down_returns_to_content",
+                ui(
+                        () ->
+                                a.getCurrentFocus() != null
+                                        && a.current.retainedHome != null
+                                        && !a.homeDock.contains(a.getCurrentFocus())));
+        frame("glass-top-dock");
+        runOnMainSync(() -> tag("nav-accounts").requestFocus());
         click("nav-accounts");
         await(() -> a.accountDialog != null && a.accountDialog.isShowing());
         check(
-                "top_dock_account_panel_stays_within_screen",
+                "top_account_panel_fits_screen",
                 ui(
                         () -> {
                             View panel =
                                     a.accountDialog
-                                            .findViewById(android.R.id.content)
+                                            .getWindow()
+                                            .getDecorView()
                                             .findViewWithTag("account-panel");
+                            if (panel == null || panel.getWidth() == 0) return false;
                             int[] point = new int[2];
                             panel.getLocationOnScreen(point);
                             return point[0] >= 0
@@ -2143,69 +2317,63 @@ public final class HomeProbe extends Instrumentation {
                                     && point[1] >= 0
                                     && point[1] + panel.getHeight() <= a.windowHeight();
                         }));
-        key(KeyEvent.KEYCODE_BACK);
-        check(
-                "top_dock_account_panel_restores_anchor_focus",
-                ui(() -> tag("nav-accounts").hasFocus()));
+        runOnMainSync(() -> a.accountDialog.dismiss());
+        await(() -> tag("nav-accounts").hasFocus());
+
         runOnMainSync(
                 () -> {
                     a.prefs.edit().putInt(Prefs.NAV_SCALE_PERCENT, 140).apply();
                     a.refresh();
                 });
+        await(() -> a.homeDock != null && a.homeDock.navScale > 1.3f && topBarFits());
+        check("large_top_dock_brand_and_items_remain_visible", ui(this::topBarFits));
+        frame("glass-top-large");
+
+        chooseDockPosition(1);
+        check(
+                "left_position_setting_persisted",
+                ui(
+                        () ->
+                                a.useLeftDock()
+                                        && !a.homeDock.horizontal
+                                        && tag("home-dock").getLeft() < a.root.getWidth() / 4));
+        runOnMainSync(() -> tag("nav-home").requestFocus());
+        await(() -> a.homeDock.expanded && tag("nav-home").hasFocus());
+        key(KeyEvent.KEYCODE_DPAD_DOWN);
+        check("left_dock_down_moves_to_sources", ui(() -> tag("nav-sources").hasFocus()));
+        key(KeyEvent.KEYCODE_DPAD_RIGHT);
         await(
                 () ->
-                        a.homeDock != null
-                                && a.homeDock.topMode
-                                && tag("home-video:11") != null
-                                && a.homeDock.navScale > 1.3f);
+                        !a.homeDock.expanded
+                                && a.getCurrentFocus() != null
+                                && !a.homeDock.contains(a.getCurrentFocus()));
+        frame("glass-left-dock");
+        chooseDockPosition(0);
         check(
-                "large_top_dock_stays_within_screen",
-                ui(
-                        () ->
-                                tag("home-dock").getLeft() >= a.dp(16)
-                                        && tag("home-dock").getRight()
-                                                <= a.root.getWidth() - a.dp(16)
-                                        && a.scroll.getTop()
-                                                >= tag("home-dock").getBottom() + a.dp(12)));
+                "top_dock_can_be_restored",
+                ui(() -> a.homeDock.tvTopLabeled && a.homeDock.horizontal));
+
+        runOnMainSync(
+                () -> {
+                    a.reduced = true;
+                    tag("home-tab:1").requestFocus();
+                });
+        await(() -> a.current.homeState.category.equals("c1"));
         check(
-                "large_top_dock_logo_aligned_and_clear",
-                ui(
-                        () ->
-                                tag("home-brand") != null
-                                        && tag("home-brand").getTop() == tag("home-dock").getTop()
-                                        && tag("home-brand").getRight()
-                                                <= tag("home-dock").getLeft()));
-        frame("glass-top-large");
-        check(
-                "large_top_dock_label_clears_content",
-                ui(
-                        () ->
-                                a.scroll.getTop() + a.body.getPaddingTop()
-                                        >= tag("home-dock").getBottom() + a.dp(6)));
-        check(
-                "reduced_motion_snaps_glass_without_delaying_category",
+                "reduced_motion_category_lens_settles",
                 ui(
                         () -> {
-                            a.reduced = true;
-                            tag("home-tab:1").requestFocus();
                             GlassSelection glass = a.current.retainedHome.filters.selection;
-                            return a.current.homeState.category.equals("c1")
+                            return glass.target == tag("home-tab:1")
                                     && glass.animator == null
                                     && glass.left.value == glass.left.target;
                         }));
         runOnMainSync(
                 () -> {
                     a.reduced = false;
-                    a.prefs
-                            .edit()
-                            .putInt(Prefs.TV_DOCK_POSITION, 0)
-                            .putInt(Prefs.NAV_SCALE_PERCENT, 100)
-                            .apply();
+                    a.prefs.edit().putInt(Prefs.NAV_SCALE_PERCENT, 100).apply();
                     a.refresh();
                 });
-        await(() -> a.homeDock != null && !a.homeDock.topMode && tag("home-video:11") != null);
-        check(
-                "right_dock_can_be_restored",
-                ui(() -> tag("home-dock").getWidth() < tag("home-dock").getHeight()));
+        await(() -> a.homeDock != null && a.homeDock.tvTopLabeled);
     }
 }

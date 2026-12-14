@@ -125,6 +125,7 @@ public final class Bitmap {
     private final int width;
     private final int height;
     private final Config config;
+    private int[] pixels;
     private boolean recycled;
 
     private Bitmap(int width, int height, Config config) {
@@ -135,6 +136,24 @@ public final class Bitmap {
 
     public static Bitmap createBitmap(int width, int height, Config config) {
         return new Bitmap(width, height, config);
+    }
+
+    public static Bitmap createBitmap(int[] colors, int width, int height, Config config) {
+        Bitmap bitmap = new Bitmap(width, height, config);
+        bitmap.pixels = colors.clone();
+        return bitmap;
+    }
+
+    public static Bitmap createBitmap(Bitmap source, int x, int y, int width, int height) {
+        Bitmap bitmap = new Bitmap(width, height, source.config);
+        bitmap.pixels = new int[width * height];
+        source.getPixels(bitmap.pixels, 0, width, x, y, width, height);
+        return bitmap;
+    }
+
+    public void getPixels(int[] out, int offset, int stride, int x, int y, int w, int h) {
+        for (int row = 0; row < h; row++)
+            System.arraycopy(pixels, (y + row) * width + x, out, offset + row * stride, w);
     }
 
     public int getWidth() {

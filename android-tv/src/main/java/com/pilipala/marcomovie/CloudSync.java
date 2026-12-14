@@ -1,5 +1,8 @@
 package com.pilipala.marcomovie;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -56,7 +59,7 @@ final class CloudSync {
                     .readTimeout(10, TimeUnit.SECONDS)
                     .followRedirects(false)
                     .build();
-    private static final Set<String> NO_CONDITIONAL_WRITE_HOSTS =
+    private static final Set<String> NO_CONDITIONAL_CREATE_HOSTS =
             Collections.synchronizedSet(new HashSet<>());
     private static final ThreadLocal<ExecutorService> ACTIVE_SERIAL_EXECUTOR = new ThreadLocal<>();
 
@@ -581,6 +584,13 @@ final class CloudSync {
     static final class Tombstones {
         final Map<String, Long> stamps = new LinkedHashMap<>();
 
+        static boolean owns(String key) {
+            return key.startsWith("hist:")
+                    || key.startsWith("fav:")
+                    || key.startsWith("add:")
+                    || key.startsWith("sub:");
+        }
+
         static Tombstones read(String raw) {
             Tombstones t = new Tombstones();
             if (raw == null || raw.isEmpty()) return t;
@@ -588,7 +598,10 @@ final class CloudSync {
                 JSONObject obj = new JSONObject(raw);
                 Iterator<String> keys = obj.keys();
                 List<String> names = new ArrayList<>();
-                while (keys.hasNext()) names.add(keys.next());
+                while (keys.hasNext()) {
+                    String key = keys.next();
+                    if (owns(key)) names.add(key);
+                }
                 Collections.sort(names, (a, b) -> Long.compare(obj.optLong(b), obj.optLong(a)));
                 for (int i = 0; i < Math.min(MAX_TOMBSTONES, names.size()); i++) {
                     String k = names.get(i);
@@ -834,6 +847,9 @@ final class CloudSync {
                         && !"MarcoMovie-1".equals(schema)) {
                     throw new IllegalArgumentException("不支持的同步文件格式: " + schema);
                 }
+                if (SCHEMA.equals(schema) && root.optInt("version", 1) > VERSION) {
+                    throw new IllegalArgumentException("同步文件版本较新，请升级电视端后再同步");
+                }
                 JSONObject remoteTombObj = root.optJSONObject("tombstones");
                 rawRemoteTombsObj = remoteTombObj;
                 if (remoteTombObj != null) {
@@ -1024,6 +1040,7 @@ final class CloudSync {
                 Iterator<String> rk = rawRemoteTombsObj.keys();
                 while (rk.hasNext()) {
                     String k = rk.next();
+                    if (!Tombstones.owns(k)) continue;
                     try {
                         cloudTombs.put(k, rawRemoteTombsObj.optLong(k));
                     } catch (JSONException ignored) {
@@ -1306,11 +1323,11 @@ final class CloudSync {
 
     static boolean isHostMarkedNoConditionalWrite(String rawOrFileUrl) {
         String key = extractHostKey(rawOrFileUrl);
-        return !key.isEmpty() && NO_CONDITIONAL_WRITE_HOSTS.contains(key);
+        return !key.isEmpty() && NO_CONDITIONAL_CREATE_HOSTS.contains(key);
     }
 
     static void clearNoConditionalWriteHostsForTest() {
-        NO_CONDITIONAL_WRITE_HOSTS.clear();
+        NO_CONDITIONAL_CREATE_HOSTS.clear();
     }
 
     private static boolean isIfNoneMatchRejectedStatus(int code) {
@@ -1377,6 +1394,41 @@ final class CloudSync {
         return "Basic " + base64EncodeUtf8(u + ":" + p);
     }
 
+    /**
+     * Round-trip sections owned by other clients only to the document they came from. They never
+     * enter local preferences, LAN exports or the payload for a new WebDAV file. Gson preserves
+     * number literals in opaque account IDs as well as nested arrays, objects and explicit nulls.
+     */
+    static String webdavWritePayload(String remote, String merged) {
+        if (remote == null || remote.trim().isEmpty()) return merged;
+        JsonObject original = JsonParser.parseString(remote).getAsJsonObject();
+        JsonObject result = JsonParser.parseString(merged).getAsJsonObject();
+        if (!result.has("schema") || !SCHEMA.equals(result.get("schema").getAsString())) {
+            throw new IllegalArgumentException("无法生成有效的同步文件");
+        }
+        JsonElement schema =
+                original.has("schema") ? original.get("schema") : original.get("format");
+        // Full backups (including old schema-less exports) may contain private preferences
+        // and drive credentials. Only a sync envelope can opt arbitrary sections into sharing.
+        boolean syncDocument =
+                schema != null && schema.isJsonPrimitive() && SCHEMA.equals(schema.getAsString());
+        for (Map.Entry<String, JsonElement> field : original.entrySet()) {
+            String name = field.getKey();
+            if (result.has(name) || (!syncDocument && !"emby_accounts".equals(name))) continue;
+            result.add(name, field.getValue());
+        }
+        JsonElement originalTombs = original.get("tombstones");
+        if (syncDocument && originalTombs != null && originalTombs.isJsonObject()) {
+            JsonObject resultTombs = result.getAsJsonObject("tombstones");
+            for (Map.Entry<String, JsonElement> field :
+                    originalTombs.getAsJsonObject().entrySet()) {
+                if (!Tombstones.owns(field.getKey()))
+                    resultTombs.add(field.getKey(), field.getValue());
+            }
+        }
+        return result.toString();
+    }
+
     /** Executes a bidirectional WebDAV GET -> merge -> PUT sync cycle. */
     static MergeResult syncWebdav(
             String rawUrl, String username, String password, MergeCallback merger)
@@ -1387,7 +1439,7 @@ final class CloudSync {
 
         int maxRetries = 2;
         int attempt = 0;
-        boolean sawAbsent412 = false;
+        boolean retryPlainCreate = false;
         java.util.Random rand = new java.util.Random();
 
         while (true) {
@@ -1399,6 +1451,8 @@ final class CloudSync {
             for (int getPass = 0; getPass < 2; getPass++) {
                 HttpURLConnection getConn = openConnection(fileUrl, "GET", auth, 12000);
                 try {
+                    // Some DAV servers add a compression suffix to ETags for negotiated gzip.
+                    getConn.setRequestProperty("Accept-Encoding", "identity");
                     int code = getConn.getResponseCode();
                     if (code >= 200 && code < 300) {
                         remoteJson = readBody(getConn.getInputStream(), MAX_SYNC_BYTES);
@@ -1436,18 +1490,17 @@ final class CloudSync {
             }
 
             MergeResult merged = merger.merge(remoteJson);
-            byte[] payloadBytes = merged.payloadJson.getBytes(StandardCharsets.UTF_8);
+            byte[] payloadBytes =
+                    webdavWritePayload(remoteJson, merged.payloadJson)
+                            .getBytes(StandardCharsets.UTF_8);
             if (payloadBytes.length > MAX_SYNC_BYTES) {
                 throw new IOException("同步数据超出 8 MB 大小限制");
             }
 
-            boolean skipCond = !hostKey.isEmpty() && NO_CONDITIONAL_WRITE_HOSTS.contains(hostKey);
-            boolean absent412Fallback = fileAbsent && sawAbsent412;
-            String condIfMatch =
-                    (!skipCond && !fileAbsent && etag != null && !etag.isEmpty()) ? etag : null;
-            boolean condIfNoneMatch = !skipCond && fileAbsent && !absent412Fallback;
-            boolean usedConditional = (condIfMatch != null) || condIfNoneMatch;
-
+            boolean skipCreateCondition =
+                    retryPlainCreate || NO_CONDITIONAL_CREATE_HOSTS.contains(hostKey);
+            boolean condIfNoneMatch = fileAbsent && !skipCreateCondition;
+            String condIfMatch = fileAbsent ? null : etag;
             int putCode = putBytes(fileUrl, auth, payloadBytes, condIfMatch, condIfNoneMatch);
             if (putCode == 404 || putCode == 409) {
                 ensureParentCollections(rawUrl, fileUrl, auth);
@@ -1455,23 +1508,15 @@ final class CloudSync {
             }
 
             if (condIfNoneMatch && isIfNoneMatchRejectedStatus(putCode)) {
-                int retryCode = putBytes(fileUrl, auth, payloadBytes, null, false);
-                if (retryCode == 404 || retryCode == 409) {
-                    ensureParentCollections(rawUrl, fileUrl, auth);
-                    retryCode = putBytes(fileUrl, auth, payloadBytes, null, false);
-                }
-                if (retryCode >= 200 && retryCode < 300) {
-                    if (!hostKey.isEmpty()) NO_CONDITIONAL_WRITE_HOSTS.add(hostKey);
-                    return merged;
-                }
-                putCode = retryCode;
+                // Re-read before trying the server's plain-create fallback: a peer may already
+                // have created the file. Existing files must still honor their strong ETag.
+                retryPlainCreate = true;
+                continue;
             }
 
             if (putCode == 412) {
-                if (attempt < maxRetries && !(fileAbsent && sawAbsent412)) {
-                    if (condIfNoneMatch) {
-                        sawAbsent412 = true;
-                    }
+                if (attempt < maxRetries) {
+                    if (condIfNoneMatch) retryPlainCreate = true;
                     attempt++;
                     AppLog.w(
                             "CloudSync",
@@ -1490,22 +1535,8 @@ final class CloudSync {
                     }
                     continue;
                 }
-                if (usedConditional) {
-                    AppLog.w(
-                            "CloudSync",
-                            "WebDAV 412 retries exhausted; falling back to unconditional PUT",
-                            null);
-                    int fallbackCode = putBytes(fileUrl, auth, payloadBytes, null, false);
-                    if (fallbackCode == 404 || fallbackCode == 409) {
-                        ensureParentCollections(rawUrl, fileUrl, auth);
-                        fallbackCode = putBytes(fileUrl, auth, payloadBytes, null, false);
-                    }
-                    if (fallbackCode >= 200 && fallbackCode < 300) {
-                        if (!hostKey.isEmpty()) NO_CONDITIONAL_WRITE_HOSTS.add(hostKey);
-                        return merged;
-                    }
-                    putCode = fallbackCode;
-                }
+                // An existing resource still changed after the retries. Its latest library
+                // must not be replaced with an unconditional write of our stale snapshot.
             }
 
             if (putCode == 401 || putCode == 403) {
@@ -1514,8 +1545,8 @@ final class CloudSync {
             if (putCode < 200 || putCode >= 300) {
                 throw new IOException(formatWebdavWriteError(putCode));
             }
-            if (absent412Fallback && !hostKey.isEmpty()) {
-                NO_CONDITIONAL_WRITE_HOSTS.add(hostKey);
+            if (fileAbsent && retryPlainCreate && !hostKey.isEmpty()) {
+                NO_CONDITIONAL_CREATE_HOSTS.add(hostKey);
             }
             return merged;
         }

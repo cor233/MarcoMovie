@@ -1,4 +1,4 @@
-OkHttp 3.14.9 and Okio 1.17.2
+OkHttp 4.12.0 and Okio 3.6.0 (JVM)
 Copyright Square, Inc.
 https://github.com/square/okhttp
 https://github.com/square/okio

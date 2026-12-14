@@ -1,5 +1,6 @@
 // Copyright (C) 2026 Pilipala. SPDX-License-Identifier: GPL-3.0-only
 
+import CryptoKit
 import Foundation
 
 public struct SiteHomePayload: Sendable {
@@ -231,6 +232,9 @@ public final class CmsClient: @unchecked Sendable {
     private static let fallbackChromeUserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
+    public static let checksumDownloadTimeoutSeconds: TimeInterval = 25.0
+    public static let catpawInstallTimeoutSeconds: TimeInterval = 30.0
+
     private static let detailCacheTTL: TimeInterval = 300.0
     private static let detailEmptyCacheTTL: TimeInterval = 120.0
     private static let detailCacheLimit = 48
@@ -332,7 +336,7 @@ public final class CmsClient: @unchecked Sendable {
         self.gatewayClient = gatewayClient ?? SpiderGatewayClient(session: session)
 
         self.networkTransitionToken = networkCoordinator.registerTransitionHandler { [weak self] _ in
-            self?.resetNetworkConnectionsAndPools(drainScriptHosts: true)
+            self?.resetNetworkConnectionsAndPools(drainScriptHosts: false)
         }
     }
 
@@ -344,7 +348,7 @@ public final class CmsClient: @unchecked Sendable {
             sessionLock.lock()
             let owned = sessionStorage
             sessionLock.unlock()
-            owned.invalidateAndCancel()
+            owned.marcoCancelTasksAndGracefullyInvalidate()
         }
         revokeAllBlurayIsoLeases()
     }
@@ -358,8 +362,12 @@ public final class CmsClient: @unchecked Sendable {
     }
 
     /// Immediately rotates internal `URLSession` pools (`CmsClient`, `ResilientHttpClient`,
-    /// `SpiderGatewayClient`) and drains active JS/DRPY/CatPaw/Python runtime pools in <10ms.
-    public func resetNetworkConnectionsAndPools(drainScriptHosts: Bool = true) {
+    /// `SpiderGatewayClient`) using graceful `getAllTasks` cancellation + delayed invalidation.
+    /// On VPN transitions (`drainScriptHosts == false`), active JS / DRPY QuickJS VMs are kept
+    /// alive — only in-flight opIds are cancelled and their URLSession pools rotated — preventing
+    /// mid-evaluation QuickJS teardown crashes. CatPaw and Python hosts own their own coalesced
+    /// network-transition handlers so they are not reset twice.
+    public func resetNetworkConnectionsAndPools(drainScriptHosts: Bool = false) {
         resilientClient.rotateSessionsOnNetworkTransition()
         gatewayClient.rotateNetworkSession()
 
@@ -368,11 +376,33 @@ public final class CmsClient: @unchecked Sendable {
             let oldSession = sessionStorage
             sessionStorage = Self.makeEphemeralSession(timeoutSeconds: timeoutSeconds)
             sessionLock.unlock()
-            oldSession.invalidateAndCancel()
+            oldSession.marcoCancelTasksAndGracefullyInvalidate()
         }
 
         if drainScriptHosts {
-            abortInFlightScriptHosts(resetRuntimePools: true)
+            abortInFlightScriptHosts(resetRuntimePools: false)
+        } else {
+            cancelInFlightScriptOperationsAndRotateSessions()
+        }
+    }
+
+    /// Cancels in-flight QuickJS / DRPY operations and rotates each active host's `URLSession` pool
+    /// without evicting or destroying the live QuickJS runtime.
+    public func cancelInFlightScriptOperationsAndRotateSessions() {
+        jsHostLock.lock()
+        let jsHosts = Array(jsHostsBySiteKey.values)
+        let drpyHosts = Array(drpyHostsBySiteKey.values)
+        let inFlightTasks = inFlightScriptHostTasks.values.map(\.task)
+        jsHostLock.unlock()
+
+        for task in inFlightTasks {
+            task.cancel()
+        }
+        for host in jsHosts {
+            host.cancelInFlightOperationsAndRotateSessions()
+        }
+        for host in drpyHosts {
+            host.cancelInFlightOperationsAndRotateSessions()
         }
     }
 
@@ -657,6 +687,31 @@ public final class CmsClient: @unchecked Sendable {
         storage: IOSStorageManager = .shared,
         retryUaFallback: Bool = true
     ) async throws -> (data: Data, response: HTTPURLResponse?) {
+        let (data, http, _) = try await fetchRawDataWithFinalUrl(
+            from: rawUrl,
+            headers: headers,
+            method: method,
+            body: body,
+            maxBytes: maxBytes,
+            isPrivate: isPrivate,
+            timeoutOverride: timeoutOverride,
+            storage: storage,
+            retryUaFallback: retryUaFallback
+        )
+        return (data, http)
+    }
+
+    private func fetchRawDataWithFinalUrl(
+        from rawUrl: String,
+        headers: [String: String] = [:],
+        method: String = "GET",
+        body: Data? = nil,
+        maxBytes: Int = 16 * 1024 * 1024,
+        isPrivate: Bool = false,
+        timeoutOverride: TimeInterval? = nil,
+        storage: IOSStorageManager = .shared,
+        retryUaFallback: Bool = true
+    ) async throws -> (data: Data, response: HTTPURLResponse?, finalUrl: String) {
         let trimmedRaw = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         if !isPrivate,
            let virtual = NetdiskCredentialSyncBridge.virtualLocalConfigResponse(for: trimmedRaw, storage: storage)
@@ -675,23 +730,30 @@ public final class CmsClient: @unchecked Sendable {
                     "Cache-Control": "no-store",
                 ]
             )
-            return (virtual.data, synthetic)
+            return (virtual.data, synthetic, trimmedRaw)
         }
 
         let normalized = CmsParser.normalizeUrl(trimmedRaw)
-        guard let url = URL(string: normalized),
-              let scheme = url.scheme?.lowercased(),
+        let authInfo = ChecksumSource.extractBasicAuth(from: normalized)
+        guard let requestUrl = authInfo?.cleanUrl ?? URL(string: normalized),
+              let scheme = requestUrl.scheme?.lowercased(),
               scheme == "http" || scheme == "https"
         else {
             throw MarcoError.invalidFormat("无效的 HTTP(S) 地址：\(rawUrl)")
         }
 
         let effectiveTimeout = timeoutOverride ?? timeoutSeconds
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: effectiveTimeout)
+        var request = URLRequest(url: requestUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: effectiveTimeout)
         request.httpMethod = method
         request.httpShouldHandleCookies = false
         request.setValue(Self.defaultSafariUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("*/*", forHTTPHeaderField: "Accept")
+        let callerHasAuth = headers.keys.contains {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "authorization"
+        }
+        if !callerHasAuth, let authHeader = authInfo?.authorizationHeader {
+            request.setValue(authHeader, forHTTPHeaderField: "Authorization")
+        }
         for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
         request.httpBody = body
 
@@ -725,7 +787,13 @@ public final class CmsClient: @unchecked Sendable {
         if data.count > maxBytes {
             throw MarcoError.invalidFormat("响应体积超过 \(maxBytes / (1024 * 1024)) MB 上限")
         }
-        return (data, http)
+        let effectiveFinalUrl = ChecksumSource.reattachSameOriginUserInfo(
+            to: finalUrl,
+            originalCleanUrl: requestUrl,
+            percentEncodedUser: authInfo?.percentEncodedUser,
+            percentEncodedPassword: authInfo?.percentEncodedPassword
+        )
+        return (data, http, effectiveFinalUrl)
     }
 
     public func fetchText(
@@ -1026,6 +1094,383 @@ public final class CmsClient: @unchecked Sendable {
         }
     }
 
+    private func resolveCompanionConfigEntry(
+        configCode: String,
+        fetchedUrl: String,
+        userAgent: String,
+        isPrivate: Bool,
+        timeoutOverride: TimeInterval?,
+        storage: IOSStorageManager,
+        installFetcher: @escaping CatpawSourceHost.BundleSourceFetcher,
+        installTimeoutSeconds: TimeInterval = CmsClient.catpawInstallTimeoutSeconds
+    ) async throws -> String {
+        if Self.looksLikeHtmlLandingPage(configCode) {
+            throw MarcoError.invalidFormat("服务器返回了网页而非配置脚本")
+        }
+        let candidates = ChecksumSource.deriveCompanionBundleCandidates(fromConfigUrl: fetchedUrl)
+        guard !candidates.isEmpty else {
+            throw MarcoError.invalidFormat("无法从配置脚本推导同目录服务包地址")
+        }
+
+        var fetchedBundleData: Data?
+        var resolvedBundleUrl = ""
+        var lastError: Error?
+
+        for candidateUrl in candidates {
+            try Task.checkCancellation()
+            if ChecksumSource.classifyEntryUrl(candidateUrl) == .md5Checksum {
+                var md5Pair: (expectedMd5: String, resolvedMd5Url: String)?
+                do {
+                    let (md5Data, _, finalMd5Url) = try await fetchRawDataWithFinalUrl(
+                        from: candidateUrl,
+                        headers: ["User-Agent": userAgent],
+                        maxBytes: 64 * 1024,
+                        isPrivate: isPrivate,
+                        timeoutOverride: timeoutOverride,
+                        storage: storage,
+                        retryUaFallback: false
+                    )
+                    let md5Text = ConfigDecoder.decodeText(md5Data)
+                    if !Self.looksLikeHtmlLandingPage(md5Text),
+                       let digest = ChecksumSource.parseMd5Digest(md5Text)
+                    {
+                        md5Pair = (digest, finalMd5Url)
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    lastError = error
+                }
+
+                if let pair = md5Pair {
+                    let scriptTargetUrl = ChecksumSource.deriveScriptUrlFromMd5(pair.resolvedMd5Url)
+                        ?? ChecksumSource.deriveScriptUrlFromMd5(candidateUrl)
+                        ?? candidates.last
+                        ?? ""
+                    guard !scriptTargetUrl.isEmpty else { continue }
+                    let (scriptData, _, finalScriptUrl) = try await fetchRawDataWithFinalUrl(
+                        from: scriptTargetUrl,
+                        headers: ["User-Agent": userAgent],
+                        maxBytes: ChecksumSource.maxBundleBytes,
+                        isPrivate: isPrivate,
+                        timeoutOverride: timeoutOverride,
+                        storage: storage,
+                        retryUaFallback: false
+                    )
+                    // Strict MD5 check: mismatch MUST throw immediately (never fall back to unverified index.js)
+                    try ChecksumSource.verifyMd5(data: scriptData, expectedHex: pair.expectedMd5)
+                    fetchedBundleData = scriptData
+                    resolvedBundleUrl = finalScriptUrl
+                    break
+                }
+            } else {
+                do {
+                    let (scriptData, _, finalScriptUrl) = try await fetchRawDataWithFinalUrl(
+                        from: candidateUrl,
+                        headers: ["User-Agent": userAgent],
+                        maxBytes: ChecksumSource.maxBundleBytes,
+                        isPrivate: isPrivate,
+                        timeoutOverride: timeoutOverride,
+                        storage: storage,
+                        retryUaFallback: false
+                    )
+                    fetchedBundleData = scriptData
+                    resolvedBundleUrl = finalScriptUrl
+                    break
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    lastError = error
+                }
+            }
+        }
+
+        guard let bundleData = fetchedBundleData else {
+            throw lastError ?? MarcoError.networkFailure("同目录未找到可用的 CatPaw 服务包（index.js）")
+        }
+        let bundleText = ConfigDecoder.decodeText(ConfigDecoder.gunzipIfNeeded(bundleData))
+        if Self.looksLikeHtmlLandingPage(bundleText) {
+            throw MarcoError.invalidFormat("服务器返回了网页而非脚本服务包")
+        }
+        guard CatpawSourceHost.isBundle(bundleText) else {
+            throw MarcoError.invalidFormat("同目录未找到有效的 CatPaw / CatVodSpiderios 服务包")
+        }
+        return try await catpawHost.installBundle(
+            code: bundleText,
+            sourceUrl: resolvedBundleUrl,
+            companionConfigCode: configCode,
+            storage: isPrivate ? nil : storage,
+            fetcher: installFetcher,
+            installTimeoutSeconds: installTimeoutSeconds
+        )
+    }
+
+    private static func wrapVerifiedStandaloneScriptConfig(
+        rawScriptText: String,
+        resolvedScriptUrl: String,
+        defaultName: String
+    ) -> String {
+        let cleanScriptOrigin: String = {
+            let trimmed = resolvedScriptUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard var comps = URLComponents(string: trimmed) else {
+                return trimmed.lowercased().hasSuffix(".md5") ? String(trimmed.dropLast(4)) : trimmed
+            }
+            comps.percentEncodedUser = nil
+            comps.percentEncodedPassword = nil
+            comps.percentEncodedFragment = nil
+            if comps.percentEncodedPath.lowercased().hasSuffix(".md5") {
+                comps.percentEncodedPath = String(comps.percentEncodedPath.dropLast(4))
+            }
+            return comps.string ?? trimmed
+        }()
+
+        let syntax = JsSourceSyntax.inspect(rawScriptText)
+        let apiName: String
+        if syntax.hasPythonSpider {
+            apiName = "csp_LocalScript.py"
+        } else if syntax.hasSpiderExports {
+            apiName = "csp_LocalScript.js"
+        } else {
+            apiName = "csp_LocalRule.js"
+        }
+
+        let trimmedDefaultName = defaultName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let siteName: String
+        if !trimmedDefaultName.isEmpty {
+            siteName = trimmedDefaultName
+        } else if let parsedUrl = URL(string: cleanScriptOrigin) {
+            let fileStem = parsedUrl.deletingPathExtension().lastPathComponent
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !fileStem.isEmpty && fileStem != "/" {
+                siteName = fileStem
+            } else {
+                siteName = syntax.hasPythonSpider ? "Python 订阅" : "JavaScript 订阅"
+            }
+        } else {
+            siteName = syntax.hasPythonSpider ? "Python 订阅" : "JavaScript 订阅"
+        }
+
+        let siteObj: [String: Any] = [
+            "key": "verified_script",
+            "name": siteName,
+            "type": 3,
+            "api": apiName,
+            "searchable": 1,
+            "quickSearch": 1,
+            "filterable": 1,
+            "ext": [
+                "script": rawScriptText,
+                "origin": cleanScriptOrigin,
+            ],
+        ]
+        let rootObj: [String: Any] = ["sites": [siteObj]]
+        if let encoded = try? JSONSerialization.data(withJSONObject: rootObj, options: [.sortedKeys]) {
+            return String(decoding: encoded, as: UTF8.self)
+        }
+        return rawScriptText
+    }
+
+    private func prepareFetchedConfigDocument(
+        data: Data,
+        fetchedUrl: String,
+        userAgent: String,
+        isPrivate: Bool,
+        timeoutOverride: TimeInterval?,
+        storage: IOSStorageManager,
+        defaultName: String = "",
+        installTimeoutSeconds: TimeInterval = CmsClient.catpawInstallTimeoutSeconds
+    ) async throws -> String {
+        let entryKind = ChecksumSource.classifyEntryUrl(fetchedUrl)
+        let installFetcher = catpawFallbackBundleFetcher(
+            isPrivate: isPrivate,
+            storage: storage,
+            userAgent: userAgent
+        )
+
+        // Shape 1: Checksum entry (`*.js.md5` / `*.cjs.md5` / `*.md5`)
+        if entryKind == .md5Checksum,
+           let companionScriptUrl = ChecksumSource.deriveScriptUrlFromMd5(fetchedUrl)
+        {
+            let md5Text = ConfigDecoder.decodeText(data)
+            if Self.looksLikeHtmlLandingPage(md5Text) {
+                throw MarcoError.invalidFormat("服务器返回了网页而非 MD5 校验文件")
+            }
+            guard let expectedMd5 = ChecksumSource.parseMd5Digest(md5Text) else {
+                throw MarcoError.invalidFormat("订阅没有返回有效的 MD5 摘要")
+            }
+            let (scriptData, _, resolvedScriptUrl) = try await fetchRawDataWithFinalUrl(
+                from: companionScriptUrl,
+                headers: ["User-Agent": userAgent],
+                maxBytes: ChecksumSource.maxBundleBytes,
+                isPrivate: isPrivate,
+                timeoutOverride: timeoutOverride,
+                storage: storage,
+                retryUaFallback: false
+            )
+            try ChecksumSource.verifyMd5(data: scriptData, expectedHex: expectedMd5)
+
+            let rawScriptText = ConfigDecoder.decodeText(ConfigDecoder.gunzipIfNeeded(scriptData))
+            if Self.looksLikeHtmlLandingPage(rawScriptText) {
+                throw MarcoError.invalidFormat("服务器返回了网页而非脚本服务包")
+            }
+            if CatpawSourceHost.isBundle(rawScriptText) {
+                return try await catpawHost.installBundle(
+                    code: rawScriptText,
+                    sourceUrl: resolvedScriptUrl,
+                    storage: isPrivate ? nil : storage,
+                    fetcher: installFetcher,
+                    installTimeoutSeconds: installTimeoutSeconds
+                )
+            }
+            if ChecksumSource.looksLikeCompanionConfigScript(rawScriptText) {
+                return try await resolveCompanionConfigEntry(
+                    configCode: rawScriptText,
+                    fetchedUrl: resolvedScriptUrl,
+                    userAgent: userAgent,
+                    isPrivate: isPrivate,
+                    timeoutOverride: timeoutOverride,
+                    storage: storage,
+                    installFetcher: installFetcher,
+                    installTimeoutSeconds: installTimeoutSeconds
+                )
+            }
+            guard scriptData.count <= ChecksumSource.maxStandaloneScriptBytes else {
+                throw MarcoError.invalidFormat("独立来源脚本超过 6 MB 限制")
+            }
+            if ConfigDecoder.looksLikeScript(rawScriptText) {
+                return Self.wrapVerifiedStandaloneScriptConfig(
+                    rawScriptText: rawScriptText,
+                    resolvedScriptUrl: resolvedScriptUrl,
+                    defaultName: defaultName
+                )
+            }
+            let scriptText = try ConfigDecoder.decodeConfigDocument(scriptData)
+            if Self.looksLikeHtmlLandingPage(scriptText) {
+                throw MarcoError.invalidFormat("服务器返回了网页而非脚本服务包")
+            }
+            if CatpawSourceHost.isBundle(scriptText) {
+                return try await catpawHost.installBundle(
+                    code: scriptText,
+                    sourceUrl: resolvedScriptUrl,
+                    storage: isPrivate ? nil : storage,
+                    fetcher: installFetcher,
+                    installTimeoutSeconds: installTimeoutSeconds
+                )
+            }
+            if ConfigDecoder.looksLikeScript(scriptText) {
+                return Self.wrapVerifiedStandaloneScriptConfig(
+                    rawScriptText: scriptText,
+                    resolvedScriptUrl: resolvedScriptUrl,
+                    defaultName: defaultName
+                )
+            }
+            return scriptText
+        }
+
+        let rawText = ConfigDecoder.decodeText(ConfigDecoder.gunzipIfNeeded(data))
+
+        // Shape 3: Companion config entry (`index.config.js` / `index.config.cjs` or companion config JS body)
+        if entryKind == .companionConfig
+            || (!Self.looksLikeHtmlLandingPage(rawText) && ChecksumSource.looksLikeCompanionConfigScript(rawText))
+        {
+            return try await resolveCompanionConfigEntry(
+                configCode: rawText,
+                fetchedUrl: fetchedUrl,
+                userAgent: userAgent,
+                isPrivate: isPrivate,
+                timeoutOverride: timeoutOverride,
+                storage: storage,
+                installFetcher: installFetcher,
+                installTimeoutSeconds: installTimeoutSeconds
+            )
+        }
+
+        // Shape 2: Direct script bundle or standalone script (`*.js` / `*.cjs`)
+        if entryKind == .scriptBundleOrFile {
+            if Self.looksLikeHtmlLandingPage(rawText) {
+                throw MarcoError.invalidFormat("服务器返回了网页而非脚本内容")
+            }
+            if let optionalMd5Url = ChecksumSource.deriveOptionalMd5Url(fromScriptUrl: fetchedUrl) {
+                let md5ProbeTimeout = min(2.5, timeoutOverride ?? 2.5)
+                let probedDigest: String?
+                do {
+                    probedDigest = try await marcoWithHardTimeout(
+                        seconds: 2.5,
+                        timeoutError: { URLError(.timedOut) }
+                    ) { [self] () async throws -> String? in
+                        let (md5Data, md5Http) = try await self.fetchRawData(
+                            from: optionalMd5Url,
+                            headers: ["User-Agent": userAgent],
+                            maxBytes: 64 * 1024,
+                            isPrivate: isPrivate,
+                            timeoutOverride: md5ProbeTimeout,
+                            storage: storage,
+                            retryUaFallback: false
+                        )
+                        guard md5Http?.statusCode == 200 else { return nil }
+                        let md5Text = ConfigDecoder.decodeText(md5Data)
+                        guard !Self.looksLikeHtmlLandingPage(md5Text) else { return nil }
+                        return ChecksumSource.parseMd5Digest(md5Text)
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    probedDigest = nil
+                }
+                if let expectedMd5 = probedDigest {
+                    try ChecksumSource.verifyMd5(data: data, expectedHex: expectedMd5)
+                }
+            }
+            if CatpawSourceHost.isBundle(rawText) {
+                guard data.count <= ChecksumSource.maxBundleBytes else {
+                    throw MarcoError.invalidFormat("CatPaw 服务包超过 16 MB 限制")
+                }
+                return try await catpawHost.installBundle(
+                    code: rawText,
+                    sourceUrl: fetchedUrl,
+                    storage: isPrivate ? nil : storage,
+                    fetcher: installFetcher,
+                    installTimeoutSeconds: installTimeoutSeconds
+                )
+            }
+            if ConfigDecoder.looksLikeScript(rawText) {
+                guard data.count <= ChecksumSource.maxStandaloneScriptBytes else {
+                    throw MarcoError.invalidFormat("独立来源脚本超过 6 MB 限制")
+                }
+                return rawText
+            }
+        }
+
+        if !Self.looksLikeHtmlLandingPage(rawText), CatpawSourceHost.isBundle(rawText) {
+            return try await catpawHost.installBundle(
+                code: rawText,
+                sourceUrl: fetchedUrl,
+                storage: isPrivate ? nil : storage,
+                fetcher: installFetcher,
+                installTimeoutSeconds: installTimeoutSeconds
+            )
+        }
+        let decoded = try ConfigDecoder.decodeConfigDocument(data)
+        if Self.looksLikeHtmlLandingPage(decoded) {
+            throw MarcoError.invalidFormat("服务器返回了网页而非 JSON 配置")
+        }
+        if CatpawSourceHost.isBundle(decoded) {
+            return try await catpawHost.installBundle(
+                code: decoded,
+                sourceUrl: fetchedUrl,
+                storage: isPrivate ? nil : storage,
+                fetcher: installFetcher,
+                installTimeoutSeconds: installTimeoutSeconds
+            )
+        }
+        if ConfigDecoder.looksLikeScript(decoded) {
+            guard data.count <= ChecksumSource.maxStandaloneScriptBytes else {
+                throw MarcoError.invalidFormat("独立来源脚本超过 6 MB 限制")
+            }
+        }
+        return decoded
+    }
+
     public func fetchConfig(
         from rawUrl: String,
         defaultGroup: String = "默认分组",
@@ -1056,6 +1501,71 @@ public final class CmsClient: @unchecked Sendable {
             throw MarcoError.invalidFormat("请输入有效的 HTTP(S) 配置地址")
         }
 
+        let entryKind = ChecksumSource.classifyEntryUrl(normalized)
+        let isChecksumOrScriptEntry = (entryKind != .standard)
+
+        // Dedicated single-flight sequential pipeline for `.md5` checksum, `.js`/`.cjs` bundle,
+        // and `index.config.js` entries: bypasses short 3.5s GitHub/multi-UA races, grants a 25s
+        // download budget and an independent 30s CatPaw install/t4 budget, and falls back from
+        // `okhttp/3.15` to Safari UA on WAF/403/406/412/429/5xx/HTML challenge responses.
+        if isChecksumOrScriptEntry {
+            let downloadTimeout = max(Self.checksumDownloadTimeoutSeconds, timeoutOverride ?? 0)
+            let installTimeout = Self.catpawInstallTimeoutSeconds
+            let uaSequence = [Self.tvBoxUserAgent, Self.defaultSafariUserAgent]
+            var lastError: Error?
+
+            for ua in uaSequence {
+                try Task.checkCancellation()
+                do {
+                    let (data, _, resolvedUrl) = try await fetchRawDataWithFinalUrl(
+                        from: normalized,
+                        headers: ["User-Agent": ua],
+                        maxBytes: ChecksumSource.maxBundleBytes,
+                        isPrivate: isPrivate,
+                        timeoutOverride: downloadTimeout,
+                        storage: storage,
+                        retryUaFallback: false
+                    )
+                    let decoded = try await prepareFetchedConfigDocument(
+                        data: data,
+                        fetchedUrl: resolvedUrl,
+                        userAgent: ua,
+                        isPrivate: isPrivate,
+                        timeoutOverride: downloadTimeout,
+                        storage: storage,
+                        defaultName: defaultName,
+                        installTimeoutSeconds: installTimeout
+                    )
+                    let config = try CmsParser.parseConfig(
+                        decoded,
+                        origin: normalized,
+                        defaultGroup: defaultGroup,
+                        isPrivate: isPrivate,
+                        subscriptionId: subscriptionId,
+                        defaultName: defaultName
+                    )
+                    return (decoded, config)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let marcoErr as MarcoError {
+                    switch marcoErr {
+                    case .unsupported, .scriptExecutionFailed:
+                        throw marcoErr
+                    case .invalidFormat(let msg):
+                        if msg.contains("校验不一致") || msg.contains("6 MB") || msg.contains("16 MB") {
+                            throw marcoErr
+                        }
+                        lastError = marcoErr
+                    default:
+                        lastError = marcoErr
+                    }
+                } catch {
+                    lastError = error
+                }
+            }
+            throw lastError ?? MarcoError.networkFailure("无法连接配置地址")
+        }
+
         // When VPN/proxy is inactive and a non-private config points at GitHub raw/gist/repo,
         // race direct + domestic mirrors + direct-IP DoH concurrently so switching GitHub depots
         // completes in milliseconds instead of stalling on blocked overseas routes.
@@ -1070,7 +1580,7 @@ public final class CmsClient: @unchecked Sendable {
             var raceOps: [@Sendable () async throws -> FetchedConfigPair] = raceUrls.map { candidateUrl in
                 { [self] in
                     try Task.checkCancellation()
-                    let (data, _) = try await self.fetchRawData(
+                    let (data, _, resolvedUrl) = try await self.fetchRawDataWithFinalUrl(
                         from: candidateUrl,
                         headers: ["User-Agent": Self.tvBoxUserAgent],
                         isPrivate: false,
@@ -1078,10 +1588,16 @@ public final class CmsClient: @unchecked Sendable {
                         storage: storage,
                         retryUaFallback: false
                     )
-                    let decoded = try ConfigDecoder.decodeConfigDocument(data)
-                    if Self.looksLikeHtmlLandingPage(decoded) {
-                        throw MarcoError.invalidFormat("服务器返回了网页而非 JSON 配置")
-                    }
+                    let decoded = try await self.prepareFetchedConfigDocument(
+                        data: data,
+                        fetchedUrl: resolvedUrl,
+                        userAgent: Self.tvBoxUserAgent,
+                        isPrivate: false,
+                        timeoutOverride: effectiveTimeout,
+                        storage: storage,
+                        defaultName: defaultName,
+                        installTimeoutSeconds: Self.catpawInstallTimeoutSeconds
+                    )
                     let config = try CmsParser.parseConfig(
                         decoded,
                         origin: normalized,
@@ -1122,10 +1638,16 @@ public final class CmsClient: @unchecked Sendable {
                     guard (200...299).contains(http.statusCode) else {
                         throw MarcoError.networkFailure("服务器返回 HTTP \(http.statusCode)")
                     }
-                    let decoded = try ConfigDecoder.decodeConfigDocument(data)
-                    if Self.looksLikeHtmlLandingPage(decoded) {
-                        throw MarcoError.invalidFormat("服务器返回了网页而非 JSON 配置")
-                    }
+                    let decoded = try await self.prepareFetchedConfigDocument(
+                        data: data,
+                        fetchedUrl: http.url?.absoluteString ?? normalized,
+                        userAgent: Self.tvBoxUserAgent,
+                        isPrivate: false,
+                        timeoutOverride: effectiveTimeout,
+                        storage: storage,
+                        defaultName: defaultName,
+                        installTimeoutSeconds: Self.catpawInstallTimeoutSeconds
+                    )
                     let config = try CmsParser.parseConfig(
                         decoded,
                         origin: normalized,
@@ -1157,17 +1679,23 @@ public final class CmsClient: @unchecked Sendable {
             let uaOps: [@Sendable () async throws -> FetchedConfigPair] = raceUas.map { ua in
                 { [self] in
                     try Task.checkCancellation()
-                    let (data, _) = try await self.fetchRawData(
+                    let (data, _, resolvedUrl) = try await self.fetchRawDataWithFinalUrl(
                         from: normalized,
                         headers: ["User-Agent": ua],
                         isPrivate: isPrivate,
                         timeoutOverride: effectiveTimeout,
                         storage: storage
                     )
-                    let decoded = try ConfigDecoder.decodeConfigDocument(data)
-                    if Self.looksLikeHtmlLandingPage(decoded) {
-                        throw MarcoError.invalidFormat("服务器返回了网页而非 JSON 配置")
-                    }
+                    let decoded = try await self.prepareFetchedConfigDocument(
+                        data: data,
+                        fetchedUrl: resolvedUrl,
+                        userAgent: ua,
+                        isPrivate: isPrivate,
+                        timeoutOverride: effectiveTimeout,
+                        storage: storage,
+                        defaultName: defaultName,
+                        installTimeoutSeconds: Self.catpawInstallTimeoutSeconds
+                    )
                     let config = try CmsParser.parseConfig(
                         decoded,
                         origin: normalized,
@@ -1192,18 +1720,23 @@ public final class CmsClient: @unchecked Sendable {
         for ua in uaCandidates {
             try Task.checkCancellation()
             do {
-                let (data, _) = try await fetchRawData(
+                let (data, _, resolvedUrl) = try await fetchRawDataWithFinalUrl(
                     from: normalized,
                     headers: ["User-Agent": ua],
                     isPrivate: isPrivate,
                     timeoutOverride: timeoutOverride,
                     storage: storage
                 )
-                let decoded = try ConfigDecoder.decodeConfigDocument(data)
-                if Self.looksLikeHtmlLandingPage(decoded) {
-                    lastError = MarcoError.invalidFormat("服务器返回了网页而非 JSON 配置")
-                    continue
-                }
+                let decoded = try await prepareFetchedConfigDocument(
+                    data: data,
+                    fetchedUrl: resolvedUrl,
+                    userAgent: ua,
+                    isPrivate: isPrivate,
+                    timeoutOverride: timeoutOverride,
+                    storage: storage,
+                    defaultName: defaultName,
+                    installTimeoutSeconds: Self.catpawInstallTimeoutSeconds
+                )
                 let config = try CmsParser.parseConfig(
                     decoded,
                     origin: normalized,
@@ -1215,6 +1748,13 @@ public final class CmsClient: @unchecked Sendable {
                 return (decoded, config)
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let marcoErr as MarcoError {
+                if case .invalidFormat(let msg) = marcoErr,
+                   (msg.contains("校验不一致") || msg.contains("6 MB") || msg.contains("16 MB"))
+                {
+                    throw marcoErr
+                }
+                lastError = marcoErr
             } catch {
                 lastError = error
             }
@@ -1255,11 +1795,12 @@ public final class CmsClient: @unchecked Sendable {
         var trimmedUrl = urlInput.trimmingCharacters(in: .whitespacesAndNewlines)
         var trimmedText = rawTextInput.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Gracefully handle pasted JSON/M3U/XML/script in the URL field or a URL in the JSON field
+        // Gracefully handle pasted JSON/M3U/XML/script/CatPaw bundle in the URL field or a URL in the JSON field
         let strippedUrl = ConfigDecoder.stripJsonComments(trimmedUrl)
         let strippedText = ConfigDecoder.stripJsonComments(trimmedText)
         if trimmedText.isEmpty && (
-            ConfigDecoder.looksLikeScript(trimmedUrl)
+            CatpawSourceHost.isBundle(trimmedUrl)
+                || ConfigDecoder.looksLikeScript(trimmedUrl)
                 || trimmedUrl.hasPrefix("{")
                 || trimmedUrl.hasPrefix("[")
                 || strippedUrl.hasPrefix("{")
@@ -1273,6 +1814,7 @@ public final class CmsClient: @unchecked Sendable {
             trimmedUrl = ""
         } else if trimmedUrl.isEmpty
             && !trimmedText.isEmpty
+            && !CatpawSourceHost.isBundle(trimmedText)
             && !ConfigDecoder.looksLikeScript(trimmedText)
             && !trimmedText.hasPrefix("{")
             && !trimmedText.hasPrefix("[")
@@ -1296,7 +1838,19 @@ public final class CmsClient: @unchecked Sendable {
         let initial: CmsConfig
         if !trimmedText.isEmpty {
             rootOrigin = CmsParser.extractAndNormalizeUrl(trimmedUrl)
-            rootRaw = ConfigDecoder.unpackConfigText(trimmedText)
+            let unpacked = ConfigDecoder.unpackConfigText(trimmedText)
+            if CatpawSourceHost.isBundle(unpacked) {
+                let installFetcher = catpawFallbackBundleFetcher(isPrivate: isPrivate, storage: storage)
+                rootRaw = try await catpawHost.installBundle(
+                    code: unpacked,
+                    sourceUrl: rootOrigin.isEmpty ? nil : rootOrigin,
+                    storage: isPrivate ? nil : storage,
+                    fetcher: installFetcher,
+                    installTimeoutSeconds: Self.catpawInstallTimeoutSeconds
+                )
+            } else {
+                rootRaw = unpacked
+            }
             initial = try CmsParser.parseConfig(
                 rootRaw,
                 origin: rootOrigin,
@@ -1420,9 +1974,13 @@ public final class CmsClient: @unchecked Sendable {
                     guard visited.insert(depot.url).inserted else { continue }
                     requestCount += 1
                     let label = discoveredByUrl[depot.url]?.name ?? depot.name
+                    let isChecksumOrScriptDepot = ChecksumSource.classifyEntryUrl(depot.url) != .standard
                     let effectivePerReq: TimeInterval? = {
                         if let reqCap = perRequestTimeoutSeconds {
                             return max(0.3, min(reqCap, remaining))
+                        }
+                        if isChecksumOrScriptDepot {
+                            return max(0.3, min(remaining, CmsClient.checksumDownloadTimeoutSeconds))
                         }
                         return max(0.3, min(remaining, 8.0))
                     }()
@@ -1904,7 +2462,128 @@ public final class CmsClient: @unchecked Sendable {
 
     // MARK: - CMS Browse / Detail / Search
 
-    private func materializeEffectiveSite(
+    private static let catpawQueryComponentAllowed: CharacterSet = {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=?#/!")
+        return allowed
+    }()
+
+    public static func encodeCatPawQueryComponent(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: catpawQueryComponentAllowed) ?? value
+    }
+
+    public static func appendCatPawQuery(_ baseApi: String, params: [(String, String)]) -> String {
+        guard !params.isEmpty else { return baseApi }
+        let encoded = params.map { key, value in
+            "\(encodeCatPawQueryComponent(key))=\(encodeCatPawQueryComponent(value))"
+        }
+        let sep = baseApi.contains("?") ? "&" : "?"
+        return baseApi + sep + encoded.joined(separator: "&")
+    }
+
+    public static func isCatPawHttpT4Api(_ api: String) -> Bool {
+        let trimmed = api.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        guard lower.hasPrefix("catpaw://"),
+              let comps = URLComponents(string: trimmed),
+              let host = comps.host?.lowercased(),
+              CatpawSourceHost.isValidBundleHash(host)
+        else {
+            return false
+        }
+        let path = comps.path.lowercased()
+        return path == "/api"
+            || path.hasPrefix("/api/")
+            || path == "/t4"
+            || path.hasSuffix("/t4")
+    }
+
+    public static func catpawSiteBundleHash(_ site: CmsSite) -> String? {
+        let trimmed = site.api.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("catpaw://"),
+              let comps = URLComponents(string: trimmed),
+              let host = comps.host?.lowercased(),
+              CatpawSourceHost.isValidBundleHash(host)
+        else {
+            return nil
+        }
+        return host
+    }
+
+    public static func isDoubanGuideSite(_ site: CmsSite) -> Bool {
+        if CspBridge.isDoubanSite(site) {
+            return true
+        }
+        let lowerApi = site.api.lowercased()
+        let lowerKey = site.sourceKey.lowercased()
+        let lowerFullKey = site.key.lowercased()
+        return lowerApi.contains("douban") || lowerKey.contains("douban") || lowerFullKey.contains("douban")
+    }
+
+    public static func wrapCatPawEpisodes(_ video: CmsVideo) -> CmsVideo {
+        guard !video.lines.isEmpty else { return video }
+        var copy = video
+        copy.lines = video.lines.map { line in
+            let rawFlag = line.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? line.name : line.id
+            let wrappedEpisodes = line.episodes.map { ep -> CmsEpisode in
+                let rawUrl = ep.url.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !rawUrl.isEmpty else { return ep }
+                let lower = rawUrl.lowercased()
+                let isHttpDirectMedia = (lower.hasPrefix("http://")
+                    || lower.hasPrefix("https://")
+                    || lower.hasPrefix("rtmp://")
+                    || lower.hasPrefix("rtsp://"))
+                    && ep.isDirectPlayable
+                let isNetdiskOrShare = ep.isNetdiskUrl
+                    || isMarcoNativeNetdiskUri(rawUrl)
+                    || NetdiskShareResolver.isSharePageOrCustomScheme(rawUrl)
+                    || CloudShareUrlNormalizer.extendedCloudProviderForUrl(rawUrl) != nil
+                let isKnownCustomScheme = ep.isScriptEpisode
+                    || ep.isExternalLibraryUrl
+                    || lower.hasPrefix("catpaw://")
+                    || lower.hasPrefix("file://")
+                    || lower.hasPrefix("magnet:")
+                if isHttpDirectMedia || isNetdiskOrShare || isKnownCustomScheme {
+                    return ep
+                }
+                var wrapped = ep
+                wrapped.url = "mmpaw://play?flag=\(encodeCatPawQueryComponent(rawFlag))&id=\(encodeCatPawQueryComponent(rawUrl))"
+                return wrapped
+            }
+            return CmsLine(id: line.id, name: line.name, episodes: wrappedEpisodes)
+        }
+        return copy
+    }
+
+    private static func catpawApiAlreadyHasQueryParam(_ api: String, name: String) -> Bool {
+        guard let comps = URLComponents(string: api),
+              let items = comps.queryItems
+        else {
+            return false
+        }
+        let target = name.lowercased()
+        return items.contains { $0.name.lowercased() == target }
+    }
+
+    private func catpawFallbackBundleFetcher(
+        isPrivate: Bool,
+        storage: IOSStorageManager?,
+        userAgent: String = CmsClient.tvBoxUserAgent
+    ) -> CatpawSourceHost.BundleSourceFetcher {
+        return { [weak self] url in
+            guard let self = self else { throw MarcoError.cancelled }
+            let (data, _) = try await self.fetchRawData(
+                from: url,
+                headers: ["User-Agent": userAgent],
+                isPrivate: isPrivate,
+                storage: storage ?? .shared,
+                retryUaFallback: false
+            )
+            return data
+        }
+    }
+
+    internal func materializeEffectiveSite(
         _ site: CmsSite,
         storage: IOSStorageManager? = nil
     ) async -> CmsSite {
@@ -1915,11 +2594,23 @@ public final class CmsClient: @unchecked Sendable {
             materialized = site
         }
 
+        // Capture the original pre-decoded extension BEFORE any decoding or credential injection so EVERY
+        // Guard extractor (`apptt-v1`, `t4-v1`, `fty-v1`, etc.) always receives the authentic raw token.
+        let originalRawExt: String? = {
+            if let existing = materialized.rawExtension, !existing.isEmpty {
+                return existing
+            }
+            return materialized.ext.isEmpty ? nil : materialized.ext
+        }()
+        if materialized.isGuardPortedSource && materialized.rawExtension == nil {
+            materialized.rawExtension = originalRawExt
+        }
+
         // Automatically decode FTY `fty_0_0_` / shifted / base64-wrapped extensions so native Swift engines
         // (AppGet, CspRuleEngines, CspBridge, MacCmsHtmlFallback, Wogg, Netdisk) receive plaintext JSON/URL,
-        // while preserving `rawExtension` for Guard extractors (e.g. `t4-v1`) that expect the original raw token.
+        // while preserving `rawExtension` for Guard extractors that expect the original raw token.
         let trimmedExt = materialized.ext.trimmingCharacters(in: .whitespacesAndNewlines)
-        var preservedRawExt = materialized.rawExtension
+        var preservedRawExt = originalRawExt
         if !trimmedExt.isEmpty
             && !trimmedExt.hasPrefix("{")
             && !trimmedExt.hasPrefix("[")
@@ -1958,10 +2649,12 @@ public final class CmsClient: @unchecked Sendable {
         } else {
             injected = NetdiskCredentialSyncBridge.injectNetdiskCredentials(into: materialized)
         }
-        if injected.ext != materialized.ext && injected.rawExtension == materialized.rawExtension {
-            if injected.guardAdapterKey != "t4-v1" {
-                injected.rawExtension = injected.ext
+        if injected.isGuardPortedSource {
+            if let preservedRawExt, !preservedRawExt.isEmpty {
+                injected.rawExtension = preservedRawExt
             }
+        } else if injected.ext != materialized.ext && injected.rawExtension == materialized.rawExtension {
+            injected.rawExtension = injected.ext
         }
         return injected
     }
@@ -1983,26 +2676,94 @@ public final class CmsClient: @unchecked Sendable {
             let (cats, listing) = try CmsParser.parseM3uVodHome(raw, origin: m3uOrigin(for: site))
             payload = SiteHomePayload(categories: cats, listing: listing)
         } else if site.isCatPaw {
-            let raw = try await catpawHost.callEndpoint(
-                path: "/home",
-                body: ["site": sitePayloadDict(site)],
-                storage: storage
-            )
-            let categories = CmsParser.parseCategories(raw)
-            let parsedFilters = CmsParser.parseFilters(raw)
-            var listing = try CmsParser.parseListing(raw)
-            if listing.videos.isEmpty,
-               let vodRaw = try? await catpawHost.callEndpoint(
-                   path: "/homeVod",
-                   body: ["site": sitePayloadDict(site)],
-                   storage: storage
-               ),
-               let vodListing = try? CmsParser.parseListing(vodRaw),
-               !vodListing.videos.isEmpty
-            {
-                listing = vodListing
+            let siteBundleHash = Self.catpawSiteBundleHash(site)
+            let healFetcher = catpawFallbackBundleFetcher(isPrivate: site.isEffectivelyPrivate, storage: storage)
+            if Self.isCatPawHttpT4Api(site.api) {
+                let rawExt = site.ext.trimmingCharacters(in: .whitespacesAndNewlines)
+                var homeParams: [(String, String)] = []
+                if !rawExt.isEmpty && !Self.catpawApiAlreadyHasQueryParam(site.api, name: "ext") {
+                    homeParams.append(("ext", rawExt))
+                }
+                let homePath = Self.appendCatPawQuery(site.api, params: homeParams)
+                let raw = CatpawSourceHost.rewriteLoopbackToDurableCatpaw(
+                    try await catpawHost.callEndpoint(
+                        path: homePath,
+                        body: [:],
+                        storage: storage,
+                        subscriptionId: site.subscriptionId,
+                        isPrivate: site.isEffectivelyPrivate,
+                        bundleFetcher: healFetcher
+                    ),
+                    fallbackHash: siteBundleHash
+                )
+                let categories = CmsParser.parseCategories(raw)
+                let parsedFilters = CmsParser.parseFilters(raw)
+                var listing = try CmsParser.parseListing(raw)
+                if listing.videos.isEmpty,
+                   let firstCat = categories.first,
+                   !firstCat.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                {
+                    alreadyProbedFirstCategory = true
+                    var catParams: [(String, String)] = [
+                        ("ac", "detail"),
+                        ("t", firstCat.id.trimmingCharacters(in: .whitespacesAndNewlines)),
+                        ("pg", "1"),
+                    ]
+                    if !rawExt.isEmpty && !Self.catpawApiAlreadyHasQueryParam(site.api, name: "ext") {
+                        catParams.append(("ext", rawExt))
+                    }
+                    let catPath = Self.appendCatPawQuery(site.api, params: catParams)
+                    if let rawCat = try? await catpawHost.callEndpoint(
+                        path: catPath,
+                        body: [:],
+                        storage: storage,
+                        subscriptionId: site.subscriptionId,
+                        isPrivate: site.isEffectivelyPrivate,
+                        bundleFetcher: healFetcher
+                    ) {
+                        let catRaw = CatpawSourceHost.rewriteLoopbackToDurableCatpaw(rawCat, fallbackHash: siteBundleHash)
+                        if let catListing = try? CmsParser.parseListing(catRaw),
+                           !catListing.videos.isEmpty
+                        {
+                            listing = catListing
+                        }
+                    }
+                }
+                payload = SiteHomePayload(categories: categories, listing: listing, filters: parsedFilters)
+            } else {
+                let raw = CatpawSourceHost.rewriteLoopbackToDurableCatpaw(
+                    try await catpawHost.callEndpoint(
+                        path: "/home",
+                        body: ["site": sitePayloadDict(site)],
+                        storage: storage,
+                        subscriptionId: site.subscriptionId,
+                        isPrivate: site.isEffectivelyPrivate,
+                        bundleFetcher: healFetcher
+                    ),
+                    fallbackHash: siteBundleHash
+                )
+                let categories = CmsParser.parseCategories(raw)
+                let parsedFilters = CmsParser.parseFilters(raw)
+                var listing = try CmsParser.parseListing(raw)
+                if listing.videos.isEmpty,
+                   let rawVod = try? await catpawHost.callEndpoint(
+                       path: "/homeVod",
+                       body: ["site": sitePayloadDict(site)],
+                       storage: storage,
+                       subscriptionId: site.subscriptionId,
+                       isPrivate: site.isEffectivelyPrivate,
+                       bundleFetcher: healFetcher
+                   )
+                {
+                    let vodRaw = CatpawSourceHost.rewriteLoopbackToDurableCatpaw(rawVod, fallbackHash: siteBundleHash)
+                    if let vodListing = try? CmsParser.parseListing(vodRaw),
+                       !vodListing.videos.isEmpty
+                    {
+                        listing = vodListing
+                    }
+                }
+                payload = SiteHomePayload(categories: categories, listing: listing, filters: parsedFilters)
             }
-            payload = SiteHomePayload(categories: categories, listing: listing, filters: parsedFilters)
         } else if site.isPythonSource {
             if !site.isEffectivelyPrivate, let storage = storage {
                 await pythonHost.syncNetdiskSandboxFiles(from: storage)
@@ -2047,8 +2808,10 @@ public final class CmsClient: @unchecked Sendable {
                         || (!payload.categories.isEmpty && payload.listing.videos.isEmpty)
                 }
             } catch {
+                if error is CancellationError { throw error }
                 if site.isGuardPortedSource, site.hasJarDexFallback,
-                   let fallbackPayload = try? await fetchHomeViaJarFallback(site: site)
+                   let fallbackPayload = try? await fetchHomeViaJarFallback(site: site),
+                   (!fallbackPayload.categories.isEmpty || !fallbackPayload.listing.videos.isEmpty)
                 {
                     payload = fallbackPayload
                 } else {
@@ -2215,10 +2978,51 @@ public final class CmsClient: @unchecked Sendable {
             return CmsListing(page: 1, pageCount: 1, videos: filtered)
         }
         if site.isCatPaw {
-            let raw = try await catpawHost.callEndpoint(
-                path: "/category",
-                body: ["site": sitePayloadDict(site), "tid": categoryId, "pg": max(1, page), "ext": filters],
-                storage: storage
+            let siteBundleHash = Self.catpawSiteBundleHash(site)
+            let healFetcher = catpawFallbackBundleFetcher(isPrivate: site.isEffectivelyPrivate, storage: storage)
+            if Self.isCatPawHttpT4Api(site.api) {
+                var params: [(String, String)] = [
+                    ("ac", "detail"),
+                    ("pg", "\(max(1, page))"),
+                ]
+                if !categoryId.isEmpty && categoryId != "all" {
+                    params.append(("t", categoryId))
+                }
+                let nonEmptyFilters = filters.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                if !nonEmptyFilters.isEmpty,
+                   let extData = try? JSONSerialization.data(withJSONObject: nonEmptyFilters, options: [.sortedKeys])
+                {
+                    params.append(("ext", extData.base64EncodedString()))
+                } else {
+                    let rawExt = site.ext.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !rawExt.isEmpty && !Self.catpawApiAlreadyHasQueryParam(site.api, name: "ext") {
+                        params.append(("ext", rawExt))
+                    }
+                }
+                let catPath = Self.appendCatPawQuery(site.api, params: params)
+                let raw = CatpawSourceHost.rewriteLoopbackToDurableCatpaw(
+                    try await catpawHost.callEndpoint(
+                        path: catPath,
+                        body: [:],
+                        storage: storage,
+                        subscriptionId: site.subscriptionId,
+                        isPrivate: site.isEffectivelyPrivate,
+                        bundleFetcher: healFetcher
+                    ),
+                    fallbackHash: siteBundleHash
+                )
+                return try CmsParser.parseListing(raw)
+            }
+            let raw = CatpawSourceHost.rewriteLoopbackToDurableCatpaw(
+                try await catpawHost.callEndpoint(
+                    path: "/category",
+                    body: ["site": sitePayloadDict(site), "tid": categoryId, "pg": max(1, page), "ext": filters],
+                    storage: storage,
+                    subscriptionId: site.subscriptionId,
+                    isPrivate: site.isEffectivelyPrivate,
+                    bundleFetcher: healFetcher
+                ),
+                fallbackHash: siteBundleHash
             )
             return try CmsParser.parseListing(raw)
         }
@@ -2268,8 +3072,10 @@ public final class CmsClient: @unchecked Sendable {
                 case .drpy(let host): return try await host.categoryContent(tid: categoryId, page: page, filter: true, extend: filters)
                 }
             } catch {
+                if error is CancellationError { throw error }
                 if site.isGuardPortedSource, site.hasJarDexFallback,
-                   let fallbackListing = try? await fetchCategoryViaJarFallback(site: site, categoryId: categoryId, page: page, filters: filters)
+                   let fallbackListing = try? await fetchCategoryViaJarFallback(site: site, categoryId: categoryId, page: page, filters: filters),
+                   !fallbackListing.videos.isEmpty
                 {
                     return fallbackListing
                 }
@@ -2455,15 +3261,80 @@ public final class CmsClient: @unchecked Sendable {
         } else if site.isM3uVodApi {
             return (video, true)
         } else if site.isCatPaw {
-            let raw = try await catpawHost.callEndpoint(
-                path: "/detail",
-                body: ["site": sitePayloadDict(site), "id": video.id],
-                storage: storage
-            )
-            if let parsed = try CmsParser.parseListing(raw).videos.first {
-                detailed = mergeVideoFallback(primary: parsed, fallback: video)
+            let siteBundleHash = Self.catpawSiteBundleHash(site)
+            let healFetcher = catpawFallbackBundleFetcher(isPrivate: site.isEffectivelyPrivate, storage: storage)
+            if Self.isCatPawHttpT4Api(site.api) {
+                var detailParams: [(String, String)] = [
+                    ("ac", "detail"),
+                    ("ids", video.id),
+                ]
+                let rawExt = site.ext.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !rawExt.isEmpty && !Self.catpawApiAlreadyHasQueryParam(site.api, name: "ext") {
+                    detailParams.append(("ext", rawExt))
+                }
+                let detailPath = Self.appendCatPawQuery(site.api, params: detailParams)
+                if Self.isDoubanGuideSite(site) {
+                    if !video.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        do {
+                            let raw = CatpawSourceHost.rewriteLoopbackToDurableCatpaw(
+                                try await catpawHost.callEndpoint(
+                                    path: detailPath,
+                                    body: [:],
+                                    storage: storage,
+                                    subscriptionId: site.subscriptionId,
+                                    isPrivate: site.isEffectivelyPrivate,
+                                    bundleFetcher: healFetcher
+                                ),
+                                fallbackHash: siteBundleHash
+                            )
+                            if let parsed = try? CmsParser.parseListing(raw).videos.first {
+                                detailed = Self.wrapCatPawEpisodes(mergeVideoFallback(primary: parsed, fallback: video))
+                            } else {
+                                detailed = video
+                            }
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            detailed = video
+                        }
+                    } else {
+                        detailed = video
+                    }
+                } else {
+                    let raw = CatpawSourceHost.rewriteLoopbackToDurableCatpaw(
+                        try await catpawHost.callEndpoint(
+                            path: detailPath,
+                            body: [:],
+                            storage: storage,
+                            subscriptionId: site.subscriptionId,
+                            isPrivate: site.isEffectivelyPrivate,
+                            bundleFetcher: healFetcher
+                        ),
+                        fallbackHash: siteBundleHash
+                    )
+                    if let parsed = try CmsParser.parseListing(raw).videos.first {
+                        detailed = Self.wrapCatPawEpisodes(mergeVideoFallback(primary: parsed, fallback: video))
+                    } else {
+                        detailed = video
+                    }
+                }
             } else {
-                detailed = video
+                let raw = CatpawSourceHost.rewriteLoopbackToDurableCatpaw(
+                    try await catpawHost.callEndpoint(
+                        path: "/detail",
+                        body: ["site": sitePayloadDict(site), "id": video.id],
+                        storage: storage,
+                        subscriptionId: site.subscriptionId,
+                        isPrivate: site.isEffectivelyPrivate,
+                        bundleFetcher: healFetcher
+                    ),
+                    fallbackHash: siteBundleHash
+                )
+                if let parsed = try CmsParser.parseListing(raw).videos.first {
+                    detailed = Self.wrapCatPawEpisodes(mergeVideoFallback(primary: parsed, fallback: video))
+                } else {
+                    detailed = video
+                }
             }
         } else if site.isPythonSource {
             if !site.isEffectivelyPrivate, let storage = storage {
@@ -2518,8 +3389,10 @@ public final class CmsClient: @unchecked Sendable {
                     detailed = video
                 }
             } catch {
+                if error is CancellationError { throw error }
                 if site.isGuardPortedSource, site.hasJarDexFallback,
-                   let fallbackDetail = try? await fetchDetailViaJarFallback(site: site, video: video)
+                   let fallbackDetail = try? await fetchDetailViaJarFallback(site: site, video: video),
+                   !fallbackDetail.lines.isEmpty
                 {
                     detailed = mergeVideoFallback(primary: fallbackDetail, fallback: video)
                 } else {
@@ -2691,11 +3564,18 @@ public final class CmsClient: @unchecked Sendable {
             : prefs.netdiskDriveOrder
         let loggedIn = Set(storage?.loggedInNetdiskDrives() ?? [])
 
-        // Prioritize logged-in drives and user drive order before capping to 10 shares.
+        // Prioritize logged-in drives, then guest-playable drives (UC / 123), then user drive order before capping to 10 shares.
         uniqueShares.sort { a, b in
-            let aLogged = prefs.prioritizeLoggedInDrives && loggedIn.contains(a.provider)
-            let bLogged = prefs.prioritizeLoggedInDrives && loggedIn.contains(b.provider)
-            if aLogged != bLogged { return aLogged && !bLogged }
+            let aTier: Int
+            let bTier: Int
+            if prefs.prioritizeLoggedInDrives {
+                aTier = loggedIn.contains(a.provider) ? 0 : (Self.isGuestPlayableNetdiskDrive(a.provider) ? 1 : 2)
+                bTier = loggedIn.contains(b.provider) ? 0 : (Self.isGuestPlayableNetdiskDrive(b.provider) ? 1 : 2)
+            } else {
+                aTier = 0
+                bTier = 0
+            }
+            if aTier != bTier { return aTier < bTier }
             let aIdx = driveOrder.firstIndex(of: a.provider) ?? 99
             let bIdx = driveOrder.firstIndex(of: b.provider) ?? 99
             return aIdx < bIdx
@@ -3045,6 +3925,39 @@ public final class CmsClient: @unchecked Sendable {
         return copy
     }
 
+    /// Returns `true` for cloud drives that support guest/unauthenticated direct or transcode playback (`uc` and `pan123`).
+    public static func isGuestPlayableNetdiskDrive(_ driveKey: String?) -> Bool {
+        guard let raw = driveKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty
+        else {
+            return false
+        }
+        return raw == "uc" || raw == "pan123" || raw == "123" || raw == "123pan"
+    }
+
+    /// Classifies a playback line into a 4-tier playability priority:
+    /// - `0`: Logged-in netdisk line (top priority)
+    /// - `1`: Guest-playable netdisk line (`uc` / `pan123`)
+    /// - `2`: Direct VOD / non-netdisk line (playable without netdisk login)
+    /// - `3`: Unlogged auth-required netdisk line (demoted below direct VOD)
+    public static func netdiskLinePlayabilityTier(
+        _ line: CmsLine,
+        loggedInDrives: Set<String>
+    ) -> Int {
+        let driveKey = line.netdiskDriveKey
+        let isNetdisk = driveKey != nil || line.isNetdiskLine
+        if !isNetdisk {
+            return 2
+        }
+        if let key = driveKey, loggedInDrives.contains(key) {
+            return 0
+        }
+        if isGuestPlayableNetdiskDrive(driveKey) {
+            return 1
+        }
+        return 3
+    }
+
     public static func sortLinesByNetdiskPreference(
         _ lines: [CmsLine],
         driveOrder: [String],
@@ -3057,26 +3970,48 @@ public final class CmsClient: @unchecked Sendable {
         if normPref == "default" {
             return lines
         }
+        let is1080pDirect = (normPref == "1080p_direct" || normPref == "1080p")
+        let is4kNetdisk = (normPref == "4k_netdisk" || normPref == "4k_hdr")
+
+        func effectiveRank(for line: CmsLine) -> Int {
+            let tier = netdiskLinePlayabilityTier(line, loggedInDrives: loggedInDrives)
+            let isNetdisk = (tier != 2)
+            if is1080pDirect {
+                if !prioritizeLoggedIn {
+                    return isNetdisk ? 1 : 0
+                }
+                // Direct VOD (2) -> Logged-in netdisk (0) -> Guest-playable netdisk (1) -> Unlogged netdisk (3)
+                switch tier {
+                case 2: return 0
+                case 0: return 1
+                case 1: return 2
+                default: return 3
+                }
+            }
+            if prioritizeLoggedIn {
+                // Logged-in netdisk (0) -> Guest-playable netdisk (1) -> Direct VOD (2) -> Unlogged netdisk (3)
+                return tier
+            }
+            if is4kNetdisk {
+                return isNetdisk ? 0 : 1
+            }
+            return 0
+        }
+
         let indexed = Array(lines.enumerated())
         let sorted = indexed.sorted { a, b in
+            let aRank = effectiveRank(for: a.element)
+            let bRank = effectiveRank(for: b.element)
+            if aRank != bRank { return aRank < bRank }
+
             let aDrive = a.element.netdiskDriveKey
             let bDrive = b.element.netdiskDriveKey
             let aIsNetdisk = aDrive != nil || a.element.isNetdiskLine
             let bIsNetdisk = bDrive != nil || b.element.isNetdiskLine
-
-            if normPref == "1080p_direct" || normPref == "1080p" {
-                if aIsNetdisk != bIsNetdisk { return !aIsNetdisk && bIsNetdisk }
-            } else if normPref == "4k_netdisk" || normPref == "4k_hdr" {
-                if aIsNetdisk != bIsNetdisk { return aIsNetdisk && !bIsNetdisk }
-            }
-
             if aIsNetdisk && bIsNetdisk {
-                let aLogged = prioritizeLoggedIn && aDrive.map { loggedInDrives.contains($0) } == true
-                let bLogged = prioritizeLoggedIn && bDrive.map { loggedInDrives.contains($0) } == true
-                if aLogged != bLogged { return aLogged && !bLogged }
-                let aRank = aDrive.flatMap { driveOrder.firstIndex(of: $0) } ?? 99
-                let bRank = bDrive.flatMap { driveOrder.firstIndex(of: $0) } ?? 99
-                if aRank != bRank { return aRank < bRank }
+                let aOrder = aDrive.flatMap { driveOrder.firstIndex(of: $0) } ?? 99
+                let bOrder = bDrive.flatMap { driveOrder.firstIndex(of: $0) } ?? 99
+                if aOrder != bOrder { return aOrder < bOrder }
             }
             return a.offset < b.offset
         }
@@ -3684,10 +4619,44 @@ public final class CmsClient: @unchecked Sendable {
             return (videos, true)
         }
         if site.isCatPaw {
-            let raw = try await catpawHost.callEndpoint(
-                path: "/search",
-                body: ["site": sitePayloadDict(site), "wd": trimmed, "pg": max(1, page)],
-                storage: storage
+            let siteBundleHash = Self.catpawSiteBundleHash(site)
+            let healFetcher = catpawFallbackBundleFetcher(isPrivate: site.isEffectivelyPrivate, storage: storage)
+            if Self.isCatPawHttpT4Api(site.api) {
+                var searchParams: [(String, String)] = [
+                    ("wd", trimmed),
+                    ("quick", "true"),
+                ]
+                if page > 1 {
+                    searchParams.append(("pg", "\(page)"))
+                }
+                let rawExt = site.ext.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !rawExt.isEmpty && !Self.catpawApiAlreadyHasQueryParam(site.api, name: "ext") {
+                    searchParams.append(("ext", rawExt))
+                }
+                let searchPath = Self.appendCatPawQuery(site.api, params: searchParams)
+                let raw = CatpawSourceHost.rewriteLoopbackToDurableCatpaw(
+                    try await catpawHost.callEndpoint(
+                        path: searchPath,
+                        body: [:],
+                        storage: storage,
+                        subscriptionId: site.subscriptionId,
+                        isPrivate: site.isEffectivelyPrivate,
+                        bundleFetcher: healFetcher
+                    ),
+                    fallbackHash: siteBundleHash
+                )
+                return (try CmsParser.parseListing(raw).videos, true)
+            }
+            let raw = CatpawSourceHost.rewriteLoopbackToDurableCatpaw(
+                try await catpawHost.callEndpoint(
+                    path: "/search",
+                    body: ["site": sitePayloadDict(site), "wd": trimmed, "pg": max(1, page)],
+                    storage: storage,
+                    subscriptionId: site.subscriptionId,
+                    isPrivate: site.isEffectivelyPrivate,
+                    bundleFetcher: healFetcher
+                ),
+                fallbackHash: siteBundleHash
             )
             return (try CmsParser.parseListing(raw).videos, true)
         }
@@ -3744,8 +4713,10 @@ public final class CmsClient: @unchecked Sendable {
                 }
                 return (videos, true)
             } catch {
+                if error is CancellationError { throw error }
                 if site.isGuardPortedSource, site.hasJarDexFallback,
-                   let fallbackResults = try? await searchViaJarFallback(site: site, keyword: trimmed, page: page)
+                   let fallbackResults = try? await searchViaJarFallback(site: site, keyword: trimmed, page: page),
+                   !fallbackResults.isEmpty
                 {
                     return (fallbackResults, true)
                 }
@@ -4062,9 +5033,15 @@ public final class CmsClient: @unchecked Sendable {
             )
         }
 
-        var urlStr = episode.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawEpisodeUrl = episode.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wasMmpawPlayUri = rawEpisodeUrl.hasPrefix("mmpaw://play?")
+        var urlStr = rawEpisodeUrl
         var effectiveFlag = lineName
-        if urlStr.hasPrefix("mmjs://play?") || urlStr.hasPrefix("mmpy://play?") || urlStr.hasPrefix("mmt4://play?") || urlStr.hasPrefix("mmgw://play?"),
+        if urlStr.hasPrefix("mmjs://play?")
+            || urlStr.hasPrefix("mmpy://play?")
+            || urlStr.hasPrefix("mmt4://play?")
+            || urlStr.hasPrefix("mmgw://play?")
+            || urlStr.hasPrefix("mmpaw://play?"),
            let comps = URLComponents(string: urlStr),
            let items = comps.queryItems
         {
@@ -4080,19 +5057,56 @@ public final class CmsClient: @unchecked Sendable {
         var mergedHeaders = LiveCatalogParser.mergeHeaders([Self.effectiveHeaders(for: site), episode.headers])
         var forceParseOrSniff = false
         var spiderSubtitles: [String] = []
+        var spiderExternalSubtitles: [ExternalSubtitleTrack] = []
         var spiderContainerHint = ""
 
         func absorbSpiderSubs(_ subs: [[String: String]]) {
             for sub in subs {
-                guard let rawSubUrl = sub["url"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !rawSubUrl.isEmpty,
-                      !spiderSubtitles.contains(rawSubUrl)
+                guard let rawSubUrl = (sub["url"] ?? sub["src"] ?? sub["link"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !rawSubUrl.isEmpty
                 else { continue }
-                spiderSubtitles.append(rawSubUrl)
+                if !spiderSubtitles.contains(rawSubUrl) {
+                    spiderSubtitles.append(rawSubUrl)
+                }
+                if !spiderExternalSubtitles.contains(where: { $0.url == rawSubUrl }) {
+                    let rawTitle = (sub["name"] ?? sub["title"] ?? sub["label"] ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rawLang = (sub["lang"] ?? sub["language"] ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rawFormat = (sub["format"] ?? sub["type"] ?? sub["ext"] ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanPath = rawSubUrl.components(separatedBy: "?").first ?? rawSubUrl
+                    let inferredFormat = rawFormat.isEmpty
+                        ? (cleanPath as NSString).pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        : rawFormat.lowercased()
+                    let effectiveTitle: String = {
+                        if !rawTitle.isEmpty { return rawTitle }
+                        if !rawLang.isEmpty { return rawLang }
+                        let lastName = (cleanPath as NSString).lastPathComponent.removingPercentEncoding
+                            ?? (cleanPath as NSString).lastPathComponent
+                        if !lastName.isEmpty && lastName != "/" && !lastName.contains("://") {
+                            return lastName
+                        }
+                        return "外挂字幕 \(spiderExternalSubtitles.count + 1)"
+                    }()
+                    let rawDef = (sub["default"] ?? sub["isDefault"] ?? "").lowercased()
+                    let isDefault = (rawDef == "1" || rawDef == "true" || rawDef == "yes")
+                        || spiderExternalSubtitles.isEmpty
+                    spiderExternalSubtitles.append(
+                        ExternalSubtitleTrack(
+                            title: effectiveTitle,
+                            language: rawLang,
+                            format: inferredFormat,
+                            url: rawSubUrl,
+                            headers: mergedHeaders,
+                            isDefault: isDefault
+                        )
+                    )
+                }
             }
         }
 
-        // Fast-path: Marco-native netdisk URIs (mmwogg://, mmcloud://, mmquark://, mmshare://, etc.)
+        // Fast-path: Marco-native netdisk URIs (mmwogg://, mmcloud://, mmquark://, mmali://, mmuc://, mmbaidu://, mmshare://, etc.)
         // must bypass third-party spider /play hosts and resolve directly via native netdisk clients.
         if Self.isMarcoNativeNetdiskUri(urlStr) {
             return try await resolveViaNativeNetdisk(
@@ -4101,6 +5115,7 @@ public final class CmsClient: @unchecked Sendable {
                 episode: episode,
                 extraHeaders: mergedHeaders,
                 extraSubtitles: spiderSubtitles,
+                extraExternalSubtitles: spiderExternalSubtitles,
                 extraContainerHint: spiderContainerHint,
                 storage: storage,
                 headerProxy: headerProxy,
@@ -4125,69 +5140,173 @@ public final class CmsClient: @unchecked Sendable {
             urlStr = bridgeResolved.url
             mergedHeaders = LiveCatalogParser.mergeHeaders([mergedHeaders, bridgeResolved.headers])
         } else if site.isCatPaw {
+            let siteBundleHash = Self.catpawSiteBundleHash(site)
+            let healFetcher = catpawFallbackBundleFetcher(isPrivate: site.isEffectivelyPrivate, storage: storage)
+            let siteSubId = site.subscriptionId.isEmpty ? nil : site.subscriptionId
             do {
-                let raw = try await catpawHost.callEndpoint(
-                    path: "/play",
-                    body: ["site": sitePayloadDict(site), "flag": effectiveFlag, "id": urlStr],
-                    storage: storage
-                )
-                var returnedUrl: String?
-                if let data = raw.data(using: .utf8),
-                   let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-                {
-                    returnedUrl = Self.extractPlayUrl(from: obj)
-                    if Self.indicatesParseOrJx(obj) {
-                        forceParseOrSniff = true
-                    }
-                    let extra = Self.extractHeaderMap(from: obj)
-                    if !extra.isEmpty {
-                        mergedHeaders = LiveCatalogParser.mergeHeaders([mergedHeaders, extra])
-                    }
-                    if let rawSubs = obj["subs"] as? [[String: Any]] {
-                        let normalizedSubs = rawSubs.map { entry -> [String: String] in
-                            var out: [String: String] = [:]
-                            for (k, v) in entry where !(v is NSNull) {
-                                out[k] = String(describing: v).trimmingCharacters(in: .whitespacesAndNewlines)
-                            }
-                            return out
-                        }
-                        absorbSpiderSubs(normalizedSubs)
-                    }
-                    if let fmt = (obj["format"] ?? obj["mime"] ?? obj["type"]) as? String {
-                        let cleanFmt = fmt.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !cleanFmt.isEmpty { spiderContainerHint = cleanFmt }
-                    }
-                } else {
-                    let trimmedRaw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if trimmedRaw.lowercased().hasPrefix("http://") || trimmedRaw.lowercased().hasPrefix("https://") {
-                        returnedUrl = trimmedRaw
-                    }
-                }
-                let needsNetdiskFallback = returnedUrl.map {
-                    Self.isEmptyOrPlaceholderPlayUrl($0) || NetdiskShareResolver.isSharePageOrCustomScheme($0)
-                } ?? true
-                if needsNetdiskFallback,
-                   let fallbackTarget = Self.resolveNetdiskFallbackTarget(
-                       returnedUrl: returnedUrl,
-                       originalUrl: originalUrlStr,
-                       episodeUrl: episode.url,
-                       lineName: lineName
+                if (!wasMmpawPlayUri || lowerUrlStr.hasPrefix("catpaw://")),
+                   let directProxy = try await catpawHost.resolveLocalProxyUrl(
+                       urlStr,
+                       defaultBundleHash: siteBundleHash,
+                       storage: storage,
+                       subscriptionId: siteSubId,
+                       bundleFetcher: healFetcher
                    )
                 {
-                    return try await resolveViaNativeNetdisk(
-                        rawUrl: fallbackTarget,
-                        lineName: lineName,
-                        episode: episode,
-                        extraHeaders: mergedHeaders,
-                        extraSubtitles: spiderSubtitles,
-                        extraContainerHint: spiderContainerHint,
-                        storage: storage,
-                        headerProxy: headerProxy,
-                        rangeProxy: rangeProxy
-                    )
-                }
-                if let resolved = returnedUrl, !resolved.isEmpty {
-                    urlStr = resolved
+                    urlStr = directProxy
+                } else {
+                    let isHttpT4 = Self.isCatPawHttpT4Api(site.api)
+                    let isAlreadyDirectHttp = isHttpT4
+                        && !wasMmpawPlayUri
+                        && (lowerUrlStr.hasPrefix("http://")
+                            || lowerUrlStr.hasPrefix("https://")
+                            || lowerUrlStr.hasPrefix("rtmp://")
+                            || lowerUrlStr.hasPrefix("rtsp://"))
+                        && episode.isDirectPlayable
+                        && !Self.isOfficialVideoPageOrHtmlWrapper(urlStr)
+                        && !NetdiskShareResolver.isSharePageOrCustomScheme(urlStr)
+                        && CloudShareUrlNormalizer.extendedCloudProviderForUrl(urlStr) == nil
+
+                    if !isAlreadyDirectHttp {
+                        let rawResponse: String
+                        if isHttpT4 {
+                            var playParams: [(String, String)] = [
+                                ("play", urlStr),
+                                ("flag", effectiveFlag),
+                            ]
+                            let rawExt = site.ext.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !rawExt.isEmpty && !Self.catpawApiAlreadyHasQueryParam(site.api, name: "ext") {
+                                playParams.append(("ext", rawExt))
+                            }
+                            let playPath = Self.appendCatPawQuery(site.api, params: playParams)
+                            rawResponse = try await catpawHost.callEndpoint(
+                                path: playPath,
+                                body: [:],
+                                storage: storage,
+                                subscriptionId: site.subscriptionId,
+                                isPrivate: site.isEffectivelyPrivate,
+                                bundleFetcher: healFetcher
+                            )
+                        } else {
+                            rawResponse = try await catpawHost.callEndpoint(
+                                path: "/play",
+                                body: ["site": sitePayloadDict(site), "flag": effectiveFlag, "id": urlStr],
+                                storage: storage,
+                                subscriptionId: site.subscriptionId,
+                                isPrivate: site.isEffectivelyPrivate,
+                                bundleFetcher: healFetcher
+                            )
+                        }
+                        let raw = CatpawSourceHost.rewriteLoopbackToDurableCatpaw(
+                            rawResponse,
+                            fallbackHash: siteBundleHash
+                        )
+
+                        var returnedUrl: String?
+                        if let data = raw.data(using: .utf8),
+                           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                        {
+                            returnedUrl = Self.extractPlayUrl(from: obj)
+                            if Self.indicatesParseOrJx(obj) {
+                                forceParseOrSniff = true
+                            }
+                            let extra = Self.extractHeaderMap(from: obj)
+                            if !extra.isEmpty {
+                                mergedHeaders = LiveCatalogParser.mergeHeaders([mergedHeaders, extra])
+                            }
+                            if let rawSubs = obj["subs"] as? [[String: Any]] {
+                                let normalizedSubs = rawSubs.map { entry -> [String: String] in
+                                    var out: [String: String] = [:]
+                                    for (k, v) in entry where !(v is NSNull) {
+                                        out[k] = String(describing: v).trimmingCharacters(in: .whitespacesAndNewlines)
+                                    }
+                                    return out
+                                }
+                                absorbSpiderSubs(normalizedSubs)
+                            }
+                            if let fmt = (obj["format"] ?? obj["mime"] ?? obj["type"]) as? String {
+                                let cleanFmt = fmt.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !cleanFmt.isEmpty { spiderContainerHint = cleanFmt }
+                            }
+                        } else {
+                            let trimmedRaw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let lowerRaw = trimmedRaw.lowercased()
+                            if lowerRaw.hasPrefix("http://")
+                                || lowerRaw.hasPrefix("https://")
+                                || lowerRaw.hasPrefix("catpaw://")
+                                || trimmedRaw.hasPrefix("/")
+                                || Self.isMarcoNativeNetdiskUri(trimmedRaw)
+                            {
+                                returnedUrl = trimmedRaw
+                            }
+                        }
+
+                        if let candidate = returnedUrl, !candidate.isEmpty,
+                           let activeProxy = try await catpawHost.resolveLocalProxyUrl(
+                               candidate,
+                               defaultBundleHash: siteBundleHash,
+                               storage: storage,
+                               subscriptionId: siteSubId,
+                               bundleFetcher: healFetcher
+                           )
+                        {
+                            returnedUrl = activeProxy
+                        }
+
+                        if let candidate = returnedUrl, Self.isMarcoNativeNetdiskUri(candidate) {
+                            return try await resolveViaNativeNetdisk(
+                                rawUrl: candidate,
+                                lineName: lineName,
+                                episode: episode,
+                                extraHeaders: mergedHeaders,
+                                extraSubtitles: spiderSubtitles,
+                                extraExternalSubtitles: spiderExternalSubtitles,
+                                extraContainerHint: spiderContainerHint,
+                                storage: storage,
+                                headerProxy: headerProxy,
+                                rangeProxy: rangeProxy
+                            )
+                        }
+
+                        let needsNetdiskFallback = returnedUrl.map {
+                            Self.isEmptyOrPlaceholderPlayUrl($0)
+                                || NetdiskShareResolver.isSharePageOrCustomScheme($0)
+                                || CloudShareUrlNormalizer.extendedCloudProviderForUrl($0) != nil
+                        } ?? true
+                        if needsNetdiskFallback {
+                            let fallbackTarget: String? = {
+                                if let candidate = returnedUrl,
+                                   !Self.isEmptyOrPlaceholderPlayUrl(candidate),
+                                   CloudShareUrlNormalizer.extendedCloudProviderForUrl(candidate) != nil
+                                {
+                                    return candidate
+                                }
+                                return Self.resolveNetdiskFallbackTarget(
+                                    returnedUrl: returnedUrl,
+                                    originalUrl: originalUrlStr,
+                                    episodeUrl: episode.url,
+                                    lineName: lineName
+                                )
+                            }()
+                            if let fallbackTarget {
+                                return try await resolveViaNativeNetdisk(
+                                    rawUrl: fallbackTarget,
+                                    lineName: lineName,
+                                    episode: episode,
+                                    extraHeaders: mergedHeaders,
+                                    extraSubtitles: spiderSubtitles,
+                                extraExternalSubtitles: spiderExternalSubtitles,
+                                    extraContainerHint: spiderContainerHint,
+                                    storage: storage,
+                                    headerProxy: headerProxy,
+                                    rangeProxy: rangeProxy
+                                )
+                            }
+                        }
+                        if let resolved = returnedUrl, !resolved.isEmpty {
+                            urlStr = resolved
+                        }
+                    }
                 }
             } catch {
                 if error is CancellationError { throw error }
@@ -4203,6 +5322,7 @@ public final class CmsClient: @unchecked Sendable {
                         episode: episode,
                         extraHeaders: mergedHeaders,
                         extraSubtitles: spiderSubtitles,
+                                extraExternalSubtitles: spiderExternalSubtitles,
                         extraContainerHint: spiderContainerHint,
                         storage: storage,
                         headerProxy: headerProxy,
@@ -4237,6 +5357,7 @@ public final class CmsClient: @unchecked Sendable {
                             episode: episode,
                             extraHeaders: mergedHeaders,
                             extraSubtitles: spiderSubtitles,
+                                extraExternalSubtitles: spiderExternalSubtitles,
                             extraContainerHint: spiderContainerHint,
                             storage: storage,
                             headerProxy: headerProxy,
@@ -4259,6 +5380,7 @@ public final class CmsClient: @unchecked Sendable {
                         episode: episode,
                         extraHeaders: mergedHeaders,
                         extraSubtitles: spiderSubtitles,
+                                extraExternalSubtitles: spiderExternalSubtitles,
                         extraContainerHint: spiderContainerHint,
                         storage: storage,
                         headerProxy: headerProxy,
@@ -4291,6 +5413,7 @@ public final class CmsClient: @unchecked Sendable {
                             episode: episode,
                             extraHeaders: mergedHeaders,
                             extraSubtitles: spiderSubtitles,
+                                extraExternalSubtitles: spiderExternalSubtitles,
                             extraContainerHint: spiderContainerHint,
                             storage: storage,
                             headerProxy: headerProxy,
@@ -4313,6 +5436,7 @@ public final class CmsClient: @unchecked Sendable {
                         episode: episode,
                         extraHeaders: mergedHeaders,
                         extraSubtitles: spiderSubtitles,
+                                extraExternalSubtitles: spiderExternalSubtitles,
                         extraContainerHint: spiderContainerHint,
                         storage: storage,
                         headerProxy: headerProxy,
@@ -4347,6 +5471,7 @@ public final class CmsClient: @unchecked Sendable {
                             episode: episode,
                             extraHeaders: mergedHeaders,
                             extraSubtitles: spiderSubtitles,
+                                extraExternalSubtitles: spiderExternalSubtitles,
                             extraContainerHint: spiderContainerHint,
                             storage: storage,
                             headerProxy: headerProxy,
@@ -4374,6 +5499,7 @@ public final class CmsClient: @unchecked Sendable {
                         episode: episode,
                         extraHeaders: mergedHeaders,
                         extraSubtitles: spiderSubtitles,
+                                extraExternalSubtitles: spiderExternalSubtitles,
                         extraContainerHint: spiderContainerHint,
                         storage: storage,
                         headerProxy: headerProxy,
@@ -4449,6 +5575,7 @@ public final class CmsClient: @unchecked Sendable {
                             episode: episode,
                             extraHeaders: mergedHeaders,
                             extraSubtitles: spiderSubtitles,
+                                extraExternalSubtitles: spiderExternalSubtitles,
                             extraContainerHint: spiderContainerHint,
                             storage: storage,
                             headerProxy: headerProxy,
@@ -4472,6 +5599,7 @@ public final class CmsClient: @unchecked Sendable {
                             episode: episode,
                             extraHeaders: mergedHeaders,
                             extraSubtitles: spiderSubtitles,
+                                extraExternalSubtitles: spiderExternalSubtitles,
                             extraContainerHint: spiderContainerHint,
                             storage: storage,
                             headerProxy: headerProxy,
@@ -4488,6 +5616,21 @@ public final class CmsClient: @unchecked Sendable {
             }
         }
 
+        // Universally rewrite any `catpaw://`, relative CatPaw proxy path, or stale loopback URL
+        // into an active loopback URL regardless of which spider branch produced it.
+        let universalSiteBundleHash = Self.catpawSiteBundleHash(site)
+        let universalHealFetcher = catpawFallbackBundleFetcher(isPrivate: site.isEffectivelyPrivate, storage: storage)
+        let universalSubId = site.subscriptionId.isEmpty ? nil : site.subscriptionId
+        if let activeCatpawProxy = try await catpawHost.resolveLocalProxyUrl(
+            urlStr,
+            defaultBundleHash: universalSiteBundleHash,
+            storage: storage,
+            subscriptionId: universalSubId,
+            bundleFetcher: universalHealFetcher
+        ) {
+            urlStr = activeCatpawProxy
+        }
+
         if !Self.isLoopbackHttpUrl(urlStr),
            !Self.isEmptyOrPlaceholderPlayUrl(urlStr),
            NetdiskShareResolver.detectDriveKey(for: urlStr, lineName: lineName) != nil
@@ -4498,6 +5641,7 @@ public final class CmsClient: @unchecked Sendable {
                 episode: episode,
                 extraHeaders: mergedHeaders,
                 extraSubtitles: spiderSubtitles,
+                                extraExternalSubtitles: spiderExternalSubtitles,
                 extraContainerHint: spiderContainerHint,
                 storage: storage,
                 headerProxy: headerProxy,
@@ -4506,8 +5650,13 @@ public final class CmsClient: @unchecked Sendable {
         }
 
         let isIsoTarget = BlurayIsoLease.isIsoTarget(urlStr) || BlurayIsoLease.isIsoTarget(episode.name)
-        let needsParseOrSniff = !isIsoTarget && (forceParseOrSniff || !CmsEpisode(name: episode.name, url: urlStr).isDirectPlayable)
+        let needsParseOrSniff = !isIsoTarget && (
+            forceParseOrSniff
+                || !CmsEpisode(name: episode.name, url: urlStr).isDirectPlayable
+                || Self.isOfficialVideoPageOrHtmlWrapper(urlStr)
+        )
         let cfg = storage?.mergedConfig()
+        var didResolveViaWebSniffer = false
 
         if needsParseOrSniff {
             let effectiveParses = parses.isEmpty ? (cfg?.parses ?? []) : parses
@@ -4536,7 +5685,10 @@ public final class CmsClient: @unchecked Sendable {
                 } else if let fallback = raceOutcome.fallback {
                     urlStr = fallback.url
                     mergedHeaders = LiveCatalogParser.mergeHeaders([mergedHeaders, fallback.headers])
-                    if !fallback.needsSniff && CmsEpisode(name: episode.name, url: urlStr).isDirectPlayable {
+                    if !fallback.needsSniff
+                        && CmsEpisode(name: episode.name, url: urlStr).isDirectPlayable
+                        && !Self.isOfficialVideoPageOrHtmlWrapper(urlStr)
+                    {
                         resolvedDirect = true
                     }
                 }
@@ -4557,7 +5709,7 @@ public final class CmsClient: @unchecked Sendable {
                 }
             }
 
-            // Stage 3: Wired headless web sniffer callback
+            // Stage 3: Wired headless web sniffer callback (flag-prioritized web parses)
             if !resolvedDirect, let sniffer = currentWebSniffer() {
                 var sniffTargets: [(url: String, headers: [String: String])] = []
                 var seenTargets = Set<String>()
@@ -4570,17 +5722,26 @@ public final class CmsClient: @unchecked Sendable {
                     sniffTargets.append((clean, targetHeaders))
                 }
 
+                let prioritizedWebParses = Self.prioritizeWebParseCandidates(
+                    parses: effectiveParses,
+                    lineName: lineName,
+                    effectiveFlag: effectiveFlag
+                )
+                let preferWebParsesFirst = Self.isOfficialVideoPageOrHtmlWrapper(urlStr)
+
                 if !site.playUrl.isEmpty {
                     let wrapped = Self.buildParseTargetUrl(parseBase: site.playUrl, rawEpisodeUrl: urlStr)
                     appendSniffTarget(wrapped, LiveCatalogParser.mergeHeaders([mergedHeaders, site.headers]))
                 }
-                appendSniffTarget(urlStr, mergedHeaders)
-                var addedWebParses = 0
-                for p in effectiveParses where p.type == 0 || p.type == 2 || p.type == 3 {
-                    let wrapped = Self.buildParseTargetUrl(parseBase: p.url, rawEpisodeUrl: urlStr)
-                    appendSniffTarget(wrapped, LiveCatalogParser.mergeHeaders([mergedHeaders, p.headers]))
-                    addedWebParses += 1
-                    if addedWebParses >= 2 { break }
+                if !preferWebParsesFirst {
+                    appendSniffTarget(urlStr, mergedHeaders)
+                }
+                for webParse in prioritizedWebParses.prefix(3) {
+                    let wrapped = Self.buildParseTargetUrl(parseBase: webParse.url, rawEpisodeUrl: urlStr)
+                    appendSniffTarget(wrapped, LiveCatalogParser.mergeHeaders([mergedHeaders, webParse.headers]))
+                }
+                if preferWebParsesFirst {
+                    appendSniffTarget(urlStr, mergedHeaders)
                 }
 
                 for target in sniffTargets {
@@ -4589,6 +5750,7 @@ public final class CmsClient: @unchecked Sendable {
                         if !cleanSniffed.isEmpty {
                             urlStr = cleanSniffed
                             mergedHeaders = LiveCatalogParser.mergeHeaders([mergedHeaders, sniffed.headers])
+                            didResolveViaWebSniffer = true
                             break
                         }
                     }
@@ -4596,12 +5758,49 @@ public final class CmsClient: @unchecked Sendable {
             }
         }
 
-        var combinedSubtitles = episode.subtitleUrls
-        var seenSubs = Set(combinedSubtitles)
-        for sub in spiderSubtitles where seenSubs.insert(sub).inserted {
-            combinedSubtitles.append(sub)
+        var combinedSubtitles: [String] = []
+        var seenSubs = Set<String>()
+        for rawSub in episode.subtitleUrls + spiderSubtitles {
+            var resolvedSub = rawSub.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !resolvedSub.isEmpty else { continue }
+            if let activeSubProxy = try? await catpawHost.resolveLocalProxyUrl(
+                resolvedSub,
+                defaultBundleHash: universalSiteBundleHash,
+                storage: storage,
+                subscriptionId: universalSubId,
+                bundleFetcher: universalHealFetcher
+            ) {
+                resolvedSub = activeSubProxy
+            }
+            if seenSubs.insert(resolvedSub).inserted {
+                combinedSubtitles.append(resolvedSub)
+            }
+        }
+
+        var combinedExternalSubtitles: [ExternalSubtitleTrack] = []
+        var seenExtSubUrls = Set<String>()
+        for var extTrack in episode.externalSubtitles + spiderExternalSubtitles {
+            var resolvedSub = extTrack.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !resolvedSub.isEmpty else { continue }
+            if let activeSubProxy = try? await catpawHost.resolveLocalProxyUrl(
+                resolvedSub,
+                defaultBundleHash: universalSiteBundleHash,
+                storage: storage,
+                subscriptionId: universalSubId,
+                bundleFetcher: universalHealFetcher
+            ) {
+                resolvedSub = activeSubProxy
+            }
+            extTrack.url = resolvedSub
+            if seenExtSubUrls.insert(resolvedSub).inserted {
+                combinedExternalSubtitles.append(extTrack)
+            }
+            if seenSubs.insert(resolvedSub).inserted {
+                combinedSubtitles.append(resolvedSub)
+            }
         }
         let finalContainerHint = !spiderContainerHint.isEmpty ? spiderContainerHint : episode.containerHint
+        let finalFileNameHint = episode.originalFileName.isEmpty ? episode.name : episode.originalFileName
 
         return try await finalizePlayableUrl(
             urlStr: urlStr,
@@ -4614,10 +5813,86 @@ public final class CmsClient: @unchecked Sendable {
             allowInvalidCert: false,
             preloadedAdHosts: cfg?.ads,
             subtitleUrls: combinedSubtitles,
-            externalSubtitles: episode.externalSubtitles,
+            externalSubtitles: combinedExternalSubtitles,
             containerHint: finalContainerHint,
-            audioCodecHint: episode.audioCodecHint
+            audioCodecHint: episode.audioCodecHint,
+            forceProxyWhenHeadersPresent: didResolveViaWebSniffer,
+            fileNameHint: finalFileNameHint,
+            defaultCatpawBundleHash: universalSiteBundleHash,
+            subscriptionId: universalSubId,
+            catpawBundleFetcher: universalHealFetcher
         )
+    }
+
+    /// Resolves a single companion/external subtitle track into a directly fetchable URL
+    /// (preserving `file://` / `/...` / `http(s)://`, rewriting `catpaw://` and relative CatPaw proxy paths,
+    /// and resolving netdisk custom schemes via `NetdiskShareResolver.resolveSubtitleTrack`).
+    public func resolveExternalSubtitleTrack(
+        _ track: ExternalSubtitleTrack,
+        storage: IOSStorageManager? = nil,
+        netdiskResolver: NetdiskShareResolver? = nil
+    ) async -> ExternalSubtitleTrack? {
+        let rawUrl = track.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawUrl.isEmpty else { return nil }
+        let lower = rawUrl.lowercased()
+
+        if lower.hasPrefix("file://") {
+            var copy = track
+            copy.url = rawUrl
+            return copy
+        }
+
+        if let rewritten = try? await catpawHost.resolveLocalProxyUrl(
+            rawUrl,
+            defaultBundleHash: nil,
+            storage: storage
+        ), !rewritten.isEmpty {
+            var copy = track
+            copy.url = rewritten
+            return copy
+        }
+
+        if rawUrl.hasPrefix("/") {
+            var copy = track
+            copy.url = rawUrl
+            return copy
+        }
+
+        if Self.isMarcoNativeNetdiskUri(rawUrl)
+            || NetdiskShareResolver.isSharePageOrCustomScheme(rawUrl)
+        {
+            let activeResolver = netdiskResolver ?? self.netdiskResolver
+            guard var resolved = try? await activeResolver.resolveSubtitleTrack(
+                rawUrl: rawUrl,
+                titleHint: track.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : track.title,
+                storage: storage
+            ) else {
+                return nil
+            }
+            if resolved.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                resolved.title = track.title
+            }
+            if resolved.language.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                resolved.language = track.language
+            }
+            if resolved.format.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                resolved.format = track.format
+            }
+            if !track.headers.isEmpty {
+                resolved.headers = LiveCatalogParser.mergeHeaders([track.headers, resolved.headers])
+            }
+            resolved.isDefault = resolved.isDefault || track.isDefault
+            resolved.allowInvalidCert = resolved.allowInvalidCert || track.allowInvalidCert
+            return resolved
+        }
+
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            var copy = track
+            copy.url = rawUrl
+            return copy
+        }
+
+        return nil
     }
 
     private func resolveViaNativeNetdisk(
@@ -4626,6 +5901,7 @@ public final class CmsClient: @unchecked Sendable {
         episode: CmsEpisode,
         extraHeaders: [String: String],
         extraSubtitles: [String] = [],
+        extraExternalSubtitles: [ExternalSubtitleTrack] = [],
         extraContainerHint: String = "",
         storage: IOSStorageManager?,
         headerProxy: LocalHeaderProxyServer?,
@@ -4663,9 +5939,14 @@ public final class CmsClient: @unchecked Sendable {
             mergedSubUrls.append(sub)
         }
         resolvedNetdisk.subtitleUrls = mergedSubUrls
-        if resolvedNetdisk.externalSubtitles.isEmpty && !episode.externalSubtitles.isEmpty {
-            resolvedNetdisk.externalSubtitles = episode.externalSubtitles
+        var mergedExtSubs = resolvedNetdisk.externalSubtitles
+        var seenExtUrls = Set(mergedExtSubs.map { $0.url.trimmingCharacters(in: .whitespacesAndNewlines) })
+        for extTrack in episode.externalSubtitles + extraExternalSubtitles {
+            let trimmed = extTrack.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seenExtUrls.insert(trimmed).inserted else { continue }
+            mergedExtSubs.append(extTrack)
         }
+        resolvedNetdisk.externalSubtitles = mergedExtSubs
         if resolvedNetdisk.containerHint.isEmpty && !effectiveContainerHint.isEmpty {
             resolvedNetdisk.containerHint = effectiveContainerHint
         }
@@ -4705,6 +5986,9 @@ public final class CmsClient: @unchecked Sendable {
         if lower.hasPrefix("mmwogg://")
             || lower.hasPrefix("mmcloud://")
             || lower.hasPrefix("mmquark://")
+            || lower.hasPrefix("mmali://")
+            || lower.hasPrefix("mmuc://")
+            || lower.hasPrefix("mmbaidu://")
             || lower.hasPrefix("mmshare://")
             || lower.hasPrefix("mm115://")
             || lower.hasPrefix("mmxunlei://")
@@ -4778,6 +6062,9 @@ public final class CmsClient: @unchecked Sendable {
             let clean = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !isEmptyOrPlaceholderPlayUrl(clean), !isLoopbackHttpUrl(clean) else {
                 return false
+            }
+            if isMarcoNativeNetdiskUri(clean) {
+                return true
             }
             if NetdiskShareResolver.isSharePageOrCustomScheme(clean) {
                 return NetdiskShareResolver.detectDriveKey(for: clean, lineName: lineName) != nil
@@ -4938,9 +6225,66 @@ public final class CmsClient: @unchecked Sendable {
         externalSubtitles: [ExternalSubtitleTrack] = [],
         containerHint: String = "",
         audioCodecHint: String = "",
-        embyPlaybackSession: EmbyPlaybackSessionMetadata? = nil
+        embyPlaybackSession: EmbyPlaybackSessionMetadata? = nil,
+        forceProxyWhenHeadersPresent: Bool = false,
+        fileNameHint: String? = nil,
+        defaultCatpawBundleHash: String? = nil,
+        subscriptionId: String? = nil,
+        catpawBundleFetcher: CatpawSourceHost.BundleSourceFetcher? = nil
     ) async throws -> ResolvedPlayback {
-        let trimmed = urlStr.trimmingCharacters(in: .whitespacesAndNewlines)
+        var trimmed = urlStr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let activeCatpawUrl = try await catpawHost.resolveLocalProxyUrl(
+            trimmed,
+            defaultBundleHash: defaultCatpawBundleHash,
+            storage: storage,
+            subscriptionId: subscriptionId,
+            bundleFetcher: catpawBundleFetcher
+        ) {
+            trimmed = activeCatpawUrl
+        }
+
+        var effectiveSubtitles: [String] = []
+        var seenSubSet = Set<String>()
+        for rawSub in subtitleUrls {
+            var cleanSub = rawSub.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanSub.isEmpty else { continue }
+            if let resolvedSub = try? await catpawHost.resolveLocalProxyUrl(
+                cleanSub,
+                defaultBundleHash: defaultCatpawBundleHash,
+                storage: storage,
+                subscriptionId: subscriptionId,
+                bundleFetcher: catpawBundleFetcher
+            ) {
+                cleanSub = resolvedSub
+            }
+            if seenSubSet.insert(cleanSub).inserted {
+                effectiveSubtitles.append(cleanSub)
+            }
+        }
+
+        var effectiveExternalSubtitles: [ExternalSubtitleTrack] = []
+        var seenExtSubUrls = Set<String>()
+        for var extTrack in externalSubtitles {
+            var cleanSub = extTrack.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanSub.isEmpty else { continue }
+            if let resolvedSub = try? await catpawHost.resolveLocalProxyUrl(
+                cleanSub,
+                defaultBundleHash: defaultCatpawBundleHash,
+                storage: storage,
+                subscriptionId: subscriptionId,
+                bundleFetcher: catpawBundleFetcher
+            ) {
+                cleanSub = resolvedSub
+            }
+            extTrack.url = cleanSub
+            if seenExtSubUrls.insert(cleanSub).inserted {
+                effectiveExternalSubtitles.append(extTrack)
+            }
+            if seenSubSet.insert(cleanSub).inserted {
+                effectiveSubtitles.append(cleanSub)
+            }
+        }
+
         let isIso = BlurayIsoLease.isIsoTarget(trimmed) || BlurayIsoLease.isIsoTarget(episodeName)
 
         if trimmed.hasPrefix("/") || trimmed.lowercased().hasPrefix("file://") {
@@ -4957,8 +6301,8 @@ public final class CmsClient: @unchecked Sendable {
                     isProxied: true,
                     kernelLabel: lease.playlistInfo.isDvdVob ? "DVD 原盘 ISO 代理" : "蓝光原盘 ISO 代理",
                     resolutionBadge: "ISO 原盘",
-                    subtitleUrls: subtitleUrls,
-                    externalSubtitles: externalSubtitles,
+                    subtitleUrls: effectiveSubtitles,
+                    externalSubtitles: effectiveExternalSubtitles,
                     containerHint: "iso"
                 )
             }
@@ -4969,8 +6313,8 @@ public final class CmsClient: @unchecked Sendable {
                 isProxied: false,
                 kernelLabel: "本地离线直放",
                 resolutionBadge: NetdiskShareResolver.inferResolutionBadge(from: trimmed, fallbackQuality: "auto"),
-                subtitleUrls: subtitleUrls,
-                externalSubtitles: externalSubtitles,
+                subtitleUrls: effectiveSubtitles,
+                externalSubtitles: effectiveExternalSubtitles,
                 containerHint: containerHint.isEmpty ? localUrl.pathExtension.lowercased() : containerHint,
                 audioCodecHint: audioCodecHint
             )
@@ -4999,8 +6343,8 @@ public final class CmsClient: @unchecked Sendable {
                 kernelLabel: lease.playlistInfo.isDvdVob ? "DVD 原盘 ISO 代理" : "蓝光原盘 ISO 代理",
                 resolutionBadge: "ISO 原盘",
                 allowInvalidCert: allowInvalidCert,
-                subtitleUrls: subtitleUrls,
-                externalSubtitles: externalSubtitles,
+                subtitleUrls: effectiveSubtitles,
+                externalSubtitles: effectiveExternalSubtitles,
                 containerHint: "iso",
                 audioCodecHint: audioCodecHint,
                 embyPlaybackSession: embyPlaybackSession
@@ -5008,21 +6352,34 @@ public final class CmsClient: @unchecked Sendable {
         }
 
         let prefs = storage?.preferences() ?? PlaybackPreferences()
+        let hasNonEmptyHeaders = headers.contains { key, value in
+            !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
         let needsProxy = Self.shouldRouteThroughHeaderProxy(
             url: finalUrl,
             headers: headers,
             stripHlsAds: prefs.hlsAdStripEnabled,
             isLive: false,
             allowInvalidCert: allowInvalidCert
-        )
+        ) || (forceProxyWhenHeadersPresent && hasNonEmptyHeaders)
         if needsProxy, let proxy = headerProxy, (scheme == "http" || scheme == "https") {
+            let effectiveFileNameHint: String? = {
+                if let h = fileNameHint?.trimmingCharacters(in: .whitespacesAndNewlines), !h.isEmpty {
+                    return h
+                }
+                let ep = episodeName.trimmingCharacters(in: .whitespacesAndNewlines)
+                return ep.isEmpty ? nil : ep
+            }()
             let (sessionId, proxiedUrl) = try await proxy.registerStreamWithId(
                 url: finalUrl,
                 headers: headers,
                 isLive: false,
                 stripHlsAds: prefs.hlsAdStripEnabled,
                 adHosts: preloadedAdHosts ?? (storage?.mergedConfig().ads ?? []),
-                allowInvalidCert: allowInvalidCert
+                allowInvalidCert: allowInvalidCert,
+                contentTypeHint: containerHint.isEmpty ? nil : containerHint,
+                fileNameHint: effectiveFileNameHint
             )
             return ResolvedPlayback(
                 originalUrl: finalUrl.absoluteString,
@@ -5033,8 +6390,8 @@ public final class CmsClient: @unchecked Sendable {
                 resolutionBadge: NetdiskShareResolver.inferResolutionBadge(from: finalUrl.absoluteString, fallbackQuality: "auto"),
                 headerProxySessionId: sessionId,
                 allowInvalidCert: allowInvalidCert,
-                subtitleUrls: subtitleUrls,
-                externalSubtitles: externalSubtitles,
+                subtitleUrls: effectiveSubtitles,
+                externalSubtitles: effectiveExternalSubtitles,
                 containerHint: containerHint.isEmpty ? finalUrl.pathExtension.lowercased() : containerHint,
                 audioCodecHint: audioCodecHint,
                 embyPlaybackSession: embyPlaybackSession
@@ -5049,8 +6406,8 @@ public final class CmsClient: @unchecked Sendable {
             kernelLabel: "AVPlayer 硬解",
             resolutionBadge: NetdiskShareResolver.inferResolutionBadge(from: finalUrl.absoluteString, fallbackQuality: "auto"),
             allowInvalidCert: allowInvalidCert,
-            subtitleUrls: subtitleUrls,
-            externalSubtitles: externalSubtitles,
+            subtitleUrls: effectiveSubtitles,
+            externalSubtitles: effectiveExternalSubtitles,
             containerHint: containerHint.isEmpty ? finalUrl.pathExtension.lowercased() : containerHint,
             audioCodecHint: audioCodecHint,
             embyPlaybackSession: embyPlaybackSession
@@ -5144,7 +6501,7 @@ public final class CmsClient: @unchecked Sendable {
     }
 
     private enum CachedJarFallbackRoute: Sendable {
-        case route(JarFallbackRoute)
+        case route(JarFallbackRoute, CmsSite)
         case none
     }
 
@@ -5158,13 +6515,15 @@ public final class CmsClient: @unchecked Sendable {
         return ruleKeys.contains { obj[$0] != nil }
     }
 
-    private func resolveJarFallbackRoute(for site: CmsSite) async -> JarFallbackRoute? {
+    private func resolveJarFallbackRoute(
+        for site: CmsSite
+    ) async -> (route: JarFallbackRoute, effectiveSite: CmsSite)? {
         jarFallbackLock.lock()
         let cached = jarFallbackRouteBySite[site.key]
         jarFallbackLock.unlock()
         if let cached = cached {
             switch cached {
-            case .route(let route): return route
+            case .route(let route, let effectiveSite): return (route, effectiveSite)
             case .none: return nil
             }
         }
@@ -5179,7 +6538,8 @@ public final class CmsClient: @unchecked Sendable {
             return nil
         }
 
-        let decodedExt = JarDexAnalyzer.decodeGuardExtension(site.ext, jarData: fetched.data)
+        let rawToDecode = (site.rawExtension?.isEmpty == false ? site.rawExtension! : site.ext)
+        let decodedExt = JarDexAnalyzer.decodeGuardExtension(rawToDecode, jarData: fetched.data)
         var effectiveSite = site
         if !decodedExt.isEmpty && decodedExt != site.ext {
             effectiveSite.ext = decodedExt
@@ -5284,9 +6644,9 @@ public final class CmsClient: @unchecked Sendable {
         if jarFallbackRouteBySite.count >= 128, let oldest = jarFallbackRouteBySite.keys.first {
             jarFallbackRouteBySite.removeValue(forKey: oldest)
         }
-        jarFallbackRouteBySite[site.key] = route.map { .route($0) } ?? .none
+        jarFallbackRouteBySite[site.key] = route.map { .route($0, effectiveSite) } ?? .none
         jarFallbackLock.unlock()
-        return route
+        return route.map { ($0, effectiveSite) }
     }
 
     private func parseRuleDict(_ ruleText: String) -> [String: Any]? {
@@ -5297,24 +6657,30 @@ public final class CmsClient: @unchecked Sendable {
     }
 
     private func fetchHomeViaJarFallback(site: CmsSite) async throws -> SiteHomePayload? {
-        guard let route = await resolveJarFallbackRoute(for: site) else { return nil }
-        switch route {
+        guard let resolved = await resolveJarFallbackRoute(for: site) else { return nil }
+        let effectiveSite = resolved.effectiveSite
+        let payload: SiteHomePayload?
+        switch resolved.route {
         case .ruleAsset(let ruleText):
             guard let rule = parseRuleDict(ruleText) else { return nil }
-            return try await CspRuleEngines.homeContent(
-                site: site,
+            payload = try await CspRuleEngines.homeContent(
+                site: effectiveSite,
                 preloadedRule: rule,
-                fetchText: makeTextFetcher(isPrivate: site.isEffectivelyPrivate)
+                fetchText: makeTextFetcher(isPrivate: effectiveSite.isEffectivelyPrivate)
             )
         case .appGet(let cfg):
-            return try await appGetClient.fetchHome(site: site, overrideConfig: cfg)
+            payload = try await appGetClient.fetchHome(site: effectiveSite, overrideConfig: cfg)
         case .cspApp(let synth):
             let res = try await cspBridge.homeContent(site: synth)
             let listing = CmsListing(page: 1, pageCount: 1, videos: res.videos, filters: res.filters)
-            return SiteHomePayload(categories: res.categories, listing: listing, filters: res.filters)
+            payload = SiteHomePayload(categories: res.categories, listing: listing, filters: res.filters)
         case .html(let origins):
-            return try await htmlFallbackSource.fetchHome(site: site, overrideOrigins: origins)
+            payload = try await htmlFallbackSource.fetchHome(site: effectiveSite, overrideOrigins: origins)
         }
+        guard let result = payload, (!result.categories.isEmpty || !result.listing.videos.isEmpty) else {
+            return nil
+        }
+        return result
     }
 
     private func fetchCategoryViaJarFallback(
@@ -5323,21 +6689,22 @@ public final class CmsClient: @unchecked Sendable {
         page: Int,
         filters: [String: String]
     ) async throws -> CmsListing? {
-        guard let route = await resolveJarFallbackRoute(for: site) else { return nil }
-        switch route {
+        guard let resolved = await resolveJarFallbackRoute(for: site) else { return nil }
+        let effectiveSite = resolved.effectiveSite
+        switch resolved.route {
         case .ruleAsset(let ruleText):
             guard let rule = parseRuleDict(ruleText) else { return nil }
             return try await CspRuleEngines.categoryContent(
-                site: site,
+                site: effectiveSite,
                 preloadedRule: rule,
                 categoryId: categoryId,
                 page: page,
                 filters: filters,
-                fetchText: makeTextFetcher(isPrivate: site.isEffectivelyPrivate)
+                fetchText: makeTextFetcher(isPrivate: effectiveSite.isEffectivelyPrivate)
             )
         case .appGet(let cfg):
             return try await appGetClient.fetchCategory(
-                site: site,
+                site: effectiveSite,
                 categoryId: categoryId,
                 page: page,
                 filters: filters,
@@ -5347,7 +6714,7 @@ public final class CmsClient: @unchecked Sendable {
             return try await cspBridge.categoryContent(site: synth, categoryId: categoryId, page: page, filters: filters)
         case .html(let origins):
             return try await htmlFallbackSource.fetchCategory(
-                site: site,
+                site: effectiveSite,
                 categoryId: categoryId,
                 page: page,
                 filters: filters,
@@ -5357,43 +6724,50 @@ public final class CmsClient: @unchecked Sendable {
     }
 
     private func fetchDetailViaJarFallback(site: CmsSite, video: CmsVideo) async throws -> CmsVideo? {
-        guard let route = await resolveJarFallbackRoute(for: site) else { return nil }
-        switch route {
+        guard let resolved = await resolveJarFallbackRoute(for: site) else { return nil }
+        let effectiveSite = resolved.effectiveSite
+        let detail: CmsVideo?
+        switch resolved.route {
         case .ruleAsset(let ruleText):
             guard let rule = parseRuleDict(ruleText) else { return nil }
-            return try await CspRuleEngines.detailContent(
-                site: site,
+            detail = try await CspRuleEngines.detailContent(
+                site: effectiveSite,
                 preloadedRule: rule,
                 video: video,
-                fetchText: makeTextFetcher(isPrivate: site.isEffectivelyPrivate)
+                fetchText: makeTextFetcher(isPrivate: effectiveSite.isEffectivelyPrivate)
             )
         case .appGet(let cfg):
-            return try await appGetClient.fetchDetail(site: site, video: video, overrideConfig: cfg)
+            detail = try await appGetClient.fetchDetail(site: effectiveSite, video: video, overrideConfig: cfg)
         case .cspApp(let synth):
-            return try await cspBridge.detailContent(site: synth, video: video)
+            detail = try await cspBridge.detailContent(site: synth, video: video)
         case .html(let origins):
-            return try await htmlFallbackSource.fetchDetail(site: site, video: video, overrideOrigins: origins)
+            detail = try await htmlFallbackSource.fetchDetail(site: effectiveSite, video: video, overrideOrigins: origins)
         }
+        guard let result = detail, !result.lines.isEmpty else {
+            return nil
+        }
+        return result
     }
 
     private func searchViaJarFallback(site: CmsSite, keyword: String, page: Int) async throws -> [CmsVideo]? {
-        guard let route = await resolveJarFallbackRoute(for: site) else { return nil }
-        switch route {
+        guard let resolved = await resolveJarFallbackRoute(for: site) else { return nil }
+        let effectiveSite = resolved.effectiveSite
+        switch resolved.route {
         case .ruleAsset(let ruleText):
             guard let rule = parseRuleDict(ruleText) else { return nil }
             return try await CspRuleEngines.searchContent(
-                site: site,
+                site: effectiveSite,
                 preloadedRule: rule,
                 keyword: keyword,
                 page: page,
-                fetchText: makeTextFetcher(isPrivate: site.isEffectivelyPrivate)
+                fetchText: makeTextFetcher(isPrivate: effectiveSite.isEffectivelyPrivate)
             )
         case .appGet(let cfg):
-            return try await appGetClient.search(site: site, keyword: keyword, page: page, overrideConfig: cfg)
+            return try await appGetClient.search(site: effectiveSite, keyword: keyword, page: page, overrideConfig: cfg)
         case .cspApp(let synth):
             return try await cspBridge.searchContent(site: synth, keyword: keyword, page: page).videos
         case .html(let origins):
-            return try await htmlFallbackSource.search(site: site, keyword: keyword, page: page, overrideOrigins: origins)
+            return try await htmlFallbackSource.search(site: effectiveSite, keyword: keyword, page: page, overrideOrigins: origins)
         }
     }
 
@@ -5401,22 +6775,23 @@ public final class CmsClient: @unchecked Sendable {
         site: CmsSite,
         episodeUrl: String
     ) async throws -> (url: String, headers: [String: String])? {
-        guard let route = await resolveJarFallbackRoute(for: site) else { return nil }
-        switch route {
+        guard let resolved = await resolveJarFallbackRoute(for: site) else { return nil }
+        let effectiveSite = resolved.effectiveSite
+        switch resolved.route {
         case .ruleAsset(let ruleText):
             guard let rule = parseRuleDict(ruleText) else { return nil }
             return try await CspRuleEngines.resolvePlayUrl(
-                site: site,
+                site: effectiveSite,
                 preloadedRule: rule,
                 episodeUrl: episodeUrl,
-                fetchText: makeTextFetcher(isPrivate: site.isEffectivelyPrivate)
+                fetchText: makeTextFetcher(isPrivate: effectiveSite.isEffectivelyPrivate)
             )
         case .appGet(let cfg):
-            return try await appGetClient.resolvePlayUrl(site: site, episodeUrl: episodeUrl, overrideConfig: cfg)
+            return try await appGetClient.resolvePlayUrl(site: effectiveSite, episodeUrl: episodeUrl, overrideConfig: cfg)
         case .cspApp(let synth):
             return try await cspBridge.resolvePlayUrl(site: synth, episodeUrl: episodeUrl)
         case .html:
-            return try await htmlFallbackSource.resolvePlayUrl(site: site, episodeUrl: episodeUrl)
+            return try await htmlFallbackSource.resolvePlayUrl(site: effectiveSite, episodeUrl: episodeUrl)
         }
     }
 
@@ -5440,16 +6815,17 @@ public final class CmsClient: @unchecked Sendable {
         }
     }
 
-    private func sitePayloadDict(_ site: CmsSite) -> [String: Any] {
+    internal func sitePayloadDict(_ site: CmsSite) -> [String: Any] {
         [
             "key": site.sourceKey,
             "name": site.name,
-            "api": site.sourceApi,
+            "api": site.isCatPaw ? site.api : site.sourceApi,
             "type": site.type,
             "ext": site.rawExtension ?? site.ext,
             "jar": site.jar,
             "spider": site.spider,
             "group": site.group,
+            "subscriptionId": site.subscriptionId,
             "isPrivate": site.isEffectivelyPrivate,
         ]
     }
@@ -5709,6 +7085,84 @@ public final class CmsClient: @unchecked Sendable {
         return "\(parseBase)?url=\(encoded)"
     }
 
+    private static let officialVideoPageHosts: [String] = [
+        "v.qq.com",
+        "film.qq.com",
+        "iqiyi.com",
+        "youku.com",
+        "mgtv.com",
+        "bilibili.com",
+        "le.com",
+        "letv.com",
+        "sohu.com",
+        "pptv.com",
+        "ixigua.com",
+        "1905.com",
+        "fun.tv",
+    ]
+
+    private static let directPlayableMediaExtensions: Set<String> = [
+        "m3u8", "m3u", "mp4", "flv", "mkv", "ts", "mpd", "webm", "mov", "m4v", "avi",
+        "m4s", "mp3", "m4a", "aac", "flac",
+    ]
+
+    private static let htmlWrapperExtensions: Set<String> = [
+        "html", "htm", "shtml",
+    ]
+
+    private static let dynamicWrapperExtensions: Set<String> = [
+        "php", "asp", "aspx", "jsp",
+    ]
+
+    /// Returns `true` when `rawUrl` points to a major official video web page or an HTML/script
+    /// wrapper page (rather than a direct media container/HLS stream), so playback resolution
+    /// routes through Stage 1 JSON parses / Stage 2 static HTML extraction / Stage 3 web sniffer.
+    public static func isOfficialVideoPageOrHtmlWrapper(_ rawUrl: String) -> Bool {
+        let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = url.host?.lowercased(),
+              !host.isEmpty
+        else {
+            return false
+        }
+        if ResilientHttpClient.isLoopbackHost(host) {
+            return false
+        }
+
+        let ext = url.pathExtension.lowercased()
+        if directPlayableMediaExtensions.contains(ext) {
+            return false
+        }
+        let lowerPath = url.path.lowercased()
+        let lowerQuery = (url.query ?? "").lowercased()
+        if lowerPath.contains(".m3u8") || lowerPath.contains(".mp4") || lowerPath.contains(".flv") || lowerPath.contains(".mkv") {
+            return false
+        }
+
+        if officialVideoPageHosts.contains(where: { host == $0 || host.hasSuffix(".\($0)") }) {
+            return true
+        }
+        if htmlWrapperExtensions.contains(ext) {
+            return true
+        }
+        if dynamicWrapperExtensions.contains(ext) {
+            let hasExplicitStreamFormat = lowerQuery.contains("type=m3u8")
+                || lowerQuery.contains("format=m3u8")
+                || lowerQuery.contains("type=hls")
+                || lowerQuery.contains("format=hls")
+                || lowerQuery.contains("type=mp4")
+                || lowerQuery.contains("format=mp4")
+            return !hasExplicitStreamFormat
+        }
+        if lowerPath.contains("/vodplay/") || lowerPath.contains("/player/") || lowerPath.contains("/embed/") {
+            return true
+        }
+        return false
+    }
+
     private struct JsonParseCandidate: Sendable {
         let url: String
         let headers: [String: String]
@@ -5721,6 +7175,66 @@ public final class CmsClient: @unchecked Sendable {
         let headers: [String: String]
         let needsSniff: Bool
         let isDirectPlayable: Bool
+    }
+
+    private static func prioritizeWebParseCandidates(
+        parses: [CmsParse],
+        lineName: String,
+        effectiveFlag: String
+    ) -> [JsonParseCandidate] {
+        let targetFlags: [String] = [lineName, effectiveFlag]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+
+        var rawCandidates: [JsonParseCandidate] = []
+        var nextOrder = 0
+        for p in parses where p.type == 0 || p.type == 2 || p.type == 3 {
+            let cleanUrl = p.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanUrl.isEmpty else { continue }
+            let cleanFlags = p.flags
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+
+            let priority: Int
+            if !cleanFlags.isEmpty && !targetFlags.isEmpty {
+                let matchedFlag = cleanFlags.contains { flag in
+                    targetFlags.contains { target in
+                        target == flag || target.contains(flag) || flag.contains(target)
+                    }
+                }
+                priority = matchedFlag ? 1 : 3
+            } else if cleanFlags.isEmpty {
+                priority = 2
+            } else {
+                priority = 3
+            }
+
+            rawCandidates.append(
+                JsonParseCandidate(
+                    url: cleanUrl,
+                    headers: p.headers,
+                    priority: priority,
+                    originalIndex: nextOrder
+                )
+            )
+            nextOrder += 1
+        }
+
+        rawCandidates.sort { lhs, rhs in
+            if lhs.priority != rhs.priority {
+                return lhs.priority < rhs.priority
+            }
+            return lhs.originalIndex < rhs.originalIndex
+        }
+
+        var deduped: [JsonParseCandidate] = []
+        var seenUrls = Set<String>()
+        for cand in rawCandidates {
+            if seenUrls.insert(cand.url).inserted {
+                deduped.append(cand)
+            }
+        }
+        return deduped
     }
 
     private static func prioritizeJsonParseCandidates(
@@ -5868,6 +7382,7 @@ public final class CmsClient: @unchecked Sendable {
         let isDirect = !parsed.needsSniff
             && !parsed.url.isEmpty
             && CmsEpisode(name: episodeName, url: parsed.url).isDirectPlayable
+            && !Self.isOfficialVideoPageOrHtmlWrapper(parsed.url)
         return JsonParseOutcome(
             url: parsed.url,
             headers: parsed.headers,

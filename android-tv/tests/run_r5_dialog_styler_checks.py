@@ -578,6 +578,13 @@ public class Resources {
     }
 }
 """,
+    "android/os/Environment.java": """package android.os;
+public class Environment {
+    public static java.io.File getExternalStorageDirectory() {
+        return new java.io.File(System.getProperty("java.io.tmpdir"), "shared-storage");
+    }
+}
+""",
     "android/content/Context.java": """package android.content;
 
 import android.content.res.Resources;
@@ -611,12 +618,19 @@ public class Context {
         return new File(System.getProperty("java.io.tmpdir"));
     }
 
+    public File getCacheDir() { return null; }
+    public File getExternalFilesDir(String type) { return null; }
+
     public File getDir(String name, int mode) {
         return new File(System.getProperty("java.io.tmpdir"), name);
     }
 
+    private final static java.util.Map<String, SharedPreferences> stores = new java.util.HashMap<>();
+    public static void setTestStore(String name, SharedPreferences prefs) {
+        stores.put(name, prefs);
+    }
     public SharedPreferences getSharedPreferences(String name, int mode) {
-        return null;
+        return stores.get(name);
     }
 }
 """,
@@ -1124,6 +1138,16 @@ public class View {
                 getResources().getDisplayMetrics().heightPixels);
     }
     public ViewPropertyAnimator animate() { return new ViewPropertyAnimator(); }
+}
+""",
+    "android/view/animation/DecelerateInterpolator.java": """package android.view.animation;
+public class DecelerateInterpolator implements Interpolator {
+    public float getInterpolation(float input) { return input; }
+}
+""",
+    "android/view/animation/AccelerateInterpolator.java": """package android.view.animation;
+public class AccelerateInterpolator implements Interpolator {
+    public float getInterpolation(float input) { return input; }
 }
 """,
     "android/view/ViewPropertyAnimator.java": """package android.view;
@@ -1674,6 +1698,7 @@ def main() -> int:
             [
                 str(JDK / ("java" + SUFFIX)),
                 "-Dfile.encoding=UTF-8",
+                f"-Djava.io.tmpdir={work_dir}",
                 "-cp",
                 os.pathsep.join(str(p) for p in [test_cls_dir, extra_cls_dir, *runtime_cp]),
                 "com.pilipala.marcomovie.R5DialogStylerChecks",

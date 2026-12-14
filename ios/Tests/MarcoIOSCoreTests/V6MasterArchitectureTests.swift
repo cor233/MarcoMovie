@@ -3,6 +3,7 @@
 // Netdisk Redirect/DeepLink, Dynamic Island OLED, Double-Tap, UserProfile,
 // Real Media Connectors & AI Precision Subtitle Refinement Tests
 
+import CryptoKit
 import Foundation
 import Network
 import XCTest
@@ -1004,6 +1005,14 @@ final class V6MasterArchitectureTests: XCTestCase {
         try storage.setAiSecret("sk-v6-test-unit")
 
         let aiService = AiService(storage: storage, session: makeMockSession())
+        let privKey = Curve25519.Signing.PrivateKey()
+        let pubHex = privKey.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
+        aiService.labPasscodePublicKeyHex = pubHex
+        let labToken = try AiLabPasscodeVerifier.signForTesting(
+            payload: ["v": 1, "tag": "v6-unit", "plat": "ios"],
+            privateKey: privKey
+        )
+        _ = try aiService.saveLabPasscode(labToken, publicKeyHex: pubHex)
         let refiner = AiSubtitleRefinementService(aiService: aiService)
 
         // Mode 1: Direct overwrite incomplete cues

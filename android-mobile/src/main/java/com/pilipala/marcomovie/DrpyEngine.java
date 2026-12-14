@@ -210,7 +210,12 @@ final class DrpyEngine implements SourceEngine {
     }
 
     public String search(String word, int page) throws Exception {
-        return call("search", word, false, page);
+        return search(word, page, false);
+    }
+
+    @Override
+    public String search(String word, int page, boolean quick) throws Exception {
+        return call("search", word, quick, page);
     }
 
     public String player(String flag, String id) throws Exception {

@@ -985,8 +985,8 @@ final class DownloadManager {
             downloadSeparatedHlsBundle(run, t, media, parts);
             return;
         }
-        if (distinctInits(media).size() > 1) {
-            downloadMultiInitSingleTrackHlsBundle(run, t, media, parts);
+        if (distinctInits(media).size() > 1 || hasDiscontinuity(media)) {
+            downloadSingleTrackHlsBundle(run, t, media, parts);
             return;
         }
         int count = media.segments.size();
@@ -1067,18 +1067,57 @@ final class DownloadManager {
                 + (init.iv == null ? "" : java.util.Arrays.toString(init.iv));
     }
 
+    static boolean hasDiscontinuity(Media media) {
+        if (media == null || media.segments == null) return false;
+        for (Segment seg : media.segments) {
+            if (seg != null && seg.discontinuity) return true;
+        }
+        return false;
+    }
+
     /**
-     * Downloads single-track fMP4 HLS streams that contain multiple distinct {@code #EXT-X-MAP}
-     * initialization segments into an offline {@code .hls/master.m3u8} bundle preserving every
-     * per-segment MAP and discontinuity boundary.
+     * Locates the first MPEG-TS sync byte ({@code 0x47} repeated at +188 and +376) when a segment
+     * carries a disguised PNG/JPEG/GIF/garbage prefix. Returns {@code 0} when the payload is
+     * already aligned or is not an MPEG-TS stream (e.g. fMP4).
      */
-    private void downloadMultiInitSingleTrackHlsBundle(
+    static int findTsSyncOffset(byte[] data) {
+        if (data == null || data.length < 377) return 0;
+        if (data[0] == 0x47 && data[188] == 0x47 && data[376] == 0x47) return 0;
+        int probeLimit = Math.min(data.length - 376, 4096);
+        for (int i = 1; i < probeLimit; i++) {
+            if (data[i] == 0x47 && data[i + 188] == 0x47 && data[i + 376] == 0x47) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * Strips any disguised image/junk header prepended to an MPEG-TS segment so concatenated or
+     * offline-bundled TS segments never poison hardware MediaCodec decoders mid-playback.
+     */
+    static byte[] stripDisguisedTsPrefix(byte[] data) {
+        int off = findTsSyncOffset(data);
+        if (off <= 0 || off >= data.length) return data;
+        byte[] clean = new byte[data.length - off];
+        System.arraycopy(data, off, clean, 0, clean.length);
+        return clean;
+    }
+
+    /**
+     * Downloads single-track HLS streams that have multiple {@code #EXT-X-MAP} initialization
+     * segments OR {@code #EXT-X-DISCONTINUITY} boundaries (both TS and fMP4) into an offline {@code
+     * .hls/master.m3u8} bundle preserving every discontinuity and MAP boundary so hardware
+     * MediaCodec resets cleanly instead of blue-screening or crashing mid-playback.
+     */
+    private void downloadSingleTrackHlsBundle(
             Run run, Task t, Media videoMedia, File parts) throws Exception {
         List<Segment> vInits = distinctInits(videoMedia);
+        boolean vFmp4 = !vInits.isEmpty();
         int vCount = videoMedia.segments.size();
         int ready = 0;
         for (int i = 0; i < vCount; i++) {
-            if (trackSegmentFile(parts, "v", i, true).isFile()) ready++;
+            if (trackSegmentFile(parts, "v", i, vFmp4).isFile()) ready++;
         }
         synchronized (t) {
             t.segmentCount = vCount;
@@ -1102,7 +1141,7 @@ final class DownloadManager {
                 }
             }
             for (int i = 0; i < vCount; i++) {
-                File target = trackSegmentFile(parts, "v", i, true);
+                File target = trackSegmentFile(parts, "v", i, vFmp4);
                 if (target.isFile()) continue;
                 Segment seg = videoMedia.segments.get(i);
                 jobs.add(
@@ -1126,7 +1165,7 @@ final class DownloadManager {
             bundleBytes += vInit.length();
         }
         for (int i = 0; i < vCount; i++) {
-            File f = trackSegmentFile(parts, "v", i, true);
+            File f = trackSegmentFile(parts, "v", i, vFmp4);
             if (!f.isFile() || f.length() <= 0) {
                 throw new DownloadException("视频分片 #" + i + " 缺失或损坏");
             }
@@ -1134,9 +1173,9 @@ final class DownloadManager {
         }
         File videoPlaylist = new File(parts, "video.m3u8");
         File masterPlaylist = new File(parts, "master.m3u8");
+        String initFileName = vFmp4 ? localInitFileName("v", 0, vInits.size()) : null;
         writeUtf8Atomic(
-                videoPlaylist,
-                buildLocalMediaPlaylist(videoMedia, "v", localInitFileName("v", 0, vInits.size())));
+                videoPlaylist, buildLocalMediaPlaylist(videoMedia, "v", initFileName));
         writeUtf8Atomic(masterPlaylist, buildLocalSingleTrackMasterPlaylist(videoMedia));
         bundleBytes += videoPlaylist.length() + masterPlaylist.length();
 
@@ -1790,6 +1829,12 @@ final class DownloadManager {
             try {
                 byte[] data = fetch(run, s.uri, s.range(), MAX_SEGMENT).data;
                 if (s.key != null) data = decrypt(data, key(run, s.key), s.iv);
+                if (counted) {
+                    String lowerName = target.getName().toLowerCase(Locale.ROOT);
+                    if (!lowerName.endsWith(".m4s") && !lowerName.endsWith(".mp4")) {
+                        data = stripDisguisedTsPrefix(data);
+                    }
+                }
                 File temp = new File(target.getPath() + ".tmp");
                 try (OutputStream out = new FileOutputStream(temp)) {
                     out.write(data);

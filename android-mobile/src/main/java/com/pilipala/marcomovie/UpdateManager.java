@@ -162,6 +162,15 @@ final class UpdateManager {
         return prefs.getString("mode", "notify");
     }
 
+    boolean preferGithub() {
+        return prefs.getBoolean(Prefs.UPDATE_PREFER_GITHUB, false);
+    }
+
+    void setPreferGithub(boolean prefer) {
+        prefs.edit().putBoolean(Prefs.UPDATE_PREFER_GITHUB, prefer).apply();
+        changed();
+    }
+
     static String installedVersion(Context c) {
         try {
             return c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionName;
@@ -386,7 +395,7 @@ final class UpdateManager {
 
             if (!valid) {
                 ensureSpaceForResume(dir, r.size, part.isFile() ? part.length() : 0L);
-                String[] sources = r.downloads;
+                String[] sources = UpdatePolicy.reorderDownloads(r.downloads, preferGithub());
                 for (int source = 0; source < sources.length && !valid; source++) {
                     for (int attempt = 0; attempt < 2 && part.length() < r.size; attempt++) {
                         if (cancel) throw new InterruptedIOException();
@@ -625,7 +634,7 @@ final class UpdateManager {
 
     private JSONObject readRelease(String channel) throws Exception {
         Exception failure = null;
-        for (String address : UpdatePolicy.feeds(channel, mobileEdition())) {
+        for (String address : UpdatePolicy.feeds(channel, mobileEdition(), preferGithub())) {
             if (cancel) throw new InterruptedIOException();
             try {
                 JSONObject data = new JSONObject(new String(readFeed(address), "UTF-8"));

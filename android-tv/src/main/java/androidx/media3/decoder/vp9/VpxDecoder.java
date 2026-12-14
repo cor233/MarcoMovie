@@ -38,7 +38,7 @@ import java.nio.ByteBuffer;
 public final class VpxDecoder
     extends SimpleDecoder<DecoderInputBuffer, VideoDecoderOutputBuffer, VpxDecoderException> {
 
-  // These constants should match the codes returned from vpxDecode and vpxSecureDecode functions in
+  // These constants should match the codes returned from vpxDecodeMedia3 and vpxSecureDecodeMedia3 functions in
   // https://github.com/google/ExoPlayer/blob/release-v2/extensions/vp9/src/main/jni/vpx_jni.cc.
   private static final int NO_ERROR = 0;
   private static final int DECODE_ERROR = -1;
@@ -78,7 +78,7 @@ public final class VpxDecoder
       throw new VpxDecoderException("Vpx decoder does not support secure decode.");
     }
     vpxDecContext =
-        vpxInit(/* disableLoopFilter= */ false, /* enableRowMultiThreadMode= */ false, threads);
+        vpxInitMedia3(/* disableLoopFilter= */ false, /* enableRowMultiThreadMode= */ false, threads);
     if (vpxDecContext == 0) {
       throw new VpxDecoderException("Failed to initialize decoder");
     }
@@ -103,9 +103,9 @@ public final class VpxDecoder
   @Override
   protected void releaseOutputBuffer(VideoDecoderOutputBuffer outputBuffer) {
     // Skipped frames do not acquire a reference on the internal decoder buffer and thus do not
-    // require a call to vpxReleaseFrame.
+    // require a call to vpxReleaseFrameMedia3.
     if (outputMode == C.VIDEO_OUTPUT_MODE_SURFACE_YUV && !outputBuffer.shouldBeSkipped) {
-      vpxReleaseFrame(vpxDecContext, outputBuffer);
+      vpxReleaseFrameMedia3(vpxDecContext, outputBuffer);
     }
     super.releaseOutputBuffer(outputBuffer);
   }
@@ -129,7 +129,7 @@ public final class VpxDecoder
     CryptoInfo cryptoInfo = inputBuffer.cryptoInfo;
     final long result =
         inputBuffer.isEncrypted()
-            ? vpxSecureDecode(
+            ? vpxSecureDecodeMedia3(
                 vpxDecContext,
                 inputData,
                 inputSize,
@@ -140,14 +140,14 @@ public final class VpxDecoder
                 cryptoInfo.numSubSamples,
                 cryptoInfo.numBytesOfClearData,
                 cryptoInfo.numBytesOfEncryptedData)
-            : vpxDecode(vpxDecContext, inputData, inputSize);
+            : vpxDecodeMedia3(vpxDecContext, inputData, inputSize);
     if (result != NO_ERROR) {
       if (result == DRM_ERROR) {
-        String message = "Drm error: " + vpxGetErrorMessage(vpxDecContext);
-        CryptoException cause = new CryptoException(vpxGetErrorCode(vpxDecContext), message);
+        String message = "Drm error: " + vpxGetErrorMessageMedia3(vpxDecContext);
+        CryptoException cause = new CryptoException(vpxGetErrorCodeMedia3(vpxDecContext), message);
         return new VpxDecoderException(message, cause);
       } else {
-        return new VpxDecoderException("Decode error: " + vpxGetErrorMessage(vpxDecContext));
+        return new VpxDecoderException("Decode error: " + vpxGetErrorMessageMedia3(vpxDecContext));
       }
     }
 
@@ -167,7 +167,7 @@ public final class VpxDecoder
 
     if (isAtLeastOutputStartTimeUs(inputBuffer.timeUs)) {
       outputBuffer.init(inputBuffer.timeUs, outputMode, lastSupplementalData);
-      int getFrameResult = vpxGetFrame(vpxDecContext, outputBuffer);
+      int getFrameResult = vpxGetFrameMedia3(vpxDecContext, outputBuffer);
       if (getFrameResult == 1) {
         outputBuffer.shouldBeSkipped = true;
       } else if (getFrameResult == -1) {
@@ -184,7 +184,7 @@ public final class VpxDecoder
   public void release() {
     super.release();
     lastSupplementalData = null;
-    vpxClose(vpxDecContext);
+    vpxCloseMedia3(vpxDecContext);
   }
 
   /**
@@ -199,20 +199,20 @@ public final class VpxDecoder
   /** Renders the outputBuffer to the surface. Used with OUTPUT_MODE_SURFACE_YUV only. */
   public void renderToSurface(VideoDecoderOutputBuffer outputBuffer, Surface surface)
       throws VpxDecoderException {
-    int getFrameResult = vpxRenderFrame(vpxDecContext, surface, outputBuffer);
+    int getFrameResult = vpxRenderFrameMedia3(vpxDecContext, surface, outputBuffer);
     if (getFrameResult == -1) {
       throw new VpxDecoderException("Buffer render failed.");
     }
   }
 
-  private native long vpxInit(
+  private native long vpxInitMedia3(
       boolean disableLoopFilter, boolean enableRowMultiThreadMode, int threads);
 
-  private native long vpxClose(long context);
+  private native long vpxCloseMedia3(long context);
 
-  private native long vpxDecode(long context, ByteBuffer encoded, int length);
+  private native long vpxDecodeMedia3(long context, ByteBuffer encoded, int length);
 
-  private native long vpxSecureDecode(
+  private native long vpxSecureDecodeMedia3(
       long context,
       ByteBuffer encoded,
       int length,
@@ -224,22 +224,22 @@ public final class VpxDecoder
       @Nullable int[] numBytesOfClearData,
       @Nullable int[] numBytesOfEncryptedData);
 
-  private native int vpxGetFrame(long context, VideoDecoderOutputBuffer outputBuffer);
+  private native int vpxGetFrameMedia3(long context, VideoDecoderOutputBuffer outputBuffer);
 
   /**
    * Renders the frame to the surface. Used with OUTPUT_MODE_SURFACE_YUV only. Must only be called
-   * if {@link #vpxInit} was called with {@code enableBufferManager = true}.
+   * if {@link #vpxInitMedia3} was called with {@code enableBufferManager = true}.
    */
-  private native int vpxRenderFrame(
+  private native int vpxRenderFrameMedia3(
       long context, Surface surface, VideoDecoderOutputBuffer outputBuffer);
 
   /**
    * Releases the frame. Used with OUTPUT_MODE_SURFACE_YUV only. Must only be called if {@link
-   * #vpxInit} was called with {@code enableBufferManager = true}.
+   * #vpxInitMedia3} was called with {@code enableBufferManager = true}.
    */
-  private native int vpxReleaseFrame(long context, VideoDecoderOutputBuffer outputBuffer);
+  private native int vpxReleaseFrameMedia3(long context, VideoDecoderOutputBuffer outputBuffer);
 
-  private native int vpxGetErrorCode(long context);
+  private native int vpxGetErrorCodeMedia3(long context);
 
-  private native String vpxGetErrorMessage(long context);
+  private native String vpxGetErrorMessageMedia3(long context);
 }

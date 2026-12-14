@@ -167,8 +167,7 @@ final class TvDanmuSearchDialog {
                                 v -> {
                                     if (pos < 0 || pos >= epHits.size()) return;
                                     DanmuProvider.Candidate chosen = epHits.get(pos);
-                                    if (activeSearchToken[0] != null)
-                                        activeSearchToken[0].cancel();
+                                    if (activeSearchToken[0] != null) activeSearchToken[0].cancel();
                                     if (activeEpisodeToken[0] != null)
                                         activeEpisodeToken[0].cancel();
                                     if (dialogHolder[0] != null) {
@@ -309,8 +308,7 @@ final class TvDanmuSearchDialog {
                         row.setEllipsize(TextUtils.TruncateAt.END);
                         row.setPadding(a.dp(10), a.dp(8), a.dp(10), a.dp(8));
                         UiCompat.setDefaultFocusHighlightEnabled(row, false);
-                        applyAnimeRowStyle(
-                                a, row, false, pos == selectedAnimeIndex[0], baseLabel);
+                        applyAnimeRowStyle(a, row, false, pos == selectedAnimeIndex[0], baseLabel);
                         row.setOnFocusChangeListener(
                                 (v, hasFocus) ->
                                         applyAnimeRowStyle(
@@ -484,7 +482,8 @@ final class TvDanmuSearchDialog {
     }
 
     private static void stylePaneScroll(MainActivity a, TvScrollView sv) {
-        sv.setBackground(TvV17Surface.rounded(0x36141a24, a.dp(10), 0x28ffffff, Math.max(1, a.dp(1))));
+        sv.setBackground(
+                TvV17Surface.rounded(0x36141a24, a.dp(10), 0x28ffffff, Math.max(1, a.dp(1))));
         sv.setPadding(a.dp(6), a.dp(6), a.dp(6), a.dp(6));
         sv.setClipChildren(false);
         sv.setClipToPadding(false);
@@ -497,14 +496,12 @@ final class TvDanmuSearchDialog {
         tv.setText(prefix + (baseLabel == null ? "" : baseLabel));
         if (focused) {
             tv.setBackground(
-                    TvV17Surface.rounded(
-                            0xfff5f5f7, a.dp(8), 0xffffffff, Math.max(1, a.dp(1.5f))));
+                    TvV17Surface.rounded(0xfff5f5f7, a.dp(8), 0xffffffff, Math.max(1, a.dp(1.5f))));
             tv.setTextColor(MainActivity.DARK);
             tv.setTypeface(null, Typeface.BOLD);
         } else if (selected) {
             tv.setBackground(
-                    TvV17Surface.rounded(
-                            0x380a84ff, a.dp(8), 0xff5ac8fa, Math.max(1, a.dp(1.5f))));
+                    TvV17Surface.rounded(0x380a84ff, a.dp(8), 0xff5ac8fa, Math.max(1, a.dp(1.5f))));
             tv.setTextColor(Color.WHITE);
             tv.setTypeface(null, Typeface.BOLD);
         } else {
@@ -515,23 +512,17 @@ final class TvDanmuSearchDialog {
     }
 
     private static void applyEpisodeRowStyle(
-            MainActivity a,
-            TextView tv,
-            boolean focused,
-            boolean isPreMatched,
-            String baseLabel) {
+            MainActivity a, TextView tv, boolean focused, boolean isPreMatched, String baseLabel) {
         String prefix = isPreMatched ? "✓ " : "";
         tv.setText(prefix + (baseLabel == null ? "" : baseLabel));
         if (focused) {
             tv.setBackground(
-                    TvV17Surface.rounded(
-                            0xfff5f5f7, a.dp(8), 0xffffffff, Math.max(1, a.dp(1.5f))));
+                    TvV17Surface.rounded(0xfff5f5f7, a.dp(8), 0xffffffff, Math.max(1, a.dp(1.5f))));
             tv.setTextColor(MainActivity.DARK);
             tv.setTypeface(null, Typeface.BOLD);
         } else if (isPreMatched) {
             tv.setBackground(
-                    TvV17Surface.rounded(
-                            0x2e30d158, a.dp(8), 0x7330d158, Math.max(1, a.dp(1))));
+                    TvV17Surface.rounded(0x2e30d158, a.dp(8), 0x7330d158, Math.max(1, a.dp(1))));
             tv.setTextColor(0xffe8fff0);
             tv.setTypeface(null, Typeface.BOLD);
         } else {

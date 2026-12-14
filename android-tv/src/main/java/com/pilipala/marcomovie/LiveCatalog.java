@@ -18,7 +18,10 @@ public final class LiveCatalog {
         public String name = "直播", url = "", origin = "";
         public String owner = "当前订阅";
         private String feedKey = "";
-        public String selectionKey() { return feedKey.isEmpty() ? url : feedKey; }
+
+        public String selectionKey() {
+            return feedKey.isEmpty() ? url : feedKey;
+        }
 
         public int timeoutMs = 15000;
         public Object inline;
@@ -52,6 +55,7 @@ public final class LiveCatalog {
     }
 
     public static final class Catalog {
+        final Map<String, String> epgHeaders = new LinkedHashMap<>();
         public String origin = "";
         public final List<Group> groups = new ArrayList<>();
         public final Map<String, String> options = new LinkedHashMap<>();
@@ -73,6 +77,19 @@ public final class LiveCatalog {
     public static final class Group {
         public String name;
         public final List<Channel> channels = new ArrayList<>();
+    }
+
+    static String declaredEpgUrl(Catalog catalog) {
+        if (catalog == null) return "";
+        for (String key : new String[] {"x-tvg-url", "url-tvg", "tvg-url"}) {
+            String raw = catalog.options.get(key);
+            if (raw == null || raw.trim().isEmpty()) continue;
+            for (String part : raw.split("[,\\s]+")) {
+                String candidate = part.trim();
+                if (Cms.isHttp(candidate)) return candidate;
+            }
+        }
+        return "";
     }
 
     public static final class Channel {
@@ -124,15 +141,19 @@ public final class LiveCatalog {
         return out;
     }
 
-    public static void appendSubscriptionFeeds(JSONArray merged, Object lives, String owner, String origin,
-            String spider) throws Exception {
+    public static void appendSubscriptionFeeds(
+            JSONArray merged, Object lives, String owner, String origin, String spider)
+            throws Exception {
         if (lives == null || lives == JSONObject.NULL) return;
-        JSONArray entries = lives instanceof JSONArray ? (JSONArray) lives : new JSONArray().put(lives);
+        JSONArray entries =
+                lives instanceof JSONArray ? (JSONArray) lives : new JSONArray().put(lives);
         for (int i = 0; i < entries.length(); i++) {
             Object raw = entries.opt(i);
             if (!(raw instanceof JSONObject || raw instanceof String)) continue;
-            JSONObject feed = raw instanceof JSONObject ? new JSONObject(raw.toString())
-                    : new JSONObject().put("url", raw).put("name", "直播 " + (i + 1));
+            JSONObject feed =
+                    raw instanceof JSONObject
+                            ? new JSONObject(raw.toString())
+                            : new JSONObject().put("url", raw).put("name", "直播 " + (i + 1));
             if (!feed.has("_mmLiveOwner")) feed.put("_mmLiveOwner", owner);
             if (!feed.has("_mmLiveBase")) feed.put("_mmLiveBase", origin);
             if (!feed.optString("api").isEmpty() && feed.optString("jar").isEmpty())
@@ -165,7 +186,10 @@ public final class LiveCatalog {
                 s.origin = j.optString("_mmLiveBase", s.origin);
                 s.owner = j.optString("_mmLiveOwner", s.owner);
                 if (s.owner.trim().isEmpty()) s.owner = "当前订阅";
-                s.feedKey = "feed:" + UUID.nameUUIDFromBytes((s.origin + "\n" + j.toString()).getBytes("UTF-8"));
+                s.feedKey =
+                        "feed:"
+                                + UUID.nameUUIDFromBytes(
+                                        (s.origin + "\n" + j.toString()).getBytes("UTF-8"));
                 s.options.putAll(attributes(j));
                 s.options.remove("_mmLiveOwner");
                 s.options.remove("_mmLiveBase");
@@ -652,12 +676,20 @@ public final class LiveCatalog {
         if (pending != null) out.warnings.add("末尾频道缺少播放地址");
     }
 
+    private static final Pattern ALTERNATIVE_STREAM = Pattern.compile("#(?=[A-Za-z][A-Za-z0-9+.-]*://)");
+    private static final Pattern INLINE_HEADER = Pattern.compile("@(?i:User-Agent|Referer|Cookie|Origin)=");
+    private static final Pattern BARE_HOST_PORT = Pattern.compile("^[A-Za-z0-9.-]+:\\d+/.*");
+    private static final Pattern ABSOLUTE_STREAM = Pattern.compile("^[A-Za-z][A-Za-z0-9+.-]*://.*");
+    private static final Pattern LOCAL_STREAM = Pattern.compile("^(?i:magnet|content|file|javascript):.*");
+    private static final Pattern ATTRIBUTES =
+            Pattern.compile("([A-Za-z0-9_-]+)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s]+))");
+
     private static List<Stream> streams(
             String value, String origin, Map<String, String> inherited) {
         List<Stream> out = new ArrayList<>();
         if (value == null) return out;
         // A fragment is not automatically an alternative stream: split only before a scheme.
-        for (String part : value.trim().split("#(?=[A-Za-z][A-Za-z0-9+.-]*://)")) {
+        for (String part : ALTERNATIVE_STREAM.split(value.trim())) {
             if (part.isEmpty()) continue;
             Stream s = new Stream();
             if (inherited != null) s.headers.putAll(inherited);
@@ -675,8 +707,7 @@ public final class LiveCatalog {
                     }
                 }
             }
-            Matcher headers =
-                    Pattern.compile("@(?i:User-Agent|Referer|Cookie|Origin)=").matcher(part);
+            Matcher headers = INLINE_HEADER.matcher(part);
             int first = -1, start = 0;
             String key = null;
             while (headers.find()) {
@@ -741,11 +772,10 @@ public final class LiveCatalog {
                             : "http:";
             return scheme + value;
         }
-        if (value.matches("^[A-Za-z0-9.-]+:\\d+/.*")) {
+        if (BARE_HOST_PORT.matcher(value).matches()) {
             return "http://" + value;
         }
-        if (value.matches("^[A-Za-z][A-Za-z0-9+.-]*://.*")
-                || value.matches("^(?i:magnet|content|file|javascript):.*")) {
+        if (ABSOLUTE_STREAM.matcher(value).matches() || LOCAL_STREAM.matcher(value).matches()) {
             return value;
         }
         try {
@@ -887,7 +917,11 @@ public final class LiveCatalog {
             directory.url = url;
             directory.origin = scoped.origin;
             directory.owner = scoped.owner;
-            directory.feedKey = "dir:" + UUID.nameUUIDFromBytes((scoped.selectionKey() + "\n" + entry.toString()).getBytes("UTF-8"));
+            directory.feedKey =
+                    "dir:"
+                            + UUID.nameUUIDFromBytes(
+                                    (scoped.selectionKey() + "\n" + entry.toString())
+                                            .getBytes("UTF-8"));
             directory.timeoutMs = scoped.timeoutMs;
             directory.headers.putAll(scoped.headers);
             directory.options.putAll(scoped.options);
@@ -910,9 +944,7 @@ public final class LiveCatalog {
 
     private static Map<String, String> attrs(String value) {
         Map<String, String> out = new LinkedHashMap<>();
-        Matcher m =
-                Pattern.compile("([A-Za-z0-9_-]+)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s]+))")
-                        .matcher(value);
+        Matcher m = ATTRIBUTES.matcher(value);
         while (m.find())
             out.put(
                     m.group(1).toLowerCase(Locale.ROOT),

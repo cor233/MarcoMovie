@@ -47,7 +47,7 @@ final class LocalDriveScanner {
             new HashSet<>(
                     Arrays.asList(
                             "mp4", "mkv", "avi", "mov", "ts", "m2ts", "flv", "rmvb", "rm", "wmv",
-                            "webm", "m4v", "mpg", "mpeg", "vob", "3gp", "f4v", "strm"));
+                            "webm", "m4v", "mpg", "mpeg", "vob", "3gp", "f4v", "strm", "iso"));
     private static final Set<String> SUBTITLE_EXTENSIONS =
             new HashSet<>(Arrays.asList("srt", "ass", "ssa", "vtt", "sup"));
     private static final Set<String> IMAGE_EXTENSIONS =

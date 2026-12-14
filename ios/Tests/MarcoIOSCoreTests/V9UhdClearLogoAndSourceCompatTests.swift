@@ -8,8 +8,14 @@ import XCTest
 #if canImport(CoreGraphics)
 import CoreGraphics
 #endif
+#if canImport(CoreText)
+import CoreText
+#endif
 #if canImport(ImageIO)
 import ImageIO
+#endif
+#if canImport(Vision)
+import Vision
 #endif
 
 // MARK: - Isolated V9 Mock URLProtocol
@@ -225,13 +231,65 @@ final class V9UhdClearLogoAndSourceCompatTests: XCTestCase {
         XCTAssertTrue(CGImageDestinationFinalize(dest))
         return out as Data
     }
+
+    #if canImport(CoreText)
+    private func makeCoreTextWordmarkPng(
+        text: String,
+        fontName: String = "PingFangSC-Semibold",
+        fontSize: CGFloat = 96.0,
+        kern: CGFloat = 14.0,
+        width: Int = 520,
+        height: Int = 180
+    ) throws -> Data {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let ctx = try XCTUnwrap(
+            CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            )
+        )
+        ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
+        let font = CTFontCreateWithName(fontName as CFString, fontSize, nil)
+        let fgColor = try XCTUnwrap(CGColor(colorSpace: colorSpace, components: [1.0, 1.0, 1.0, 1.0]))
+        let attrs: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(rawValue: kCTFontAttributeName as String): font,
+            NSAttributedString.Key(rawValue: kCTForegroundColorAttributeName as String): fgColor,
+            NSAttributedString.Key(rawValue: kCTKernAttributeName as String): NSNumber(value: Double(kern)),
+        ]
+        let line = CTLineCreateWithAttributedString(
+            NSAttributedString(string: text, attributes: attrs) as CFAttributedString
+        )
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        var leading: CGFloat = 0
+        let lineWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+        ctx.textMatrix = .identity
+        ctx.textPosition = CGPoint(
+            x: (CGFloat(width) - lineWidth) * 0.5,
+            y: (CGFloat(height) - (ascent + descent)) * 0.5 + descent
+        )
+        CTLineDraw(line, ctx)
+        let cg = try XCTUnwrap(ctx.makeImage())
+        let out = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(out, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cg, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        return out as Data
+    }
+    #endif
     #endif
 
     // MARK: - 1. TMDB Portrait Gate, Backup Host Recovery, Season Fallback & Origin Metadata
 
     func testTmdbStrictPortraitGateBackupDomainRecoveryAndSeasonFallback() async throws {
-        // 1A. Verify updated V9 TMDB constants
-        XCTAssertEqual(TmdbNetworkCoordinator.directProbeTimeoutSeconds, 2.6, accuracy: 0.001)
+        // 1A. Verify TMDB constants (V25 raised directProbeTimeoutSeconds to 4.5s; keyless cooldown stays 120.0s)
+        XCTAssertEqual(TmdbNetworkCoordinator.directProbeTimeoutSeconds, 4.5, accuracy: 0.001)
         XCTAssertEqual(TmdbNetworkCoordinator.circuitBreakerDurationSeconds, 120.0, accuracy: 0.001)
 
         // 1B. selectBestTextlessKeyArtPath strict portrait gate: NEVER falls back to horizontal backdrops
@@ -337,7 +395,7 @@ final class V9UhdClearLogoAndSourceCompatTests: XCTestCase {
             if host == "api.tmdb.org", url.path == "/3/tv/88088/images" {
                 let lang = URLComponents(url: url, resolvingAgainstBaseURL: false)?
                     .queryItems?.first(where: { $0.name == "include_image_language" })?.value
-                XCTAssertEqual(lang, "zh,cn,null,en,ja")
+                XCTAssertEqual(lang, "zh,cn,tw,hk,null,en,ja,ko")
                 return .json([
                     "id": 88088,
                     "posters": [zhTaggedPoster],
@@ -451,7 +509,16 @@ final class V9UhdClearLogoAndSourceCompatTests: XCTestCase {
         let syntheticVerify = LogoScriptVerifier.verify(imageData: validLogoPng, expectsChineseScript: true)
         XCTAssertTrue(syntheticVerify.accepted, "Graphic/calligraphy PNG with zero Latin OCR should not be false-rejected")
 
-        // 2D. End-to-end TMDB .svg -> .png rasterization download
+        // 2D. End-to-end TMDB .svg -> .png rasterization download (with V17 100% Vision OCR verification)
+        #if canImport(CoreText) && canImport(Vision)
+        let zanghaiLogoPng = try makeCoreTextWordmarkPng(
+            text: "藏海传",
+            fontName: "PingFangSC-Semibold",
+            fontSize: 96.0,
+            kern: 14.0,
+            width: 520,
+            height: 180
+        )
         TmdbNetworkCoordinator.shared.resetCircuitBreakers()
         TmdbNetworkCoordinator.shared.setMirrorOverrides(
             apiMirror: "https://tmdb-api.v9.test",
@@ -483,7 +550,7 @@ final class V9UhdClearLogoAndSourceCompatTests: XCTestCase {
             }
             if url.path.hasSuffix("/t/p/original/zanghai_zh.png") {
                 sawRasterizedPngRequest.withLock { $0 = true }
-                return .data(validLogoPng, statusCode: 200, contentType: "image/png")
+                return .data(zanghaiLogoPng, statusCode: 200, contentType: "image/png")
             }
             return .text("Not Found", statusCode: 404)
         }
@@ -501,6 +568,7 @@ final class V9UhdClearLogoAndSourceCompatTests: XCTestCase {
         XCTAssertNotNil(resolved, "TMDB .svg logo must be rasterized to .png and resolved cleanly")
         XCTAssertTrue(sawRasterizedPngRequest.withLock { $0 }, "TMDB CDN fetch must rewrite .svg -> .png at original")
         XCTAssertTrue(resolved?.sourceUrl.hasSuffix("/t/p/original/zanghai_zh.png") == true)
+        #endif
         #endif
 
         // 2E. Bing turl upgrade must NOT include c=7 (preserves PNG alpha channel) and upgrades to w=1200

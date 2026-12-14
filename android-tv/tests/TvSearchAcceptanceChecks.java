@@ -11,11 +11,10 @@ import java.util.*;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Offline acceptance suite for Android TV exact/fuzzy search admission, normalization, alias
- * discipline, tiered ranking, pagination, deduplication, and rapid mode-switch isolation.
+ * Offline acceptance suite for Android TV source order, identity, pagination, query isolation,
+ * and keyboard suggestions.
  *
  * <p>Uses synthetic records only and executes production {@link TvSearchMatcher}, {@link
  * TvSearchPages}, {@link SearchVariants}, {@link Cms#listing(String)}, and {@link
@@ -64,7 +63,6 @@ public final class TvSearchAcceptanceChecks {
     private static JSONObject defaultSyntheticCases() throws Exception {
         String raw =
                 "{\n"
-                        + "  \"default_mode\": \"exact\",\n"
                         + "  \"records\": [\n"
                         + "    {\"key\":\"A/1\",\"site\":\"A\",\"id\":\"1\",\"title\":\"三体\",\"year\":\"2023\",\"explicit_aliases\":[]},\n"
                         + "    {\"key\":\"A/2\",\"site\":\"A\",\"id\":\"2\",\"title\":\"三体2\",\"year\":\"\",\"explicit_aliases\":[]},\n"
@@ -78,29 +76,9 @@ public final class TvSearchAcceptanceChecks {
                         + "    {\"key\":\"C/10\",\"site\":\"C\",\"id\":\"10\",\"title\":\"Aliens\",\"year\":\"1986\",\"explicit_aliases\":[]},\n"
                         + "    {\"key\":\"C/11\",\"site\":\"C\",\"id\":\"11\",\"title\":\"C++\",\"year\":\"\",\"explicit_aliases\":[]},\n"
                         + "    {\"key\":\"C/12\",\"site\":\"C\",\"id\":\"12\",\"title\":\"C\",\"year\":\"\",\"explicit_aliases\":[]}\n"
-                        + "  ],\n"
-                        + "  \"checks\": [\n"
-                        + "    {\"query\":\"三体\",\"mode\":\"exact\",\"expected_keys\":[\"A/1\",\"B/3\"],\"ordered\":false},\n"
-                        + "    {\"query\":\"三体\",\"mode\":\"fuzzy\",\"top_group\":[\"A/1\",\"B/3\"],\"expected_additional\":[\"A/2\",\"A/4\",\"B/6\"],\"forbidden\":[\"B/5\",\"B/7\"]},\n"
-                        + "    {\"query\":\"三体\",\"mode\":\"exact\",\"site\":\"B\",\"expected_keys\":[\"B/3\"]},\n"
-                        + "    {\"query\":\"三体2\",\"mode\":\"exact\",\"expected_keys\":[\"A/2\"]},\n"
-                        + "    {\"query\":\"　ＡＬＩＥＮ　\",\"mode\":\"exact\",\"expected_keys\":[\"C/9\"]},\n"
-                        + "    {\"query\":\"C++\",\"mode\":\"exact\",\"expected_keys\":[\"C/11\"]},\n"
-                        + "    {\"query\":\"星际穿越\",\"mode\":\"exact\",\"expected_keys\":[\"C/8\"]},\n"
-                        + "    {\"query\":\"st\",\"mode\":\"exact\",\"expected_keys\":[]},\n"
-                        + "    {\"query\":\"santi\",\"mode\":\"fuzzy\",\"must_include\":[\"A/1\",\"B/3\"]},\n"
-                        + "    {\"query\":\"荒原之外\",\"mode\":\"exact\",\"expected_keys\":[]},\n"
-                        + "    {\"query\":\"   \",\"mode\":\"exact\",\"expected_keys\":[],\"source_calls\":0}\n"
                         + "  ]\n"
                         + "}";
         return new JSONObject(raw);
-    }
-
-    private static List<String> jsonStrings(JSONArray arr) {
-        List<String> out = new ArrayList<>();
-        if (arr == null) return out;
-        for (int i = 0; i < arr.length(); i++) out.add(arr.optString(i, ""));
-        return out;
     }
 
     private static void sourceChecks() throws Exception {
@@ -113,11 +91,14 @@ public final class TvSearchAcceptanceChecks {
         String key = store.id(config, first);
         Set<String> skipped = Collections.singleton(key);
         check(key.matches("[0-9a-f]{64}"), "check identities omit raw source data");
-        check(store.included(config, both, skipped).equals(Collections.singletonList(second)),
+        check(
+                store.included(config, both, skipped).equals(Collections.singletonList(second)),
                 "filter by source identity even when two sources have the same display name");
-        check(store.included(config, Collections.singletonList(first), skipped).isEmpty(),
+        check(
+                store.included(config, Collections.singletonList(first), skipped).isEmpty(),
                 "an entirely excluded group stays empty");
-        check(store.included(config, both, Collections.emptySet()).equals(both),
+        check(
+                store.included(config, both, Collections.emptySet()).equals(both),
                 "restoring an exclusion makes the source searchable again");
         Cms.Config other = new Cms.Config();
         other.origin = "fixture:subscription-b";
@@ -125,42 +106,77 @@ public final class TvSearchAcceptanceChecks {
         Cms.Site replacement = site("alpha", "同名源");
         replacement.api = "fixture:replacement";
         check(!store.id(config, replacement).equals(key), "edited endpoint starts untested");
-        check(TvSourceCheck.parse("{\"list\":[]}").isEmpty(), "empty search list is a valid response");
-        check(TvSourceCheck.parse("{\"list\":[{\"vod_id\":\"1\",\"vod_name\":\"西游记\"}]}").size() == 1,
+        check(
+                TvSourceCheck.parse("{\"list\":[]}").isEmpty(),
+                "empty search list is a valid response");
+        check(
+                TvSourceCheck.parse("{\"list\":[{\"vod_id\":\"1\",\"vod_name\":\"西游记\"}]}").size()
+                        == 1,
                 "normal source returns a parsed playable-title record");
-        for (String raw : Arrays.asList("<html>bad gateway</html>", "{\"error\":\"bad gateway\"}")) {
-            try { TvSourceCheck.parse(raw); throw new AssertionError("invalid payload accepted"); }
-            catch (Exception failure) { check(TvSourceCheck.error(failure) == TvSourceCheck.State.FAILED,
-                    "invalid HTML or JSON does not qualify as a responsive listing"); }
+        for (String raw :
+                Arrays.asList("<html>bad gateway</html>", "{\"error\":\"bad gateway\"}")) {
+            try {
+                TvSourceCheck.parse(raw);
+                throw new AssertionError("invalid payload accepted");
+            } catch (Exception failure) {
+                check(
+                        TvSourceCheck.error(failure) == TvSourceCheck.State.FAILED,
+                        "invalid HTML or JSON does not qualify as a responsive listing");
+            }
         }
-        try { TvSourceCheck.parse("{\"code\":401,\"list\":[]}"); throw new AssertionError("401 accepted"); }
-        catch (Exception auth) { check(TvSourceCheck.error(auth) == TvSourceCheck.State.AUTH,
-                "an authentication response with an empty list stays distinct"); }
-        check(TvSourceCheck.error(new java.io.IOException(new java.net.SocketTimeoutException()))
-                == TvSourceCheck.State.TIMEOUT, "nested socket timeout stays retryable");
-        check(!TvSourceCheck.State.AUTH.failedOrTimedOut() && !TvSourceCheck.State.EMPTY.failedOrTimedOut()
-                && TvSourceCheck.State.TIMEOUT.failedOrTimedOut(), "bulk skip preserves login and empty responses");
-        check(TvSourceCheck.Result.read(new TvSourceCheck.Result(TvSourceCheck.State.EMPTY, 34).encode()).ms == 34
-                && TvSourceCheck.Result.read("bad").state == TvSourceCheck.State.UNTESTED,
+        try {
+            TvSourceCheck.parse("{\"code\":401,\"list\":[]}");
+            throw new AssertionError("401 accepted");
+        } catch (Exception auth) {
+            check(
+                    TvSourceCheck.error(auth) == TvSourceCheck.State.AUTH,
+                    "an authentication response with an empty list stays distinct");
+        }
+        check(
+                TvSourceCheck.error(new java.io.IOException(new java.net.SocketTimeoutException()))
+                        == TvSourceCheck.State.TIMEOUT,
+                "nested socket timeout stays retryable");
+        check(
+                !TvSourceCheck.State.AUTH.failedOrTimedOut()
+                        && !TvSourceCheck.State.EMPTY.failedOrTimedOut()
+                        && TvSourceCheck.State.TIMEOUT.failedOrTimedOut(),
+                "bulk skip preserves login and empty responses");
+        check(
+                TvSourceCheck.Result.read(
+                                                new TvSourceCheck.Result(
+                                                                TvSourceCheck.State.EMPTY, 34)
+                                                        .encode())
+                                        .ms
+                                == 34
+                        && TvSourceCheck.Result.read("bad").state == TvSourceCheck.State.UNTESTED,
                 "stored result round trip and corrupt record recovery");
 
         testFullSourcePass();
-        for (String bad : Arrays.asList("{\"code\":503,\"list\":[]}", "{\"success\":false,\"list\":[]}")) {
-            try { TvSourceCheck.parse(bad); throw new AssertionError("error envelope accepted"); }
-            catch (Exception failure) {
-                check(TvSourceCheck.error(failure) == TvSourceCheck.State.FAILED,
+        for (String bad :
+                Arrays.asList("{\"code\":503,\"list\":[]}", "{\"success\":false,\"list\":[]}")) {
+            try {
+                TvSourceCheck.parse(bad);
+                throw new AssertionError("error envelope accepted");
+            } catch (Exception failure) {
+                check(
+                        TvSourceCheck.error(failure) == TvSourceCheck.State.FAILED,
                         "an error response with a list does not pass one-click verification");
             }
         }
 
         List<String> called = Collections.synchronizedList(new ArrayList<String>());
         CountDownLatch done = new CountDownLatch(1);
-        try (SearchCoordinator search = new SearchCoordinator((s, term) -> {
-                called.add(s.key);
-                return Collections.emptyList();
-            }, (s, videos, result) -> done.countDown())) {
+        try (SearchCoordinator search =
+                new SearchCoordinator(
+                        (s, term) -> {
+                            called.add(s.key);
+                            return Collections.emptyList();
+                        },
+                        (s, videos, result) -> done.countDown())) {
             search.start(store.included(config, both, skipped), "西游记");
-            check(done.await(4, TimeUnit.SECONDS) && called.equals(Collections.singletonList(second.key)),
+            check(
+                    done.await(4, TimeUnit.SECONDS)
+                            && called.equals(Collections.singletonList(second.key)),
                     "the search worker never invokes the excluded source");
         }
     }
@@ -178,37 +194,63 @@ public final class TvSearchAcceptanceChecks {
             if (i == 2) s.headers.put("Cookie", "fixture-other-account");
             if (i == 3) s.ext = "fixture-other-rule";
             if (i == 4) s.playUrl = "fixture:other-parser";
-            if (i >= 5 && i <= 8) { s.type = 3; s.api = "csp_fixture"; }
-            TvSourceCheck.State state = i == 0 || i == 8 ? TvSourceCheck.State.EMPTY
-                    : i == 9 ? TvSourceCheck.State.TIMEOUT : TvSourceCheck.State.HIT;
+            if (i >= 5 && i <= 8) {
+                s.type = 3;
+                s.api = "csp_fixture";
+            }
+            TvSourceCheck.State state =
+                    i == 0 || i == 8
+                            ? TvSourceCheck.State.EMPTY
+                            : i == 9 ? TvSourceCheck.State.TIMEOUT : TvSourceCheck.State.HIT;
             String evidence = i == 5 || i == 6 ? "recordsA" : i == 7 ? "recordsB" : "";
             config.sites.add(s);
             ids.put(s, s.key);
             results.put(s, new TvSourceCheck.Result(state, 50, pass, evidence));
         }
         Cms.Site emptyNative = config.sites.get(8);
-        results.put(emptyNative, new TvSourceCheck.Result(TvSourceCheck.State.EMPTY, 8, pass, "native-empty-v1"));
-        check(new TvSourceCheck.Result(TvSourceCheck.State.ENGINE_EXIT, 1, pass, "").checkedIn(pass)
-                && TvSourceCheck.State.ENGINE_EXIT.failedOrTimedOut()
-                && !TvSourceCheck.State.ENGINE_EXIT.responsive(), "an acknowledged interrupted native request is retryable and excluded");
+        results.put(
+                emptyNative,
+                new TvSourceCheck.Result(TvSourceCheck.State.EMPTY, 8, pass, "native-empty-v1"));
+        check(
+                new TvSourceCheck.Result(TvSourceCheck.State.ENGINE_EXIT, 1, pass, "")
+                                .checkedIn(pass)
+                        && TvSourceCheck.State.ENGINE_EXIT.failedOrTimedOut()
+                        && !TvSourceCheck.State.ENGINE_EXIT.responsive(),
+                "an acknowledged interrupted native request is retryable and excluded");
         Cms.Site tail = config.sites.get(1509);
         TvSourceCheck.Result last = results.get(tail);
         results.put(tail, new TvSourceCheck.Result(TvSourceCheck.State.BUSY, 0, pass, ""));
-        check(TvSourceCheck.finishFullPass(config, config.sites, ids, results, pass, skipped) == -1
-                && skipped.size() == 2, "a queued but unattempted source prevents applying a partial pass");
+        check(
+                TvSourceCheck.finishFullPass(config, config.sites, ids, results, pass, skipped)
+                                == -1
+                        && skipped.size() == 2,
+                "a queued but unattempted source prevents applying a partial pass");
         results.put(tail, new TvSourceCheck.Result(TvSourceCheck.State.HIT, 20, "older-pass", ""));
-        check(TvSourceCheck.finishFullPass(config, config.sites, ids, results, pass, skipped) == -1,
+        check(
+                TvSourceCheck.finishFullPass(config, config.sites, ids, results, pass, skipped)
+                        == -1,
                 "stale results cannot complete a fresh pass");
         results.put(tail, TvSourceCheck.Result.read(last.encode()));
-        check(TvSourceCheck.finishFullPass(config, config.sites, ids, results, pass, skipped) == 2,
+        check(
+                TvSourceCheck.finishFullPass(config, config.sites, ids, results, pass, skipped)
+                        == 2,
                 "all 1510 entries are assessed before two duplicate routes are dropped");
-        check(skipped.equals(new HashSet<>(Arrays.asList("outside", "source-0", "source-6", "source-9"))),
+        check(
+                skipped.equals(
+                        new HashSet<>(
+                                Arrays.asList("outside", "source-0", "source-6", "source-9"))),
                 "keeps distinct credentials, playback parsers, extension rules and script results");
-        results.put(config.sites.get(0), new TvSourceCheck.Result(TvSourceCheck.State.HIT, 8, pass, ""));
+        results.put(
+                config.sites.get(0),
+                new TvSourceCheck.Result(TvSourceCheck.State.HIT, 8, pass, ""));
         TvSourceCheck.finishFullPass(config, config.sites, ids, results, pass, skipped);
-        check(!skipped.contains("source-0") && skipped.contains("source-1"), "recovered faster duplicate becomes the representative");
-        check(TvSourceCheck.Result.read("HIT:27").state == TvSourceCheck.State.HIT
-                && !TvSourceCheck.Result.read("HIT:27").checkedIn(pass), "legacy health remains visible without proving this pass");
+        check(
+                !skipped.contains("source-0") && skipped.contains("source-1"),
+                "recovered faster duplicate becomes the representative");
+        check(
+                TvSourceCheck.Result.read("HIT:27").state == TvSourceCheck.State.HIT
+                        && !TvSourceCheck.Result.read("HIT:27").checkedIn(pass),
+                "legacy health remains visible without proving this pass");
     }
 
     private static void testAllMergedSitesAreProbed() throws Exception {
@@ -216,43 +258,178 @@ public final class TvSearchAcceptanceChecks {
         for (String group : Arrays.asList("a", "b")) {
             JSONArray sites = new JSONArray();
             for (int i = 0; i < 1500; i++) {
-                sites.put(new JSONObject().put("key", group + i).put("name", group + i)
-                        .put("type", 1).put("api", "https://fixture.invalid/search/" + i));
+                sites.put(
+                        new JSONObject()
+                                .put("key", group + i)
+                                .put("name", group + i)
+                                .put("type", 1)
+                                .put("api", "https://fixture.invalid/search/" + i));
             }
-            bundles.add(new SubscriptionManager.SourceBundle(group, "https://fixture.invalid/" + group,
-                    new JSONObject().put("sites", sites).toString(), 1L));
+            bundles.add(
+                    new SubscriptionManager.SourceBundle(
+                            group,
+                            "https://fixture.invalid/" + group,
+                            new JSONObject().put("sites", sites).toString(),
+                            1L));
         }
         Cms.Config config = SubscriptionManager.mergeSources(bundles).config;
-        check(config.sites.size() == 3000, "both imported subscriptions reach the check list in full");
+        check(
+                config.sites.size() == 3000,
+                "both imported subscriptions reach the check list in full");
         TvSourceCheck store = new TvSourceCheck();
         Map<Cms.Site, String> ids = new IdentityHashMap<>();
-        Map<Cms.Site, TvSourceCheck.Result> seen = Collections.synchronizedMap(new IdentityHashMap<>());
+        Map<Cms.Site, TvSourceCheck.Result> seen =
+                Collections.synchronizedMap(new IdentityHashMap<>());
         for (Cms.Site site : config.sites) ids.put(site, store.id(config, site));
         CountDownLatch done = new CountDownLatch(ids.size());
         AtomicInteger started = new AtomicInteger();
         String pass = "complete-3000";
-        try (SearchCoordinator runner = new SearchCoordinator((site, term) -> {
-            started.incrementAndGet();
-            return Collections.emptyList();
-        }, (site, videos, status) -> {
-            TvSourceCheck.State state = status == SearchCoordinator.Outcome.EMPTY
-                    ? TvSourceCheck.State.EMPTY : TvSourceCheck.State.BUSY;
-            seen.put(site, new TvSourceCheck.Result(state, 1, pass, ""));
-            done.countDown();
-        }, 8000, 120000, 1, 3)) {
+        try (SearchCoordinator runner =
+                new SearchCoordinator(
+                        (site, term) -> {
+                            started.incrementAndGet();
+                            return Collections.emptyList();
+                        },
+                        (site, videos, status) -> {
+                            TvSourceCheck.State state =
+                                    status == SearchCoordinator.Outcome.EMPTY
+                                            ? TvSourceCheck.State.EMPTY
+                                            : TvSourceCheck.State.BUSY;
+                            seen.put(site, new TvSourceCheck.Result(state, 1, pass, ""));
+                            done.countDown();
+                        },
+                        8000,
+                        120000,
+                        1,
+                        3)) {
             runner.start(config.sites, TvSourceCheck.TERM);
-            check(done.await(60, TimeUnit.SECONDS) && started.get() == 3000 && seen.size() == 3000,
+            check(
+                    done.await(60, TimeUnit.SECONDS)
+                            && started.get() == 3000
+                            && seen.size() == 3000,
                     "bounded workers actually invoke all 3000 sites before filtering");
         }
         Set<String> skipped = new HashSet<>();
-        check(TvSourceCheck.finishFullPass(config, config.sites, ids, seen, pass, skipped) == 1500
-                && store.included(config, config.sites, skipped).size() == 1500,
+        check(
+                TvSourceCheck.finishFullPass(config, config.sites, ids, seen, pass, skipped) == 1500
+                        && store.included(config, config.sites, skipped).size() == 1500,
                 "one representative per matching imported endpoint remains searchable");
     }
 
+    private static void testOriginalSourceResults() throws Exception {
+        List<String> terms = Collections.singletonList("哥斯拉2");
+        Cms.Video original = new Cms.Video();
+        original.id = "raw";
+        original.title = "Godzilla: King of the Monsters";
+        Cms.Video exact = new Cms.Video();
+        exact.id = "local";
+        exact.title = "哥斯拉2";
+        List<Cms.Video> videos =
+                SearchVariants.runVideos(
+                        "哥斯拉2",
+                        terms,
+                        TvSearchMatcher.SOURCE_VIDEOS,
+                        term -> Arrays.asList(original, exact, original));
+        check(
+                videos.equals(Arrays.asList(original, exact)),
+                "source results preserve order, alternative titles and unique IDs");
+        Cms.Video comic = new Cms.Video();
+        comic.id = "anime";
+        comic.title = "动漫版";
+        comic.tag = "动漫";
+        check(
+                SearchVariants.runVideos(
+                                "哥斯拉2",
+                                terms,
+                                TvSearchMatcher.SOURCE_VIDEOS,
+                                term -> Arrays.asList(comic, original))
+                        .equals(Arrays.asList(comic, original)),
+                "on-site order survives the paging pipeline's default ranking for mixed genres");
+        Cms.Site a = site("first", "片源甲"), b = site("later", "片源乙");
+        GlobalSearchScreen.SourceResult first =
+                new GlobalSearchScreen.SourceResult(a, videos, SearchCoordinator.Outcome.RESULT);
+        GlobalSearchScreen.SourceResult later =
+                new GlobalSearchScreen.SourceResult(
+                        b, Collections.singletonList(exact), SearchCoordinator.Outcome.RESULT);
+        List<TvSearchMatcher.Hit> hits =
+                TvSearchMatcher.sourceHits(Arrays.asList(first, later), "");
+        check(
+                hits.size() == 3
+                        && hits.get(0).video == original
+                        && hits.get(1).site == a
+                        && hits.get(2).site == b,
+                "late sources append without reranking an earlier native result set");
+        check(
+                GlobalSearchScreen.pendingSources(
+                                Arrays.asList(a, b), Collections.singletonMap(a.key, first))
+                        .equals(Collections.singletonList(b)),
+                "returning from details resumes only unfinished sites");
+        check(
+                TvSearchMatcher.sourceHits(Arrays.asList(first, later), b.key).size() == 1,
+                "source filters keep equally named editions from separate sites distinct");
+        List<String> requests = new ArrayList<>();
+        TvSearchPages page1 =
+                TvSearchPages.firstVideos(
+                        "哥斯拉Ⅱ",
+                        Collections.singletonList("哥斯拉Ⅱ"),
+                        TvSearchMatcher.SOURCE_VIDEOS,
+                        (term, page) -> {
+                            requests.add(term + ":" + page);
+                            Cms.Listing result = new Cms.Listing();
+                            result.page = page;
+                            result.pageCount = 2;
+                            result.videos.add(original);
+                            return result;
+                        },
+                        24,
+                        0);
+        TvSearchPages page2 =
+                page1.nextVideos(
+                        TvSearchMatcher.SOURCE_VIDEOS,
+                        (term, page) -> {
+                            requests.add(term + ":" + page);
+                            Cms.Listing result = new Cms.Listing();
+                            result.page = page;
+                            result.pageCount = 2;
+                            result.videos.add(exact);
+                            return result;
+                        },
+                        24,
+                        48);
+        check(
+                requests.equals(Arrays.asList("哥斯拉Ⅱ:1", "哥斯拉Ⅱ:2"))
+                        && page2.videos.equals(Arrays.asList(original, exact)),
+                "one unchanged keyword per page, preserving alternative titles and page order");
+    }
+
+    private static void testSearchDispatchOrder() {
+        TvSourceCheck check = new TvSourceCheck();
+        Cms.Config config = new Cms.Config();
+        Cms.Site slow = new Cms.Site(), fast = new Cms.Site(), unknown = new Cms.Site();
+        slow.key = "slow";
+        fast.key = "fast";
+        unknown.key = "unknown";
+        List<Cms.Site> declared = Arrays.asList(slow, unknown, fast);
+        check.prioritizeSearch(config, false, 0, declared, "", 100L);
+        check.recordSearchTiming(slow, SearchCoordinator.Outcome.TIMEOUT, 0L, 101L);
+        check.recordSearchTiming(fast, SearchCoordinator.Outcome.RESULT, 25L, 101L);
+        if (!check.prioritizeSearch(config, false, 0, declared, "", 102L)
+                .equals(Arrays.asList(fast, unknown, slow)))
+            throw new AssertionError("recent responsive source dispatches first without deleting slow ones");
+        if (!check.prioritizeSearch(config, false, 0, declared, "unknown", 103L)
+                .equals(Arrays.asList(unknown, fast, slow)))
+            throw new AssertionError("explicit focus takes precedence over recent latency");
+        if (!check.prioritizeSearch(config, false, 0, declared, "", 360_000L).equals(declared)
+                || !check.prioritizeSearch(config, true, 0, declared, "", 103L).equals(declared))
+            throw new AssertionError("dispatch samples expire and stay inside their privacy scope");
+        System.out.println("PASS recent search dispatch ordering, expiry and privacy isolation");
+    }
+
     public static void main(String[] args) throws Exception {
+        testSearchDispatchOrder();
         sourceChecks();
         testAllMergedSitesAreProbed();
+        testOriginalSourceResults();
         Path repoRoot = Paths.get(args.length > 0 ? args[0] : ".");
         Path casesPath =
                 args.length > 1 && !args[1].isEmpty()
@@ -331,179 +508,32 @@ public final class TvSearchAcceptanceChecks {
             corpusBySite.computeIfAbsent(sk, k -> new ArrayList<>()).add(parseRecordViaCms(rec));
         }
 
-        // Both historical storage formats must survive loading the screen and saving remote
-        // settings.
-        check(
-                TvSearchMatcher.Mode.fromPref(null) == TvSearchMatcher.Mode.EXACT
-                        && TvSearchMatcher.Mode.fromPref("") == TvSearchMatcher.Mode.EXACT
-                        && TvSearchMatcher.Mode.fromPref(9) == TvSearchMatcher.Mode.EXACT
-                        && TvSearchMatcher.Mode.fromPref(Boolean.FALSE)
-                                == TvSearchMatcher.Mode.EXACT,
-                "missing and malformed search preferences select exact search");
-        for (TvSearchMatcher.Mode mode : TvSearchMatcher.Mode.values()) {
-            int remoteValue = mode == TvSearchMatcher.Mode.EXACT ? 1 : 0;
-            check(
-                    mode.remoteValue == remoteValue
-                            && TvSearchMatcher.Mode.fromPref(remoteValue) == mode
-                            && TvSearchMatcher.Mode.fromPref(String.valueOf(remoteValue)) == mode
-                            && TvSearchMatcher.Mode.fromPref(mode.prefValue) == mode,
-                    "legacy integer, remote selector and persisted string agree for " + mode);
-        }
-
         JSONArray reportCases = new JSONArray();
-        JSONArray specChecks = spec.getJSONArray("checks");
-        for (int idx = 0; idx < specChecks.length(); idx++) {
-            JSONObject c = specChecks.getJSONObject(idx);
-            String query = c.getString("query");
-            TvSearchMatcher.Mode mode = TvSearchMatcher.Mode.fromPref(c.getString("mode"));
-            String filterSite = c.optString("site", "");
-
-            final AtomicInteger sourceCalls = new AtomicInteger();
-            List<String> recallTerms = TvSearchMatcher.buildRecallTerms(mode, query, phonetic);
-            List<GlobalSearchScreen.SourceResult> results = new ArrayList<>();
-            if (!recallTerms.isEmpty()) {
-                for (Map.Entry<String, Cms.Site> entry : sitesByKey.entrySet()) {
-                    final Cms.Site s = entry.getValue();
-                    final List<Cms.Video> siteCorpus = corpusBySite.get(s.key);
-                    TvSearchPages pages =
-                            TvSearchPages.firstVideos(
-                                    query,
-                                    recallTerms,
-                                    TvSearchMatcher.videoPredicate(mode, query, phonetic),
-                                    (term, page) -> {
-                                        sourceCalls.incrementAndGet();
-                                        Cms.Listing l = new Cms.Listing();
-                                        l.page = 1;
-                                        l.pageCount = 1;
-                                        // Simulates noisy CMS returning its entire synthetic bucket
-                                        l.videos.addAll(siteCorpus);
-                                        return l;
-                                    },
-                                    TvSearchPages.MAX_RESULTS);
-                    List<Cms.Video> ranked = new ArrayList<>(pages.videos);
-                    TvSearchMatcher.rankSourceVideos(mode, query, ranked, s.name, phonetic);
-                    results.add(
-                            new GlobalSearchScreen.SourceResult(
-                                    s,
-                                    ranked,
-                                    ranked.isEmpty()
-                                            ? SearchCoordinator.Outcome.EMPTY
-                                            : SearchCoordinator.Outcome.RESULT,
-                                    pages));
-                }
+        List<GlobalSearchScreen.SourceResult> nativeRows = new ArrayList<>();
+        for (Map.Entry<String, List<Cms.Video>> row : corpusBySite.entrySet()) {
+            nativeRows.add(
+                    new GlobalSearchScreen.SourceResult(
+                            sitesByKey.get(row.getKey()),
+                            row.getValue(),
+                            SearchCoordinator.Outcome.RESULT));
+        }
+        for (String key : sitesByKey.keySet()) {
+            List<TvSearchMatcher.Hit> displayed = TvSearchMatcher.sourceHits(nativeRows, key);
+            List<Cms.Video> expected = new ArrayList<>();
+            Set<String> seen = new LinkedHashSet<>();
+            for (Cms.Video item : corpusBySite.get(key)) {
+                if (TvSearchMatcher.isSourceVideo(item) && seen.add(item.id)) expected.add(item);
             }
-
-            List<TvSearchMatcher.RankedHit> hits =
-                    TvSearchMatcher.collectAndRank(mode, query, results, filterSite, "", phonetic);
-            List<String> actualKeys = new ArrayList<>();
-            List<String> actualTitles = new ArrayList<>();
-            JSONArray actualItems = new JSONArray();
-            for (TvSearchMatcher.RankedHit hit : hits) {
-                String k = hit.site.key + "/" + hit.video.id;
-                actualKeys.add(k);
-                actualTitles.add(hit.video.title);
-                actualItems.put(
-                        new JSONObject()
-                                .put("key", k)
-                                .put("site", hit.site.key)
-                                .put("id", hit.video.id)
-                                .put("title", hit.video.title)
-                                .put("year", hit.video.year == null ? "" : hit.video.year)
-                                .put("tier", hit.tier));
-            }
-
-            if (c.has("source_calls")) {
+            check(displayed.size() == expected.size(), "full site results: " + key);
+            for (int i = 0; i < expected.size(); i++) {
                 check(
-                        sourceCalls.get() == c.getInt("source_calls"),
-                        "case["
-                                + idx
-                                + "] query='"
-                                + query
-                                + "' source_calls=="
-                                + c.getInt("source_calls"));
+                        displayed.get(i).video == expected.get(i),
+                        "source order: " + key + " item " + i);
             }
-            if (c.has("expected_keys")) {
-                List<String> expected = jsonStrings(c.getJSONArray("expected_keys"));
-                boolean ordered = c.optBoolean("ordered", true);
-                if (ordered) {
-                    check(
-                            actualKeys.equals(expected),
-                            "case["
-                                    + idx
-                                    + "] exact ordered query='"
-                                    + query
-                                    + "' mode="
-                                    + mode.prefValue
-                                    + " got="
-                                    + actualKeys);
-                } else {
-                    check(
-                            actualKeys.size() == expected.size()
-                                    && new HashSet<>(actualKeys).equals(new HashSet<>(expected)),
-                            "case["
-                                    + idx
-                                    + "] exact set query='"
-                                    + query
-                                    + "' mode="
-                                    + mode.prefValue
-                                    + " got="
-                                    + actualKeys);
-                }
-            }
-            if (c.has("top_group")) {
-                List<String> top = jsonStrings(c.getJSONArray("top_group"));
-                check(
-                        actualKeys.size() >= top.size()
-                                && new HashSet<>(actualKeys.subList(0, top.size()))
-                                        .equals(new HashSet<>(top)),
-                        "case["
-                                + idx
-                                + "] fuzzy top_group first query='"
-                                + query
-                                + "' got="
-                                + actualKeys);
-            }
-            if (c.has("expected_additional")) {
-                List<String> add = jsonStrings(c.getJSONArray("expected_additional"));
-                check(
-                        actualKeys.containsAll(add),
-                        "case["
-                                + idx
-                                + "] fuzzy additional query='"
-                                + query
-                                + "' got="
-                                + actualKeys);
-            }
-            if (c.has("forbidden")) {
-                List<String> forbid = jsonStrings(c.getJSONArray("forbidden"));
-                for (String f : forbid) {
-                    check(
-                            !actualKeys.contains(f),
-                            "case[" + idx + "] forbidden excluded " + f + " query='" + query + "'");
-                }
-            }
-            if (c.has("must_include")) {
-                List<String> must = jsonStrings(c.getJSONArray("must_include"));
-                check(
-                        actualKeys.containsAll(must),
-                        "case[" + idx + "] must_include query='" + query + "' got=" + actualKeys);
-            }
-
-            reportCases.put(
-                    new JSONObject()
-                            .put("index", idx)
-                            .put("query", query)
-                            .put("mode", mode.prefValue)
-                            .put("site_filter", filterSite)
-                            .put("source_calls", sourceCalls.get())
-                            .put("actual_keys", new JSONArray(actualKeys))
-                            .put("actual_titles", new JSONArray(actualTitles))
-                            .put("items", actualItems)
-                            .put("passed", true));
+            reportCases.put(new JSONObject().put("site", key).put("displayed", displayed.size()));
         }
 
-        // Alias constraint check: removing explicit_aliases makes "星际穿越" -> 0 hits;
-        // description/actor never impersonate alias
+        // CMS alias parsing remains independent of native result admission.
         JSONObject noAliasItem =
                 new JSONObject()
                         .put("vod_id", "8")
@@ -522,21 +552,16 @@ public final class TvSearchAcceptanceChecks {
                         .videos
                         .get(0);
         check(
-                parsedNoAlias.aliases.isEmpty()
-                        && !TvSearchMatcher.matches(
-                                TvSearchMatcher.Mode.EXACT, "星际穿越", parsedNoAlias, phonetic)
-                        && !TvSearchMatcher.matches(
-                                TvSearchMatcher.Mode.FUZZY, "星际穿越", parsedNoAlias, phonetic),
-                "removing explicit_aliases yields 0 matches; description/actor/remarks never impersonate title");
+                parsedNoAlias.aliases.isEmpty() && TvSearchMatcher.isSourceVideo(parsedNoAlias),
+                "display an original title even without a local-language alias");
 
-        // Transition 1: Page 1 all irrelevant, Page 2 contains strict exact match -> bounded
-        // auto-advance finds it & keeps cursor
+        // Unusable records must never block a later playable page.
         AtomicInteger pagedCalls = new AtomicInteger();
         TvSearchPages paged =
                 TvSearchPages.firstVideos(
                         "三体",
                         Collections.singletonList("三体"),
-                        TvSearchMatcher.videoPredicate(TvSearchMatcher.Mode.EXACT, "三体", phonetic),
+                        TvSearchMatcher.SOURCE_VIDEOS,
                         (term, page) -> {
                             pagedCalls.incrementAndGet();
                             Cms.Listing l = new Cms.Listing();
@@ -545,10 +570,10 @@ public final class TvSearchAcceptanceChecks {
                             if (page == 1) {
                                 Cms.Video n1 = new Cms.Video();
                                 n1.id = "n1";
-                                n1.title = "流浪地球";
+                                n1.title = "";
                                 Cms.Video n2 = new Cms.Video();
                                 n2.id = "n2";
-                                n2.title = "三体2";
+                                n2.title = "";
                                 l.videos.add(n1);
                                 l.videos.add(n2);
                             } else if (page == 2) {
@@ -572,10 +597,10 @@ public final class TvSearchAcceptanceChecks {
                         && paged.videos.size() == 1
                         && "hit2".equals(paged.videos.get(0).id)
                         && paged.hasMore(),
-                "transition 1: page 1 all-noise advances to page 2 exact hit and preserves page 3 cursor");
+                "transition 1: page 1 all-noise advances to page 2 valid hit and preserves page 3 cursor");
         TvSearchPages pagedNext =
                 paged.nextVideos(
-                        TvSearchMatcher.videoPredicate(TvSearchMatcher.Mode.EXACT, "三体", phonetic),
+                        TvSearchMatcher.SOURCE_VIDEOS,
                         (term, page) -> {
                             Cms.Listing l = new Cms.Listing();
                             l.page = page;
@@ -616,10 +641,8 @@ public final class TvSearchAcceptanceChecks {
         b1.id = "1";
         b1.title = "三体";
         b1.year = "2008";
-        List<TvSearchMatcher.RankedHit> dedupHits =
-                TvSearchMatcher.collectAndRank(
-                        TvSearchMatcher.Mode.EXACT,
-                        "三体",
+        List<TvSearchMatcher.Hit> dedupHits =
+                TvSearchMatcher.sourceHits(
                         Arrays.asList(
                                 new GlobalSearchScreen.SourceResult(
                                         siteA,
@@ -629,54 +652,45 @@ public final class TvSearchAcceptanceChecks {
                                         siteB,
                                         Collections.singletonList(b1),
                                         SearchCoordinator.Outcome.RESULT)),
-                        "",
-                        "",
-                        phonetic);
+                        "");
         check(
                 dedupHits.size() == 2
                         && "A:1".equals(dedupHits.get(0).stableKey())
                         && "B:1".equals(dedupHits.get(1).stableKey()),
                 "transition 2b: same siteKey+vodId deduplicated; different site same vodId & title preserved");
 
-        // Transition 3: Rapid EXACT -> FUZZY -> EXACT drops late FUZZY response via serial + mode
-        // guard
+        // Subsequent queries supersede unfinished requests.
         final AtomicInteger currentSerial = new AtomicInteger(1);
-        final AtomicReference<TvSearchMatcher.Mode> currentMode =
-                new AtomicReference<>(TvSearchMatcher.Mode.FUZZY);
         final List<String> published = Collections.synchronizedList(new ArrayList<>());
         CountDownLatch slowEntered = new CountDownLatch(1);
         CountDownLatch releaseSlow = new CountDownLatch(1);
-        CountDownLatch fuzzyDelivered = new CountDownLatch(1);
-        final int fuzzySerial = currentSerial.incrementAndGet();
-        final TvSearchMatcher.Mode fuzzyMode = TvSearchMatcher.Mode.FUZZY;
-        SearchCoordinator fuzzyCoord =
+        CountDownLatch firstDelivered = new CountDownLatch(1);
+        final int firstSerial = currentSerial.incrementAndGet();
+        SearchCoordinator firstQuery =
                 new SearchCoordinator(
                         (s, q) -> {
                             slowEntered.countDown();
                             releaseSlow.await(2, TimeUnit.SECONDS);
                             Cms.Video v = new Cms.Video();
-                            v.id = "late_fuzzy";
+                            v.id = "late_result";
                             v.title = "三体2";
                             return Collections.singletonList(v);
                         },
                         (s, videos, o) -> {
-                            if (currentSerial.get() == fuzzySerial
-                                    && currentMode.get() == fuzzyMode) {
+                            if (currentSerial.get() == firstSerial) {
                                 for (Cms.Video v : videos) published.add(v.id);
                             }
-                            fuzzyDelivered.countDown();
+                            firstDelivered.countDown();
                         });
-        fuzzyCoord.start(Collections.singletonList(siteA), "三体");
-        check(slowEntered.await(2, TimeUnit.SECONDS), "transition 3: slow fuzzy worker entered");
-        // User switches back to EXACT before slow FUZZY finishes
-        currentMode.set(TvSearchMatcher.Mode.EXACT);
+        firstQuery.start(Collections.singletonList(siteA), "三体");
+        check(slowEntered.await(2, TimeUnit.SECONDS), "transition 3: slow source worker entered");
         currentSerial.incrementAndGet();
         releaseSlow.countDown();
-        fuzzyDelivered.await(2, TimeUnit.SECONDS);
-        fuzzyCoord.close();
+        firstDelivered.await(2, TimeUnit.SECONDS);
+        firstQuery.close();
         check(
                 published.isEmpty(),
-                "transition 3: late FUZZY callback dropped after switching back to EXACT");
+                "transition 3: old query callback is ignored after submitting a new one");
 
         // Responsive column layout policy check (720p / 1080p / 1.3x / wide)
         check(
@@ -686,14 +700,13 @@ public final class TvSearchAcceptanceChecks {
                         && GlobalSearchScreen.computeTvSearchColumns(440f, 1.0f) == 3,
                 "responsive Apple TV search wall columns adapt cleanly to width and 1.3x fontScale");
 
-        // R13 #1a: Page 1 & 2 repeat identical pinned unrelated item, Page 3 has exact hit -> found
-        // & bounded
+        // Bounded paging across repeated missing-title rows.
         AtomicInteger r13ThirdPageCalls = new AtomicInteger();
         TvSearchPages r13ThirdPage =
                 TvSearchPages.firstVideos(
                         "三体",
                         Collections.singletonList("三体"),
-                        TvSearchMatcher.videoPredicate(TvSearchMatcher.Mode.EXACT, "三体", phonetic),
+                        TvSearchMatcher.SOURCE_VIDEOS,
                         (term, page) -> {
                             r13ThirdPageCalls.incrementAndGet();
                             Cms.Listing l = new Cms.Listing();
@@ -702,7 +715,7 @@ public final class TvSearchAcceptanceChecks {
                             Cms.Video v = new Cms.Video();
                             if (page < 3) {
                                 v.id = "pinned";
-                                v.title = "无关推荐";
+                                v.title = "";
                             } else {
                                 v.id = "found";
                                 v.title = "三体";
@@ -715,7 +728,7 @@ public final class TvSearchAcceptanceChecks {
                 r13ThirdPageCalls.get() == 3
                         && r13ThirdPage.videos.size() == 1
                         && "found".equals(r13ThirdPage.videos.get(0).id),
-                "R13 #1a: skips repeated pinned unrelated page 1-2 and finds exact hit on page 3");
+                "R13 #1a: skips repeated unusable page 1-2 and finds valid hit on page 3");
 
         // R13 #1a-bounded: Endless repeating server still stops boundedly
         AtomicInteger r13EndlessCalls = new AtomicInteger();
@@ -723,7 +736,7 @@ public final class TvSearchAcceptanceChecks {
                 TvSearchPages.firstVideos(
                         "三体",
                         Collections.singletonList("三体"),
-                        TvSearchMatcher.videoPredicate(TvSearchMatcher.Mode.EXACT, "三体", phonetic),
+                        TvSearchMatcher.SOURCE_VIDEOS,
                         (term, page) -> {
                             r13EndlessCalls.incrementAndGet();
                             Cms.Listing l = new Cms.Listing();
@@ -731,7 +744,7 @@ public final class TvSearchAcceptanceChecks {
                             l.pageCount = 99;
                             Cms.Video v = new Cms.Video();
                             v.id = "pinned";
-                            v.title = "无关推荐";
+                            v.title = "";
                             l.videos.add(v);
                             return l;
                         },
@@ -740,53 +753,43 @@ public final class TvSearchAcceptanceChecks {
                 r13Endless.videos.isEmpty() && r13EndlessCalls.get() <= 3 && !r13Endless.hasMore(),
                 "R13 #1a-bounded: endless repeating irrelevant source terminates boundedly");
 
-        // R13 #1b: Page 2 enriches same ID with explicit alias -> admitted & shown once
+        // A later page can fill in a missing on-site title for an earlier ID.
         TvSearchPages r13Enriched =
                 TvSearchPages.firstVideos(
                         "三体",
                         Collections.singletonList("三体"),
-                        TvSearchMatcher.videoPredicate(TvSearchMatcher.Mode.EXACT, "三体", phonetic),
+                        TvSearchMatcher.SOURCE_VIDEOS,
                         (term, page) -> {
                             Cms.Listing l = new Cms.Listing();
                             l.page = page;
                             l.pageCount = 2;
                             Cms.Video v = new Cms.Video();
                             v.id = "same";
-                            v.title = "Three Body";
-                            if (page == 2) v.aliases.add("三体");
+                            v.title = page == 2 ? "Three Body" : "";
                             l.videos.add(v);
                             return l;
                         },
                         TvSearchPages.MAX_RESULTS);
         check(
                 r13Enriched.videos.size() == 1 && "same".equals(r13Enriched.videos.get(0).id),
-                "R13 #1b: same video ID enriched with full alias on page 2 is re-evaluated and admitted once");
+                "R13 #1b: same video ID enriched with title on page 2 is re-evaluated and admitted once");
 
-        // R13 #1c: Singular string alias with slash stays intact ("Face/Off" -> 1, "Face" -> 0,
-        // "Off" -> 0)
+        // The CMS retains punctuation in alias metadata.
         Cms.Listing faceOffListing =
                 Cms.listing(
                         "{\"page\":1,\"pagecount\":1,\"list\":[{\"vod_id\":\"f1\",\"vod_name\":\"变脸\",\"alias\":\"Face/Off\"}]}");
         Cms.Video faceOff = faceOffListing.videos.get(0);
         check(
-                faceOff.aliases.size() == 1
-                        && "Face/Off".equals(faceOff.aliases.get(0))
-                        && TvSearchMatcher.matches(
-                                TvSearchMatcher.Mode.EXACT, "Face/Off", faceOff, phonetic)
-                        && !TvSearchMatcher.matches(
-                                TvSearchMatcher.Mode.EXACT, "Face", faceOff, phonetic)
-                        && !TvSearchMatcher.matches(
-                                TvSearchMatcher.Mode.EXACT, "Off", faceOff, phonetic),
-                "R13 #1c: singular string alias preserves slash punctuation (Face/Off=1, Face=0, Off=0)");
+                faceOff.aliases.size() == 1 && "Face/Off".equals(faceOff.aliases.get(0)),
+                "CMS preserves a slash in an alias");
 
-        // R13 #2: Fuzzy search ranks BEFORE low-RAM per-source cap truncation (200-site cap == 4)
+        // Source order survives truncation on low-memory televisions.
         int lowRamCap = TvSearchBudget.initialPerSourceCap(200, true, true);
-        TvSearchPages r13FuzzyCap =
+        TvSearchPages r13NativeCap =
                 TvSearchPages.firstVideos(
                         "三体",
-                        TvSearchMatcher.buildRecallTerms(
-                                TvSearchMatcher.Mode.FUZZY, "三体", phonetic),
-                        TvSearchMatcher.videoPredicate(TvSearchMatcher.Mode.FUZZY, "三体", phonetic),
+                        Collections.singletonList("三体"),
+                        TvSearchMatcher.SOURCE_VIDEOS,
                         (term, page) -> {
                             Cms.Listing l = new Cms.Listing();
                             l.page = 1;
@@ -810,20 +813,19 @@ public final class TvSearchAcceptanceChecks {
                         lowRamCap);
         check(
                 lowRamCap == 4
-                        && r13FuzzyCap.videos.size() == 4
-                        && "exact-alias".equals(r13FuzzyCap.videos.get(0).id),
-                "R13 #2: fuzzy search ranks full alias #1 BEFORE applying low-RAM 200-site cap=4 truncation");
+                        && r13NativeCap.videos.size() == 4
+                        && "p1".equals(r13NativeCap.videos.get(0).id),
+                "low-RAM cap=4 retains the first four records from the site");
 
         // R13 #3: Pagination focus resolution stays on first newly added card (#25) or anchor,
         // never 0
-        List<TvSearchMatcher.RankedHit> hits48 = new ArrayList<>();
+        List<TvSearchMatcher.Hit> hits48 = new ArrayList<>();
         Set<String> prev24 = new LinkedHashSet<>();
         for (int i = 0; i < 48; i++) {
             Cms.Video v = new Cms.Video();
             v.id = "v" + i;
             v.title = "三体" + i;
-            TvSearchMatcher.RankedHit rh =
-                    new TvSearchMatcher.RankedHit(siteA, v, 1, false, false, false, 0, i);
+            TvSearchMatcher.Hit rh = new TvSearchMatcher.Hit(siteA, v);
             hits48.add(rh);
             if (i < 24) prev24.add(rh.stableKey());
         }
@@ -840,14 +842,12 @@ public final class TvSearchAcceptanceChecks {
         // calls
         for (String blankQ : new String[] {"   ", "\u3000", "\u00a0", " \u3000\u00a0 "}) {
             AtomicInteger blankCalls = new AtomicInteger();
-            List<String> terms =
-                    TvSearchMatcher.buildRecallTerms(TvSearchMatcher.Mode.EXACT, blankQ, phonetic);
+            List<String> terms = Collections.singletonList(blankQ);
             TvSearchPages blankPages =
                     TvSearchPages.firstVideos(
                             blankQ,
                             terms,
-                            TvSearchMatcher.videoPredicate(
-                                    TvSearchMatcher.Mode.EXACT, blankQ, phonetic),
+                            TvSearchMatcher.SOURCE_VIDEOS,
                             (term, page) -> {
                                 blankCalls.incrementAndGet();
                                 return new Cms.Listing();
@@ -855,7 +855,6 @@ public final class TvSearchAcceptanceChecks {
                             TvSearchPages.MAX_RESULTS);
             check(
                     TvSearchMatcher.isBlankQuery(blankQ)
-                            && terms.isEmpty()
                             && blankCalls.get() == 0
                             && blankPages.videos.isEmpty(),
                     "R13 #4: Unicode blank query produces 0 recall terms and 0 source calls");
@@ -870,8 +869,7 @@ public final class TvSearchAcceptanceChecks {
         // R14 #1: 200-site low-RAM cap=4 auto-advance MUST preserve remainder on page 2 and page 3
         // cursor
         int r14LowRamCap = TvSearchBudget.initialPerSourceCap(200, true, true);
-        SearchVariants.VideoMatch exactSanti =
-                TvSearchMatcher.videoPredicate(TvSearchMatcher.Mode.EXACT, "三体", phonetic);
+        SearchVariants.VideoMatch sourceVideos = TvSearchMatcher.SOURCE_VIDEOS;
         for (int[] r14Spec : new int[][] {{1, 5, 6}, {1, 4, 5}, {0, 5, 11}}) {
             final boolean noiseFirst = r14Spec[0] == 1;
             final int secondPageMatches = r14Spec[1];
@@ -888,7 +886,7 @@ public final class TvSearchAcceptanceChecks {
                         for (int i = 1; i <= cnt; i++) {
                             Cms.Video v = new Cms.Video();
                             v.id = "p" + pageNum + "-" + i;
-                            v.title = (pageNum == 1 && noiseFirst) ? "无关推荐" : "三体";
+                            v.title = (pageNum == 1 && noiseFirst) ? "" : "三体";
                             l.videos.add(v);
                         }
                         return l;
@@ -897,7 +895,7 @@ public final class TvSearchAcceptanceChecks {
                     TvSearchPages.firstVideos(
                             "三体",
                             Collections.singletonList("三体"),
-                            exactSanti,
+                            sourceVideos,
                             budgetFetch,
                             r14LowRamCap);
             check(
@@ -910,7 +908,7 @@ public final class TvSearchAcceptanceChecks {
                             + secondPageMatches
                             + ")");
             for (int step = 0; step < 4 && pg.hasMore(); step++) {
-                pg = pg.nextVideos(exactSanti, budgetFetch, 16, 100);
+                pg = pg.nextVideos(sourceVideos, budgetFetch, 16, 100);
             }
             Set<String> uniqueIds = new LinkedHashSet<>();
             for (Cms.Video v : pg.videos) uniqueIds.add(v.id);
@@ -940,9 +938,7 @@ public final class TvSearchAcceptanceChecks {
                 GlobalSearchScreen.shouldApplyPaginationViewUpdate("", "", 1, 1),
                 "R14 #3: staying on 全部 applies pagination limit/focus");
 
-        // R15 P2: Late higher-tier full match arriving while user is focused on card #24 (A:p24)
-        // in "全部" MUST NOT evict A:p24 or shift its index; active re-search / staying on A ranks
-        // full match #1!
+        // Later pages append while preserving the active card and filter focus.
         {
             List<Cms.Video> aInit = new ArrayList<>();
             for (int i = 1; i <= 24; i++) {
@@ -959,8 +955,7 @@ public final class TvSearchAcceptanceChecks {
                             siteB,
                             Collections.singletonList(bBonus),
                             SearchCoordinator.Outcome.RESULT);
-            SearchVariants.VideoMatch fuzzyPred =
-                    TvSearchMatcher.videoPredicate(TvSearchMatcher.Mode.FUZZY, "三体", phonetic);
+            SearchVariants.VideoMatch nativeOrder = TvSearchMatcher.SOURCE_VIDEOS;
             TvSearchPages.Fetch strongLateFetch =
                     (term, page) -> {
                         Cms.Listing l = new Cms.Listing();
@@ -978,11 +973,13 @@ public final class TvSearchAcceptanceChecks {
                     };
             TvSearchPages firstA =
                     TvSearchPages.firstVideos(
-                            "三体", Collections.singletonList("三体"), fuzzyPred, strongLateFetch, 24);
-            List<TvSearchMatcher.RankedHit> beforeRanked =
-                    TvSearchMatcher.collectAndRank(
-                            TvSearchMatcher.Mode.FUZZY,
                             "三体",
+                            Collections.singletonList("三体"),
+                            nativeOrder,
+                            strongLateFetch,
+                            24);
+            List<TvSearchMatcher.Hit> beforeRanked =
+                    TvSearchMatcher.sourceHits(
                             Arrays.asList(
                                     new GlobalSearchScreen.SourceResult(
                                             siteA,
@@ -990,22 +987,18 @@ public final class TvSearchAcceptanceChecks {
                                             SearchCoordinator.Outcome.RESULT,
                                             firstA),
                                     otherB),
-                            "",
-                            "",
-                            phonetic);
-            List<TvSearchMatcher.RankedHit> beforeVis =
+                            "");
+            List<TvSearchMatcher.Hit> beforeVis =
                     GlobalSearchScreen.projectVisibleHits(
                             beforeRanked, 24, Collections.emptyList(), "", false);
             List<String> prevKeys24 = new ArrayList<>();
-            for (TvSearchMatcher.RankedHit h : beforeVis) prevKeys24.add(h.stableKey());
+            for (TvSearchMatcher.Hit h : beforeVis) prevKeys24.add(h.stableKey());
             String focused24 = prevKeys24.get(23);
 
-            // 1) Late higher-tier exact hit while user switched to "全部" and focused A:p24
-            TvSearchPages secondA = firstA.nextVideos(fuzzyPred, strongLateFetch, 16, 100);
-            List<TvSearchMatcher.RankedHit> afterStrongRanked =
-                    TvSearchMatcher.collectAndRank(
-                            TvSearchMatcher.Mode.FUZZY,
-                            "三体",
+            // 1) Late higher-tier valid hit while user switched to "全部" and focused A:p24
+            TvSearchPages secondA = firstA.nextVideos(nativeOrder, strongLateFetch, 16, 100);
+            List<TvSearchMatcher.Hit> afterStrongRanked =
+                    TvSearchMatcher.sourceHits(
                             Arrays.asList(
                                     new GlobalSearchScreen.SourceResult(
                                             siteA,
@@ -1013,50 +1006,42 @@ public final class TvSearchAcceptanceChecks {
                                             SearchCoordinator.Outcome.RESULT,
                                             secondA),
                                     otherB),
-                            "",
-                            "",
-                            phonetic);
-            List<TvSearchMatcher.RankedHit> afterStrongVis =
+                            "");
+            List<TvSearchMatcher.Hit> afterStrongVis =
                     GlobalSearchScreen.projectVisibleHits(
                             afterStrongRanked, 24, prevKeys24, focused24, true);
             List<String> afterStrongKeys = new ArrayList<>();
-            for (TvSearchMatcher.RankedHit h : afterStrongVis) afterStrongKeys.add(h.stableKey());
+            for (TvSearchMatcher.Hit h : afterStrongVis) afterStrongKeys.add(h.stableKey());
             check(
                     "A:p24".equals(focused24)
                             && secondA.videos.size() == 25
-                            && "A:late_exact".equals(afterStrongRanked.get(0).stableKey())
+                            && "A:late_exact".equals(afterStrongRanked.get(24).stableKey())
                             && afterStrongVis.size() == 24
                             && afterStrongKeys.indexOf("A:p24") == 23
                             && "A:p1".equals(afterStrongKeys.get(0)),
-                    "R15 P2a: late full match enters cache & ranks #1 in ranked, while focused A:p24 stays at index 23");
+                    "later native result appends after A:p24, which retains focus");
 
-            // 2) Active re-search / leaving wall (preserveFocusedPosition=false) puts full match
-            // #1!
-            List<TvSearchMatcher.RankedHit> activeResearchVis =
+            List<TvSearchMatcher.Hit> activeResearchVis =
                     GlobalSearchScreen.projectVisibleHits(
                             afterStrongRanked, 24, Collections.emptyList(), "", false);
             check(
                     activeResearchVis.size() == 24
-                            && "A:late_exact".equals(activeResearchVis.get(0).stableKey()),
-                    "R15 P2b: active re-search / filter refresh ranks late full match 《三体》 #1");
+                            && "A:p1".equals(activeResearchVis.get(0).stableKey()),
+                    "filter refresh keeps the first on-site result");
 
             // 3) Staying on source A (pendingPaginationFocus -> preserveFocusedPosition=false,
             // limit=48)
             // reveals and focuses newly added full match A:late_exact!
-            List<TvSearchMatcher.RankedHit> stayOnARanked =
-                    TvSearchMatcher.collectAndRank(
-                            TvSearchMatcher.Mode.FUZZY,
-                            "三体",
+            List<TvSearchMatcher.Hit> stayOnARanked =
+                    TvSearchMatcher.sourceHits(
                             Collections.singletonList(
                                     new GlobalSearchScreen.SourceResult(
                                             siteA,
                                             secondA.videos,
                                             SearchCoordinator.Outcome.RESULT,
                                             secondA)),
-                            "A",
-                            "",
-                            phonetic);
-            List<TvSearchMatcher.RankedHit> stayOnAVis =
+                            "A");
+            List<TvSearchMatcher.Hit> stayOnAVis =
                     GlobalSearchScreen.projectVisibleHits(
                             stayOnARanked, 48, prevKeys24, focused24, false);
             int stayTargetIdx =
@@ -1064,9 +1049,9 @@ public final class TvSearchAcceptanceChecks {
                             stayOnAVis, new LinkedHashSet<>(prevKeys24), 24, focused24);
             check(
                     stayOnAVis.size() == 25
-                            && "A:late_exact".equals(stayOnAVis.get(0).stableKey())
-                            && stayTargetIdx == 0,
-                    "R15 P2c: staying on original source A expands to 25 and focuses newly arrived 《三体》 at index 0");
+                            && "A:late_exact".equals(stayOnAVis.get(24).stableKey())
+                            && stayTargetIdx == 24,
+                    "explicit next page focuses the first newly added card");
 
             // 4) Late same-tier prefix hit keeps A:p24 at index 23 cleanly
             TvSearchPages.Fetch sameTierFetch =
@@ -1084,11 +1069,9 @@ public final class TvSearchAcceptanceChecks {
                         }
                         return l;
                     };
-            TvSearchPages secondSame = firstA.nextVideos(fuzzyPred, sameTierFetch, 16, 100);
-            List<TvSearchMatcher.RankedHit> afterSameRanked =
-                    TvSearchMatcher.collectAndRank(
-                            TvSearchMatcher.Mode.FUZZY,
-                            "三体",
+            TvSearchPages secondSame = firstA.nextVideos(nativeOrder, sameTierFetch, 16, 100);
+            List<TvSearchMatcher.Hit> afterSameRanked =
+                    TvSearchMatcher.sourceHits(
                             Arrays.asList(
                                     new GlobalSearchScreen.SourceResult(
                                             siteA,
@@ -1096,14 +1079,12 @@ public final class TvSearchAcceptanceChecks {
                                             SearchCoordinator.Outcome.RESULT,
                                             secondSame),
                                     otherB),
-                            "",
-                            "",
-                            phonetic);
-            List<TvSearchMatcher.RankedHit> afterSameVis =
+                            "");
+            List<TvSearchMatcher.Hit> afterSameVis =
                     GlobalSearchScreen.projectVisibleHits(
                             afterSameRanked, 24, prevKeys24, focused24, true);
             List<String> afterSameKeys = new ArrayList<>();
-            for (TvSearchMatcher.RankedHit h : afterSameVis) afterSameKeys.add(h.stableKey());
+            for (TvSearchMatcher.Hit h : afterSameVis) afterSameKeys.add(h.stableKey());
             check(
                     secondSame.videos.size() == 25
                             && afterSameVis.size() == 24
@@ -1118,8 +1099,7 @@ public final class TvSearchAcceptanceChecks {
         // protection.
         {
             final String q = "三体";
-            final SearchVariants.VideoMatch fuzzyPred =
-                    TvSearchMatcher.videoPredicate(TvSearchMatcher.Mode.FUZZY, q, null);
+            final SearchVariants.VideoMatch nativeOrder = TvSearchMatcher.SOURCE_VIDEOS;
             final int cap = TvSearchBudget.globalCap(true, true);
             final int step = TvSearchBudget.pageStepCap(true, true);
             final int perSource = TvSearchBudget.initialPerSourceCap(15, true, true);
@@ -1152,7 +1132,7 @@ public final class TvSearchAcceptanceChecks {
                             TvSearchPages.firstVideos(
                                     q,
                                     Collections.singletonList(q),
-                                    fuzzyPred,
+                                    nativeOrder,
                                     (term, page) -> {
                                         Cms.Listing l = new Cms.Listing();
                                         l.page = page;
@@ -1172,19 +1152,13 @@ public final class TvSearchAcceptanceChecks {
                             new GlobalSearchScreen.SourceResult(
                                     s, first.videos, SearchCoordinator.Outcome.RESULT, first));
                 }
-                List<TvSearchMatcher.RankedHit> aBeforeRanked =
-                        TvSearchMatcher.collectAndRank(
-                                TvSearchMatcher.Mode.FUZZY,
-                                q,
-                                new ArrayList<>(sources.values()),
-                                "A",
-                                "",
-                                null);
-                List<TvSearchMatcher.RankedHit> aBeforeVis =
+                List<TvSearchMatcher.Hit> aBeforeRanked =
+                        TvSearchMatcher.sourceHits(new ArrayList<>(sources.values()), "A");
+                List<TvSearchMatcher.Hit> aBeforeVis =
                         GlobalSearchScreen.projectVisibleHits(
                                 aBeforeRanked, 24, Collections.emptyList(), "", false);
                 List<String> aBeforeKeys = new ArrayList<>();
-                for (TvSearchMatcher.RankedHit h : aBeforeVis) aBeforeKeys.add(h.stableKey());
+                for (TvSearchMatcher.Hit h : aBeforeVis) aBeforeKeys.add(h.stableKey());
                 String focused24 = aBeforeKeys.get(23);
 
                 // User requested network next page on B, switched to A and focused A:p24, now B
@@ -1192,7 +1166,7 @@ public final class TvSearchAcceptanceChecks {
                 GlobalSearchScreen.SourceResult bPrev = sources.get("B");
                 TvSearchPages bPage2 =
                         bPrev.pages.nextVideos(
-                                fuzzyPred,
+                                nativeOrder,
                                 (term, page) -> {
                                     Cms.Listing l = new Cms.Listing();
                                     l.page = page;
@@ -1221,25 +1195,19 @@ public final class TvSearchAcceptanceChecks {
                 for (GlobalSearchScreen.SourceResult sr : sources.values()) {
                     totalAfter += sr.videos.size();
                 }
-                List<TvSearchMatcher.RankedHit> aAfterRanked =
-                        TvSearchMatcher.collectAndRank(
-                                TvSearchMatcher.Mode.FUZZY,
-                                q,
-                                new ArrayList<>(sources.values()),
-                                "A",
-                                "",
-                                null);
-                List<TvSearchMatcher.RankedHit> aAfterVis =
+                List<TvSearchMatcher.Hit> aAfterRanked =
+                        TvSearchMatcher.sourceHits(new ArrayList<>(sources.values()), "A");
+                List<TvSearchMatcher.Hit> aAfterVis =
                         GlobalSearchScreen.projectVisibleHits(
                                 aAfterRanked, 24, aBeforeKeys, focused24, true);
                 List<String> aAfterKeys = new ArrayList<>();
-                for (TvSearchMatcher.RankedHit h : aAfterVis) aAfterKeys.add(h.stableKey());
+                for (TvSearchMatcher.Hit h : aAfterVis) aAfterKeys.add(h.stableKey());
                 GlobalSearchScreen.SourceResult aAfter = sources.get("A");
                 GlobalSearchScreen.SourceResult bAfter = sources.get("B");
                 // Returning to B must still be able to fetch page 3!
                 TvSearchPages bPage3 =
                         bAfter.pages.nextVideos(
-                                fuzzyPred,
+                                nativeOrder,
                                 (term, page) -> {
                                     Cms.Listing l = new Cms.Listing();
                                     l.page = page;
@@ -1306,14 +1274,14 @@ public final class TvSearchAcceptanceChecks {
                         };
                 TvSearchPages bPages =
                         TvSearchPages.firstVideos(
-                                q, Collections.singletonList(q), fuzzyPred, bigFetch, 60);
+                                q, Collections.singletonList(q), nativeOrder, bigFetch, 60);
                 for (int k = 0; k < 4; k++)
-                    bPages = bPages.nextVideos(fuzzyPred, bigFetch, 60, cap); // 300
+                    bPages = bPages.nextVideos(nativeOrder, bigFetch, 60, cap); // 300
                 TvSearchPages aPages =
                         TvSearchPages.firstVideos(
-                                q, Collections.singletonList(q), fuzzyPred, bigFetch, 60);
+                                q, Collections.singletonList(q), nativeOrder, bigFetch, 60);
                 for (int k = 0; k < 9; k++)
-                    aPages = aPages.nextVideos(fuzzyPred, bigFetch, 60, cap); // 600
+                    aPages = aPages.nextVideos(nativeOrder, bigFetch, 60, cap); // 600
                 twoSrc.put(
                         "B",
                         new GlobalSearchScreen.SourceResult(
@@ -1331,7 +1299,7 @@ public final class TvSearchAcceptanceChecks {
                 List<String> aVisKeys = new ArrayList<>();
                 for (int i = 1; i <= 24; i++) aVisKeys.add("A:p" + i);
                 TvSearchPages bNext =
-                        bPages.nextVideos(fuzzyPred, bigFetch, 60, cap); // 360 -> total 960
+                        bPages.nextVideos(nativeOrder, bigFetch, 60, cap); // 360 -> total 960
                 twoSrc.put(
                         "B",
                         new GlobalSearchScreen.SourceResult(
@@ -1343,7 +1311,7 @@ public final class TvSearchAcceptanceChecks {
                         TvSearchBudget.enforceGlobalResultsCap(twoSrc, "A", "B", aVisKeys, cap);
                 int tot2 = twoSrc.get("A").videos.size() + twoSrc.get("B").videos.size();
                 TvSearchPages bResume =
-                        twoSrc.get("B").pages.nextVideos(fuzzyPred, bigFetch, 60, cap);
+                        twoSrc.get("B").pages.nextVideos(nativeOrder, bigFetch, 60, cap);
                 check(
                         ev2
                                 && tot2 == 900
@@ -1367,7 +1335,7 @@ public final class TvSearchAcceptanceChecks {
                             TvSearchPages.firstVideos(
                                     q,
                                     Collections.singletonList(q),
-                                    fuzzyPred,
+                                    nativeOrder,
                                     (term, page) -> {
                                         Cms.Listing l = new Cms.Listing();
                                         l.page = page;
@@ -1395,7 +1363,7 @@ public final class TvSearchAcceptanceChecks {
                 GlobalSearchScreen.SourceResult b0 = allTab.get("B");
                 TvSearchPages b2 =
                         b0.pages.nextVideos(
-                                fuzzyPred,
+                                nativeOrder,
                                 (term, page) -> {
                                     Cms.Listing l = new Cms.Listing();
                                     l.page = page;
@@ -1447,7 +1415,7 @@ public final class TvSearchAcceptanceChecks {
                             TvSearchPages.firstVideos(
                                     q,
                                     Collections.singletonList(q),
-                                    fuzzyPred,
+                                    nativeOrder,
                                     (term, page) -> {
                                         Cms.Listing l = new Cms.Listing();
                                         l.page = page;
@@ -1470,14 +1438,8 @@ public final class TvSearchAcceptanceChecks {
                                     SearchCoordinator.Outcome.RESULT,
                                     first));
                 }
-                List<TvSearchMatcher.RankedHit> allRanked =
-                        TvSearchMatcher.collectAndRank(
-                                TvSearchMatcher.Mode.FUZZY,
-                                q,
-                                new ArrayList<>(all900.values()),
-                                "",
-                                "",
-                                phonetic);
+                List<TvSearchMatcher.Hit> allRanked =
+                        TvSearchMatcher.sourceHits(new ArrayList<>(all900.values()), "");
                 int netCallsOnAll = 0;
                 for (int click = 0; click < 3; click++) {
                     GlobalSearchScreen.SourceResult cand =
@@ -1495,7 +1457,7 @@ public final class TvSearchAcceptanceChecks {
                 List<Integer> bControlPages = new ArrayList<>();
                 TvSearchPages bPage2 =
                         singleBNext.pages.nextVideos(
-                                fuzzyPred,
+                                nativeOrder,
                                 (term, page) -> {
                                     bControlPages.add(page);
                                     Cms.Listing l = new Cms.Listing();
@@ -1557,7 +1519,7 @@ public final class TvSearchAcceptanceChecks {
                                     TvSearchPages.firstVideos(
                                             q,
                                             Collections.singletonList(q),
-                                            fuzzyPred,
+                                            nativeOrder,
                                             (term, page) -> {
                                                 Cms.Listing l = new Cms.Listing();
                                                 l.page = page;
@@ -1586,20 +1548,16 @@ public final class TvSearchAcceptanceChecks {
                                             SearchCoordinator.Outcome.RESULT,
                                             first));
                         }
-                        List<TvSearchMatcher.RankedHit> rankedBefore =
-                                TvSearchMatcher.collectAndRank(
-                                        TvSearchMatcher.Mode.FUZZY,
-                                        q,
-                                        new ArrayList<>(map.values()),
-                                        "",
-                                        "",
-                                        phonetic);
-                        List<TvSearchMatcher.RankedHit> visBefore =
-                                GlobalSearchScreen.projectVisibleHits(
-                                        rankedBefore, 24, Collections.emptyList(), "", false);
+                        List<TvSearchMatcher.Hit> rankedBefore =
+                                TvSearchMatcher.sourceHits(new ArrayList<>(map.values()), "");
+                        // Simulate scrolling the All wall to the first row of the last responding
+                        // site.
+                        int visibleOffset = rankedBefore.size() - map.get(specialKey).videos.size();
+                        List<TvSearchMatcher.Hit> visBefore =
+                                rankedBefore.subList(visibleOffset, visibleOffset + 24);
                         List<String> visKeysBefore = new ArrayList<>();
                         List<TvSearchBudget.ProtectedItem> visItemsBefore = new ArrayList<>();
-                        for (TvSearchMatcher.RankedHit h : visBefore) {
+                        for (TvSearchMatcher.Hit h : visBefore) {
                             visKeysBefore.add(h.stableKey());
                             visItemsBefore.add(
                                     new TvSearchBudget.ProtectedItem(h.site.key, h.video.id));
@@ -1608,7 +1566,7 @@ public final class TvSearchAcceptanceChecks {
                         GlobalSearchScreen.SourceResult bSrc = map.get("B");
                         TvSearchPages bNext =
                                 bSrc.pages.nextVideos(
-                                        fuzzyPred,
+                                        nativeOrder,
                                         (term, page) -> {
                                             Cms.Listing l = new Cms.Listing();
                                             l.page = page;
@@ -1645,20 +1603,20 @@ public final class TvSearchAcceptanceChecks {
                         for (GlobalSearchScreen.SourceResult sr : map.values()) {
                             totalAfter += sr.videos.size();
                         }
-                        List<TvSearchMatcher.RankedHit> rankedAfter =
-                                TvSearchMatcher.collectAndRank(
-                                        TvSearchMatcher.Mode.FUZZY,
-                                        q,
-                                        new ArrayList<>(map.values()),
-                                        "",
-                                        "",
-                                        phonetic);
-                        List<TvSearchMatcher.RankedHit> visAfter =
+                        List<TvSearchMatcher.Hit> rankedAfter =
+                                TvSearchMatcher.sourceHits(new ArrayList<>(map.values()), "");
+                        List<TvSearchMatcher.Hit> visAfter =
                                 GlobalSearchScreen.projectVisibleHits(
-                                        rankedAfter, 24, visKeysBefore, focusKey, true);
+                                        rankedAfter.subList(
+                                                rankedAfter.size()
+                                                        - map.get(specialKey).videos.size(),
+                                                rankedAfter.size()),
+                                        24,
+                                        visKeysBefore,
+                                        focusKey,
+                                        true);
                         List<String> visKeysAfter = new ArrayList<>();
-                        for (TvSearchMatcher.RankedHit h : visAfter)
-                            visKeysAfter.add(h.stableKey());
+                        for (TvSearchMatcher.Hit h : visAfter) visKeysAfter.add(h.stableKey());
                         check(
                                 totalAfter <= cap
                                         && map.get(specialKey).videos.size() == 60
@@ -1680,7 +1638,7 @@ public final class TvSearchAcceptanceChecks {
         // R18 P2: Unambiguous two-field (siteKey, vodId) identity across dedup, bijective
         // stableKey, card tags, pagination/focus anchors, and budget protection.
         // Concrete collision pair: (site="film", vod="hk:p24", title="三体前传") vs
-        // (site="film:hk", vod="p24", title="三体") under fuzzy query "三体".
+        // (site="film:hk", vod="p24", title="三体") for the query "三体".
         {
             TvSearchMatcher.HitId idA = new TvSearchMatcher.HitId("film", "hk:p24");
             TvSearchMatcher.HitId idB = new TvSearchMatcher.HitId("film:hk", "p24");
@@ -1726,36 +1684,24 @@ public final class TvSearchAcceptanceChecks {
                             Collections.singletonList(vExact),
                             SearchCoordinator.Outcome.RESULT);
 
-            // Both arrival orders must preserve both items on "全部" with exact title "三体" at #0.
+            // Both arrival orders must preserve both items on "全部" in original site order.
             for (int order = 0; order < 2; order++) {
                 List<GlobalSearchScreen.SourceResult> pair =
                         order == 0
                                 ? Arrays.asList(srFilm, srFilmHk)
                                 : Arrays.asList(srFilmHk, srFilm);
-                List<TvSearchMatcher.RankedHit> allHits =
-                        TvSearchMatcher.collectAndRank(
-                                TvSearchMatcher.Mode.FUZZY, "三体", pair, "", "", phonetic);
+                List<TvSearchMatcher.Hit> allHits = TvSearchMatcher.sourceHits(pair, "");
                 check(
                         allHits.size() == 2
-                                && "film:hk".equals(allHits.get(0).site.key)
-                                && "p24".equals(allHits.get(0).video.id)
-                                && "三体".equals(allHits.get(0).video.title)
-                                && "film%3Ahk:p24".equals(allHits.get(0).stableKey())
-                                && "film".equals(allHits.get(1).site.key)
-                                && "hk:p24".equals(allHits.get(1).video.id)
-                                && "三体前传".equals(allHits.get(1).video.title)
-                                && "film:hk%3Ap24".equals(allHits.get(1).stableKey()),
+                                && allHits.get(0).site == pair.get(0).site
+                                && allHits.get(1).site == pair.get(1).site,
                         "R18 P2 order="
                                 + order
-                                + ": All tab keeps both (film:hk,p24) and (film,hk:p24) with exact title first");
+                                + ": both source/ID pairs survive in arrival order");
 
                 // Single-source filters still yield 1 item each with the same bijective key.
-                List<TvSearchMatcher.RankedHit> onlyFilm =
-                        TvSearchMatcher.collectAndRank(
-                                TvSearchMatcher.Mode.FUZZY, "三体", pair, "film", "", phonetic);
-                List<TvSearchMatcher.RankedHit> onlyFilmHk =
-                        TvSearchMatcher.collectAndRank(
-                                TvSearchMatcher.Mode.FUZZY, "三体", pair, "film:hk", "", phonetic);
+                List<TvSearchMatcher.Hit> onlyFilm = TvSearchMatcher.sourceHits(pair, "film");
+                List<TvSearchMatcher.Hit> onlyFilmHk = TvSearchMatcher.sourceHits(pair, "film:hk");
                 check(
                         onlyFilm.size() == 1
                                 && "film:hk%3Ap24".equals(onlyFilm.get(0).stableKey())
@@ -1767,7 +1713,7 @@ public final class TvSearchAcceptanceChecks {
 
                 // Late-arrival focus projection & pagination anchor keep the exact focused card.
                 List<String> prevKeys = Collections.singletonList("film:hk%3Ap24");
-                List<TvSearchMatcher.RankedHit> projected =
+                List<TvSearchMatcher.Hit> projected =
                         GlobalSearchScreen.projectVisibleHits(
                                 allHits, 2, prevKeys, "film:hk%3Ap24", true);
                 check(
@@ -1784,7 +1730,7 @@ public final class TvSearchAcceptanceChecks {
                                 1,
                                 "film:hk%3Ap24");
                 check(
-                        pageFocusIdx == 0
+                        pageFocusIdx == (order == 0 ? 1 : 0)
                                 && "film%3Ahk:p24".equals(allHits.get(pageFocusIdx).stableKey()),
                         "R18 P2 order="
                                 + order
@@ -1808,14 +1754,8 @@ public final class TvSearchAcceptanceChecks {
                             siteFilmHk,
                             Arrays.asList(vExact, vExactDup),
                             SearchCoordinator.Outcome.RESULT);
-            List<TvSearchMatcher.RankedHit> r18DedupHits =
-                    TvSearchMatcher.collectAndRank(
-                            TvSearchMatcher.Mode.FUZZY,
-                            "三体",
-                            Arrays.asList(srFilmDup, srFilmHkDup),
-                            "",
-                            "",
-                            phonetic);
+            List<TvSearchMatcher.Hit> r18DedupHits =
+                    TvSearchMatcher.sourceHits(Arrays.asList(srFilmDup, srFilmHkDup), "");
             check(
                     r18DedupHits.size() == 2,
                     "R18 P2: true duplicates (same siteKey + same vodId) still deduplicate cleanly");
@@ -1835,7 +1775,7 @@ public final class TvSearchAcceptanceChecks {
 
         // 0.6.4 TV UX Fixes: Search header branding removal, unified search input focus capsule,
         // collapsible left search sidebar + reminder bubble + Menu/left-edge recall, and library
-        // triple-UP filter menu shortcut.
+        // triple-UP category shortcut.
         {
             Path tvSrcDir = repoRoot.resolve("android-tv/src/main/java/com/pilipala/marcomovie");
             String searchSrc =
@@ -1889,29 +1829,33 @@ public final class TvSearchAcceptanceChecks {
                             && mainSrc.contains("searchScreen.handleMenuKey(event)"),
                     "TV UX #2: collapsible sidebar wires reminder bubble, left-edge restore, and Menu key recall");
 
-            // Fix #4: Library triple-UP filter menu shortcut (discrete 3 taps within 1s, no hold)
+            // Fix #4: Library triple-UP category shortcut (discrete 3 taps within 1s, no hold)
             check(
-                    HomeScreen.isFilterTripleUpEligible("home-video:10", true, true)
-                            && HomeScreen.isFilterTripleUpEligible("home-more", true, true)
-                            && HomeScreen.isFilterTripleUpEligible("home-earlier", true, true)
-                            && !HomeScreen.isFilterTripleUpEligible("home-video:0", true, false)
-                            && !HomeScreen.isFilterTripleUpEligible("home-tab:1", true, true)
-                            && !HomeScreen.isFilterTripleUpEligible(
+                    HomeScreen.isCategoryReturnEligible("home-video:10", true, true)
+                            && HomeScreen.isCategoryReturnEligible("home-load-more", true, true)
+                            && HomeScreen.isCategoryReturnEligible("home-earlier", true, true)
+                            && !HomeScreen.isCategoryReturnEligible("home-video:0", true, false)
+                            && !HomeScreen.isCategoryReturnEligible("home-tab:1", true, true)
+                            && !HomeScreen.isCategoryReturnEligible(
                                     "home-filter:area:0", true, true)
-                            && !HomeScreen.isFilterTripleUpEligible("home-video:10", false, true),
-                    "TV UX #4: filter triple-UP eligibility matches scrolled library grid items only");
+                            && !HomeScreen.isCategoryReturnEligible("home-video:10", false, true),
+                    "TV UX #4: category shortcut eligibility matches scrolled library grid items only");
             HomeKeyTracker tracker = new HomeKeyTracker();
             check(
                     !tracker.up(1000L, 0) && !tracker.up(1300L, 0) && tracker.up(1600L, 0),
-                    "TV UX #4: 3 discrete UP taps within 1s trigger filter menu shortcut");
+                    "TV UX #4: 3 discrete UP taps within 1s return to the category row");
             check(
                     !tracker.up(2000L, 0) && !tracker.up(2200L, 1) && !tracker.up(2400L, 0),
                     "TV UX #4: holding UP (repeat>0) resets tracker and never triggers shortcut");
             check(
-                    mainSrc.contains("canTriggerFilterTripleUp()")
-                            && mainSrc.contains("jumpToFilterMenu()")
-                            && homeSrc.contains("boolean jumpToFilterMenu()"),
-                    "TV UX #4: MainActivity dispatches TV library triple-UP to HomeScreen.jumpToFilterMenu()");
+                    mainSrc.contains("canReturnToCategoriesOnUp()")
+                            && mainSrc.contains("returnLibraryToCategories()")
+                            && homeSrc.contains("boolean returnLibraryToCategories()")
+                            && !homeSrc.substring(
+                                            homeSrc.indexOf("void addTab("),
+                                            homeSrc.indexOf("void addTabView("))
+                                    .contains("filtersExpanded"),
+                    "TV UX #4: MainActivity dispatches TV library triple-UP to HomeScreen.returnLibraryToCategories()");
         }
 
         JSONObject summary =

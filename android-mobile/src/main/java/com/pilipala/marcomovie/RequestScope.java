@@ -23,6 +23,35 @@ final class RequestScope {
     final Set<Runnable> cancelListeners =
             java.util.Collections.newSetFromMap(new ConcurrentHashMap<Runnable, Boolean>());
     volatile boolean cancelled;
+    volatile boolean searchFastFail;
+    volatile long deadlineNano;
+
+    void configureSearchBudget(long timeoutMs) {
+        this.searchFastFail = true;
+        if (timeoutMs > 0L) {
+            this.deadlineNano = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        }
+    }
+
+    static boolean isSearchFastFail() {
+        RequestScope scope = CURRENT.get();
+        return scope != null && scope.searchFastFail;
+    }
+
+    static int remainingBudgetMs() {
+        RequestScope scope = CURRENT.get();
+        if (scope == null || scope.deadlineNano <= 0L) return Integer.MAX_VALUE;
+        long remMs = TimeUnit.NANOSECONDS.toMillis(scope.deadlineNano - System.nanoTime());
+        return (int) Math.max(0L, Math.min(Integer.MAX_VALUE, remMs));
+    }
+
+    static int boundedTimeoutMs(int defaultMs, int minMs) {
+        RequestScope scope = CURRENT.get();
+        if (scope == null || scope.deadlineNano <= 0L) return defaultMs;
+        int rem = remainingBudgetMs();
+        if (rem <= 0) return minMs;
+        return Math.max(minMs, Math.min(defaultMs, rem));
+    }
 
     static RequestScope current() {
         return CURRENT.get();

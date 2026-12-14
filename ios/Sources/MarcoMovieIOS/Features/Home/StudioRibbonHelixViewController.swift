@@ -58,7 +58,20 @@ public final class StudioLensDialSwitcherView: UIView, UIGestureRecognizerDelega
         }
     }
 
+    public enum Axis: Equatable, Sendable {
+        case horizontal
+        case vertical
+    }
+
     public static let preferredHeight: CGFloat = 38.0
+
+    public var axis: Axis = .horizontal {
+        didSet {
+            guard axis != oldValue else { return }
+            setNeedsLayout()
+            layoutSegmentsAndPill(animated: false)
+        }
+    }
 
     public private(set) var tabs: [StudioTab] = []
     public private(set) var selectedIndex: Int = 0
@@ -116,7 +129,7 @@ public final class StudioLensDialSwitcherView: UIView, UIGestureRecognizerDelega
         obsidianVeilView.backgroundColor = UIColor(red: 0.045, green: 0.052, blue: 0.078, alpha: 0.58)
         glassCapsule.contentView.addSubview(obsidianVeilView)
 
-        // Subtle optical micro-tick marks along lower inner edge of the capsule
+        // Subtle optical micro-tick marks along lower/inner edge of the capsule
         tickMarksLayer.fillColor = UIColor.clear.cgColor
         tickMarksLayer.strokeColor = UIColor.white.withAlphaComponent(0.30).cgColor
         tickMarksLayer.lineCap = .round
@@ -183,6 +196,10 @@ public final class StudioLensDialSwitcherView: UIView, UIGestureRecognizerDelega
         let b = bounds
         guard b.width > 4, b.height > 4 else { return }
 
+        let capsuleRadius = min(b.width, b.height) * 0.5
+        if abs(glassCapsule.cornerRadius - capsuleRadius) > 0.5 {
+            glassCapsule.cornerRadius = capsuleRadius
+        }
         glassCapsule.layoutIfNeeded()
         let contentBounds = (glassCapsule.contentView.bounds.width > 4 && glassCapsule.contentView.bounds.height > 4)
             ? glassCapsule.contentView.bounds
@@ -195,11 +212,12 @@ public final class StudioLensDialSwitcherView: UIView, UIGestureRecognizerDelega
         CATransaction.setDisableActions(true)
         obsidianVeilView.frame = contentBounds
         let borderRect = b.insetBy(dx: onePx * 0.5, dy: onePx * 0.5)
+        let borderCorner = min(borderRect.width, borderRect.height) * 0.5
         specularBorderLayer.frame = b
         specularBorderLayer.lineWidth = onePx
         specularBorderLayer.path = UIBezierPath(
             roundedRect: borderRect,
-            cornerRadius: borderRect.height * 0.5
+            cornerRadius: borderCorner
         ).cgPath
         rebuildTickMarksPath(in: contentBounds)
         CATransaction.commit()
@@ -213,6 +231,12 @@ public final class StudioLensDialSwitcherView: UIView, UIGestureRecognizerDelega
         let ideal = CGFloat(count) * slotWidth + 16.0
         let maxW = availableWidth > 120 ? min(availableWidth, 268.0) : 268.0
         return min(max(ideal, 168.0), max(maxW, 168.0))
+    }
+
+    public func preferredHeightForVerticalAxis(width: CGFloat) -> CGFloat {
+        let count = max(tabs.count, 1)
+        let slotHeight: CGFloat = (width <= 53.0) ? 44.0 : 50.0
+        return max(CGFloat(count) * slotHeight + 14.0, 140.0)
     }
 
     public func configure(tabs: [StudioTab], selectedId: String) {
@@ -234,7 +258,7 @@ public final class StudioLensDialSwitcherView: UIView, UIGestureRecognizerDelega
             label.textAlignment = .center
             label.numberOfLines = 1
             label.adjustsFontSizeToFitWidth = true
-            label.minimumScaleFactor = 0.72
+            label.minimumScaleFactor = 0.58
             label.isUserInteractionEnabled = false
             label.accessibilityIdentifier = "marco.studio.lens_dial.\(tab.id)"
             glassCapsule.contentView.addSubview(label)
@@ -270,18 +294,32 @@ public final class StudioLensDialSwitcherView: UIView, UIGestureRecognizerDelega
     private func rebuildTickMarksPath(in rect: CGRect) {
         let path = UIBezierPath()
         let count = max(tabs.count, 1)
-        let insetX: CGFloat = 14.0
-        let usableW = max(rect.width - insetX * 2.0, 20.0)
         let tickCount = max(count * 6 + 1, 13)
-        let bottomY = rect.height - 2.2
 
-        for i in 0..<tickCount {
-            let frac = CGFloat(i) / CGFloat(max(tickCount - 1, 1))
-            let x = insetX + frac * usableW
-            let isMajor = (i % 3 == 0)
-            let tickH: CGFloat = isMajor ? 4.2 : 2.4
-            path.move(to: CGPoint(x: x, y: bottomY))
-            path.addLine(to: CGPoint(x: x, y: bottomY - tickH))
+        if axis == .vertical {
+            let insetY: CGFloat = 14.0
+            let usableH = max(rect.height - insetY * 2.0, 20.0)
+            let edgeX = rect.width - 2.2
+            for i in 0..<tickCount {
+                let frac = CGFloat(i) / CGFloat(max(tickCount - 1, 1))
+                let y = insetY + frac * usableH
+                let isMajor = (i % 3 == 0)
+                let tickW: CGFloat = isMajor ? 4.2 : 2.4
+                path.move(to: CGPoint(x: edgeX, y: y))
+                path.addLine(to: CGPoint(x: edgeX - tickW, y: y))
+            }
+        } else {
+            let insetX: CGFloat = 14.0
+            let usableW = max(rect.width - insetX * 2.0, 20.0)
+            let bottomY = rect.height - 2.2
+            for i in 0..<tickCount {
+                let frac = CGFloat(i) / CGFloat(max(tickCount - 1, 1))
+                let x = insetX + frac * usableW
+                let isMajor = (i % 3 == 0)
+                let tickH: CGFloat = isMajor ? 4.2 : 2.4
+                path.move(to: CGPoint(x: x, y: bottomY))
+                path.addLine(to: CGPoint(x: x, y: bottomY - tickH))
+            }
         }
         tickMarksLayer.frame = rect
         tickMarksLayer.path = path.cgPath
@@ -305,12 +343,21 @@ public final class StudioLensDialSwitcherView: UIView, UIGestureRecognizerDelega
 
     private func slotRect(at index: CGFloat, in containerBounds: CGRect) -> CGRect {
         let count = max(tabs.count, 1)
+        let clampedIdx = min(max(index, 0.0), CGFloat(max(count - 1, 0)))
+        if axis == .vertical {
+            let insetY: CGFloat = 5.0
+            let usableH = max(containerBounds.height - insetY * 2.0, 24.0)
+            let slotH = usableH / CGFloat(count)
+            let pillW = max(containerBounds.width - 11.0, 22.0)
+            let pillX: CGFloat = 3.5
+            let y = insetY + clampedIdx * slotH
+            return CGRect(x: pillX, y: y, width: pillW, height: slotH)
+        }
         let insetX: CGFloat = 5.0
         let usableW = max(containerBounds.width - insetX * 2.0, 24.0)
         let slotW = usableW / CGFloat(count)
         let pillH = max(containerBounds.height - 11.0, 22.0)
         let pillY: CGFloat = 3.5
-        let clampedIdx = min(max(index, 0.0), CGFloat(max(count - 1, 0)))
         let x = insetX + clampedIdx * slotW
         return CGRect(x: x, y: pillY, width: slotW, height: pillH)
     }
@@ -321,16 +368,19 @@ public final class StudioLensDialSwitcherView: UIView, UIGestureRecognizerDelega
         guard contentBounds.width > 8, contentBounds.height > 8, !tabs.isEmpty else { return }
 
         let count = tabs.count
-        let insetX: CGFloat = 5.0
-        let usableW = max(contentBounds.width - insetX * 2.0, 24.0)
-        let slotW = usableW / CGFloat(count)
+        let isVertical = (axis == .vertical)
+        let inset: CGFloat = 5.0
+        let usableSpan = isVertical
+            ? max(contentBounds.height - inset * 2.0, 24.0)
+            : max(contentBounds.width - inset * 2.0, 24.0)
+        let slotSpan = usableSpan / CGFloat(count)
         let pillRect = slotRect(at: scrubProgress, in: contentBounds)
         let activeAccent = interpolatedAccentColor(for: scrubProgress)
 
         let applyUpdates: () -> Void = { [weak self] in
             guard let self = self else { return }
 
-            let pillCorner = pillRect.height * 0.5
+            let pillCorner = min(pillRect.width, pillRect.height) * 0.5
             self.activeFluidPill.frame = pillRect
             self.activeFluidPill.layer.cornerRadius = pillCorner
             self.activeFluidPill.layer.shadowColor = activeAccent.cgColor
@@ -349,7 +399,7 @@ public final class StudioLensDialSwitcherView: UIView, UIGestureRecognizerDelega
                 self.layer.shadowOpacity = self.isScrubbing ? 0.36 : 0.22
                 self.layer.shadowPath = UIBezierPath(
                     roundedRect: outerBounds,
-                    cornerRadius: outerBounds.height * 0.5
+                    cornerRadius: min(outerBounds.width, outerBounds.height) * 0.5
                 ).cgPath
             }
 
@@ -370,17 +420,27 @@ public final class StudioLensDialSwitcherView: UIView, UIGestureRecognizerDelega
             CATransaction.commit()
 
             for (idx, label) in self.labelViews.enumerated() {
-                let frame = CGRect(
-                    x: insetX + CGFloat(idx) * slotW + 2.0,
-                    y: pillRect.minY,
-                    width: max(slotW - 4.0, 12.0),
-                    height: pillRect.height
-                )
-                label.frame = frame
+                if isVertical {
+                    label.frame = CGRect(
+                        x: pillRect.minX + 2.0,
+                        y: inset + CGFloat(idx) * slotSpan + 2.0,
+                        width: max(pillRect.width - 4.0, 12.0),
+                        height: max(slotSpan - 4.0, 12.0)
+                    )
+                } else {
+                    label.frame = CGRect(
+                        x: inset + CGFloat(idx) * slotSpan + 2.0,
+                        y: pillRect.minY,
+                        width: max(slotSpan - 4.0, 12.0),
+                        height: pillRect.height
+                    )
+                }
 
                 let dist = abs(CGFloat(idx) - self.scrubProgress)
                 let focusWeight = max(0.0, 1.0 - min(dist, 1.0))
-                let fontSize: CGFloat = (count <= 3) ? 11.0 : 10.0
+                let fontSize: CGFloat = isVertical
+                    ? (contentBounds.width <= 53.0 ? 8.5 : 9.2)
+                    : ((count <= 3) ? 11.0 : 10.0)
                 let weight: UIFont.Weight = focusWeight > 0.55 ? .heavy : .semibold
                 let alpha: CGFloat = 0.54 + focusWeight * 0.46
                 let attr = NSAttributedString(
@@ -388,23 +448,33 @@ public final class StudioLensDialSwitcherView: UIView, UIGestureRecognizerDelega
                     attributes: [
                         .font: UIFont.systemFont(ofSize: fontSize, weight: weight),
                         .foregroundColor: UIColor.white.withAlphaComponent(alpha),
-                        .kern: 0.75,
+                        .kern: isVertical ? 0.25 : 0.75,
                     ]
                 )
                 label.attributedText = attr
             }
 
             for (dotIdx, dot) in self.separatorDots.enumerated() {
-                let boundaryX = insetX + CGFloat(dotIdx + 1) * slotW
-                dot.frame = CGRect(
-                    x: boundaryX - 1.25,
-                    y: pillRect.midY - 1.25,
-                    width: 2.5,
-                    height: 2.5
-                )
-                let pillCenterX = pillRect.midX
-                let nearPill = abs(pillCenterX - boundaryX) < (slotW * 0.62)
-                dot.alpha = nearPill ? 0.0 : 0.34
+                let boundary = inset + CGFloat(dotIdx + 1) * slotSpan
+                if isVertical {
+                    dot.frame = CGRect(
+                        x: pillRect.midX - 1.25,
+                        y: boundary - 1.25,
+                        width: 2.5,
+                        height: 2.5
+                    )
+                    let nearPill = abs(pillRect.midY - boundary) < (slotSpan * 0.62)
+                    dot.alpha = nearPill ? 0.0 : 0.34
+                } else {
+                    dot.frame = CGRect(
+                        x: boundary - 1.25,
+                        y: pillRect.midY - 1.25,
+                        width: 2.5,
+                        height: 2.5
+                    )
+                    let nearPill = abs(pillRect.midX - boundary) < (slotSpan * 0.62)
+                    dot.alpha = nearPill ? 0.0 : 0.34
+                }
             }
         }
 
@@ -422,7 +492,7 @@ public final class StudioLensDialSwitcherView: UIView, UIGestureRecognizerDelega
         }
     }
 
-    // MARK: - Gestures (Tap + Single-Finger Horizontal Optical Dial Scrub)
+    // MARK: - Gestures (Tap + Single-Finger Horizontal / Vertical Optical Dial Scrub)
 
     public func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer,
@@ -431,13 +501,16 @@ public final class StudioLensDialSwitcherView: UIView, UIGestureRecognizerDelega
         false
     }
 
-    private func continuousIndex(forPointX x: CGFloat) -> CGFloat {
+    private func continuousIndex(forPoint pt: CGPoint) -> CGFloat {
         let count = tabs.count
         guard count > 1 else { return 0.0 }
-        let insetX: CGFloat = 5.0
-        let usableW = max(glassCapsule.contentView.bounds.width - insetX * 2.0, 24.0)
-        let slotW = usableW / CGFloat(count)
-        let raw = ((x - insetX) / slotW) - 0.5
+        let inset: CGFloat = 5.0
+        let span = (axis == .vertical)
+            ? max(glassCapsule.contentView.bounds.height - inset * 2.0, 24.0)
+            : max(glassCapsule.contentView.bounds.width - inset * 2.0, 24.0)
+        let coord = (axis == .vertical) ? pt.y : pt.x
+        let slot = span / CGFloat(count)
+        let raw = ((coord - inset) / slot) - 0.5
         return min(max(raw, 0.0), CGFloat(count - 1))
     }
 
@@ -445,10 +518,13 @@ public final class StudioLensDialSwitcherView: UIView, UIGestureRecognizerDelega
         guard !tabs.isEmpty else { return }
         let pt = gesture.location(in: glassCapsule.contentView)
         let count = tabs.count
-        let insetX: CGFloat = 5.0
-        let usableW = max(glassCapsule.contentView.bounds.width - insetX * 2.0, 24.0)
-        let slotW = usableW / CGFloat(count)
-        let rawIdx = Int(floor((pt.x - insetX) / slotW))
+        let inset: CGFloat = 5.0
+        let span = (axis == .vertical)
+            ? max(glassCapsule.contentView.bounds.height - inset * 2.0, 24.0)
+            : max(glassCapsule.contentView.bounds.width - inset * 2.0, 24.0)
+        let coord = (axis == .vertical) ? pt.y : pt.x
+        let slot = span / CGFloat(count)
+        let rawIdx = Int(floor((coord - inset) / slot))
         let targetIdx = min(max(rawIdx, 0), count - 1)
 
         selectionFeedback.prepare()
@@ -470,7 +546,7 @@ public final class StudioLensDialSwitcherView: UIView, UIGestureRecognizerDelega
             isScrubbing = true
             selectionFeedback.prepare()
             let pt = gesture.location(in: glassCapsule.contentView)
-            scrubProgress = continuousIndex(forPointX: pt.x)
+            scrubProgress = continuousIndex(forPoint: pt)
             let nearest = min(max(Int(round(scrubProgress)), 0), tabs.count - 1)
             if nearest != lastDetentIndex {
                 lastDetentIndex = nearest
@@ -481,7 +557,7 @@ public final class StudioLensDialSwitcherView: UIView, UIGestureRecognizerDelega
 
         case .changed:
             let pt = gesture.location(in: glassCapsule.contentView)
-            scrubProgress = continuousIndex(forPointX: pt.x)
+            scrubProgress = continuousIndex(forPoint: pt)
             let nearest = min(max(Int(round(scrubProgress)), 0), tabs.count - 1)
             if nearest != lastDetentIndex {
                 lastDetentIndex = nearest
@@ -493,11 +569,12 @@ public final class StudioLensDialSwitcherView: UIView, UIGestureRecognizerDelega
 
         case .ended, .cancelled, .failed:
             isScrubbing = false
-            let velX = gesture.velocity(in: glassCapsule.contentView).x
+            let vel = gesture.velocity(in: glassCapsule.contentView)
+            let primaryVel = (axis == .vertical) ? vel.y : vel.x
             var target = Int(round(scrubProgress))
-            if velX > 280.0 {
+            if primaryVel > 280.0 {
                 target += 1
-            } else if velX < -280.0 {
+            } else if primaryVel < -280.0 {
                 target -= 1
             }
             let snapped = min(max(target, 0), Int(maxIdx))
@@ -811,9 +888,9 @@ public final class StudioRibbonHelixViewController: UIViewController, UIGestureR
     private var projectedMetrics: [ProjectedCardMetrics] = []
     private var cardSize: CGSize = CGSize(width: 176, height: 260)
 
-    private var zoomLevel: CGFloat = 0.42
+    private var zoomLevel: CGFloat = 0.0
     private var targetZoomLevel: CGFloat?
-    private var pinchStartZoomLevel: CGFloat = 0.42
+    private var pinchStartZoomLevel: CGFloat = 0.0
 
     private var scrollPosition: CGFloat = 0.0
     private var scrollVelocity: CGFloat = 0.0
@@ -835,6 +912,22 @@ public final class StudioRibbonHelixViewController: UIViewController, UIGestureR
 
     private let lensDialSwitcher = StudioLensDialSwitcherView()
     private var lensDialWidthConstraint: NSLayoutConstraint?
+    private var lensDialHeightConstraint: NSLayoutConstraint?
+    private var topChromeStandardConstraints: [NSLayoutConstraint] = []
+    private var topChromeDuoConstraints: [NSLayoutConstraint] = []
+    private var backStandardConstraints: [NSLayoutConstraint] = []
+    private var backWidthConstraint: NSLayoutConstraint?
+    private var backHeightConstraint: NSLayoutConstraint?
+    private var backDuoCenterYConstraint: NSLayoutConstraint?
+    private var backDuoLeadingConstraint: NSLayoutConstraint?
+    private var lensDialStandardConstraints: [NSLayoutConstraint] = []
+    private var lensDialDuoHorizontalCenterYConstraint: NSLayoutConstraint?
+    private var lensDialDuoHorizontalTrailingConstraint: NSLayoutConstraint?
+    private var lensDialDuoHorizontalLeadingGuardConstraint: NSLayoutConstraint?
+    private var lensDialDuoVerticalTopConstraint: NSLayoutConstraint?
+    private var lensDialDuoVerticalLeadingConstraint: NSLayoutConstraint?
+    private var lensDialDuoVerticalTrailingConstraint: NSLayoutConstraint?
+    private var lastHelixPostureKey: String = ""
 
     private let focusTitleFeatherView = UIView()
     private let focusTitleFeatherLayer = CAGradientLayer()
@@ -865,7 +958,7 @@ public final class StudioRibbonHelixViewController: UIViewController, UIGestureR
     private var singleTapGesture: UITapGestureRecognizer!
     private var doubleTapGesture: UITapGestureRecognizer!
 
-    // MARK: - QA Accessors (V4 + V6 Studio Lens Dial + ClearLogo Prewarm)
+    // MARK: - QA Accessors (V4 + V6 Studio Lens Dial + ClearLogo Prewarm + V23 Duo Alignment)
 
     /// Returns indices ordered outward from `center`: `[center, center+1, center-1, center+2, center-2, ...]` bounded to `0..<count`.
     public nonisolated static func neighborFirstOrder(count: Int, around center: Int) -> [Int] {
@@ -952,6 +1045,14 @@ public final class StudioRibbonHelixViewController: UIViewController, UIGestureR
 
     public var lensDialSwitcherViewForTesting: StudioLensDialSwitcherView {
         lensDialSwitcher
+    }
+
+    public var backGlassButtonFrameForTesting: CGRect {
+        backGlassButton.convert(backGlassButton.bounds, to: view)
+    }
+
+    public var lensDialFrameForTesting: CGRect {
+        lensDialSwitcher.convert(lensDialSwitcher.bounds, to: view)
     }
 
     public func selectStudioViaDialForTesting(_ presetId: String) {
@@ -1070,12 +1171,20 @@ public final class StudioRibbonHelixViewController: UIViewController, UIGestureR
         hydrateImmediateData()
         loadStudioPreset(activePresetId, animated: false)
         refreshLiveIfNeeded()
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleDevicePostureDidChange),
+            name: .marcoDevicePostureDidChange,
+            object: nil
+        )
     }
 
     public override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         navigationController?.setNavigationBarHidden(true, animated: animated)
         marcoRootCoordinator?.setDockOwner(.hidden, animated: animated)
+        updatePostureChromeLayout(force: true)
         updateLiveInterpolatedAmbientGlow()
     }
 
@@ -1089,10 +1198,15 @@ public final class StudioRibbonHelixViewController: UIViewController, UIGestureR
         }
     }
 
+    public override func updateViewConstraints() {
+        MarcoFormFactorPostureCoordinator.shared.touchReservedRegionsForUIKitTracking(on: view)
+        super.updateViewConstraints()
+    }
+
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         updateFeatherFrames()
-        updateLensDialWidthConstraint()
+        updatePostureChromeLayout(force: false)
         updateFocusTitleWidthConstraint()
         updateStagePerspectiveAndCardMetrics()
         layoutHelixSlabs()
@@ -1100,16 +1214,40 @@ public final class StudioRibbonHelixViewController: UIViewController, UIGestureR
 
     public override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
-        if previousTraitCollection?.horizontalSizeClass != traitCollection.horizontalSizeClass {
+        guard isViewLoaded else { return }
+        if previousTraitCollection?.horizontalSizeClass != traitCollection.horizontalSizeClass
+            || previousTraitCollection?.verticalSizeClass != traitCollection.verticalSizeClass
+        {
             updateFocusTitleTypography()
             updateFocusTitleWidthConstraint()
-            updateLensDialWidthConstraint()
+            updatePostureChromeLayout(force: true)
             updateStagePerspectiveAndCardMetrics()
             if focusedVideo != nil {
                 updateFocusHudText()
             }
             layoutHelixSlabs()
         }
+    }
+
+    public override func viewWillTransition(
+        to size: CGSize,
+        with coordinator: UIViewControllerTransitionCoordinator
+    ) {
+        super.viewWillTransition(to: size, with: coordinator)
+        guard isViewLoaded else { return }
+        coordinator.animate(alongsideTransition: { [weak self] _ in
+            guard let self = self, self.isViewLoaded else { return }
+            self.updatePostureChromeLayout(targetSize: size, force: true)
+            self.view.layoutIfNeeded()
+        }) { [weak self] _ in
+            guard let self = self, self.isViewLoaded else { return }
+            self.updatePostureChromeLayout(force: true)
+        }
+    }
+
+    @objc private func handleDevicePostureDidChange() {
+        guard isViewLoaded else { return }
+        updatePostureChromeLayout(force: true)
     }
 
     // MARK: - Hierarchy Setup
@@ -1208,7 +1346,7 @@ public final class StudioRibbonHelixViewController: UIViewController, UIGestureR
         titleWidth.priority = .defaultHigh
         focusTitleWidthConstraint = titleWidth
 
-        // Layer 5: Floating Top-Left Chrome Bar (Safe-Area Bound Back Button)
+        // Layer 5: Floating Top-Left Chrome Bar (Safe-Area / Duo Row-1 Bound Back Button)
         topChromeBar.translatesAutoresizingMaskIntoConstraints = false
         topChromeBar.backgroundColor = .clear
         topChromeBar.layer.zPosition = 280
@@ -1231,7 +1369,7 @@ public final class StudioRibbonHelixViewController: UIViewController, UIGestureR
         backIconView.isUserInteractionEnabled = false
         backGlassButton.contentView.addSubview(backIconView)
 
-        // Layer 6: Top-Right Apple Camera Optical Studio Lens Dial Switcher (Highest Z-Order)
+        // Layer 6: Top-Right / Vertical-Rail Apple Camera Optical Studio Lens Dial Switcher (Highest Z-Order)
         lensDialSwitcher.translatesAutoresizingMaskIntoConstraints = false
         lensDialSwitcher.layer.zPosition = 300
         lensDialSwitcher.accessibilityIdentifier = "marco.studio.lens_dial_switcher"
@@ -1246,6 +1384,57 @@ public final class StudioRibbonHelixViewController: UIViewController, UIGestureR
         )
         dialW.priority = .defaultHigh
         lensDialWidthConstraint = dialW
+
+        let dialH = lensDialSwitcher.heightAnchor.constraint(
+            equalToConstant: StudioLensDialSwitcherView.preferredHeight
+        )
+        lensDialHeightConstraint = dialH
+
+        topChromeStandardConstraints = [
+            topChromeBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            topChromeBar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 14),
+            topChromeBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
+            topChromeBar.heightAnchor.constraint(equalToConstant: 40),
+        ]
+        topChromeDuoConstraints = [
+            topChromeBar.topAnchor.constraint(equalTo: view.topAnchor),
+            topChromeBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            topChromeBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            topChromeBar.heightAnchor.constraint(equalToConstant: 112),
+        ]
+
+        let backW = backGlassButton.widthAnchor.constraint(equalToConstant: 40)
+        let backH = backGlassButton.heightAnchor.constraint(equalToConstant: 40)
+        backWidthConstraint = backW
+        backHeightConstraint = backH
+
+        backStandardConstraints = [
+            backGlassButton.leadingAnchor.constraint(equalTo: topChromeBar.leadingAnchor),
+            backGlassButton.centerYAnchor.constraint(equalTo: topChromeBar.centerYAnchor),
+        ]
+        let backDuoCenterY = backGlassButton.centerYAnchor.constraint(equalTo: view.topAnchor, constant: 43)
+        let backDuoLeading = backGlassButton.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20)
+        backDuoCenterYConstraint = backDuoCenterY
+        backDuoLeadingConstraint = backDuoLeading
+
+        lensDialStandardConstraints = [
+            lensDialSwitcher.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            lensDialSwitcher.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
+            lensDialSwitcher.leadingAnchor.constraint(greaterThanOrEqualTo: backGlassButton.trailingAnchor, constant: 10),
+        ]
+        let dialDuoHorizCenterY = lensDialSwitcher.centerYAnchor.constraint(equalTo: view.topAnchor, constant: 43)
+        let dialDuoHorizTrailing = lensDialSwitcher.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -156)
+        let dialDuoHorizLeadGuard = lensDialSwitcher.leadingAnchor.constraint(greaterThanOrEqualTo: backGlassButton.trailingAnchor, constant: 10)
+        lensDialDuoHorizontalCenterYConstraint = dialDuoHorizCenterY
+        lensDialDuoHorizontalTrailingConstraint = dialDuoHorizTrailing
+        lensDialDuoHorizontalLeadingGuardConstraint = dialDuoHorizLeadGuard
+
+        let dialDuoVertTop = lensDialSwitcher.topAnchor.constraint(equalTo: view.topAnchor, constant: 182)
+        let dialDuoVertLeading = lensDialSwitcher.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20)
+        let dialDuoVertTrailing = lensDialSwitcher.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20)
+        lensDialDuoVerticalTopConstraint = dialDuoVertTop
+        lensDialDuoVerticalLeadingConstraint = dialDuoVertLeading
+        lensDialDuoVerticalTrailingConstraint = dialDuoVertTrailing
 
         NSLayoutConstraint.activate([
             ambientGlowView.topAnchor.constraint(equalTo: view.topAnchor),
@@ -1268,27 +1457,15 @@ public final class StudioRibbonHelixViewController: UIViewController, UIGestureR
             focusTitleFeatherView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             focusTitleFeatherView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            // Safe-area bound horizontal chrome for notch & Dynamic Island landscape protection
-            topChromeBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
-            topChromeBar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 14),
-            topChromeBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
-            topChromeBar.heightAnchor.constraint(equalToConstant: 40),
-
-            backGlassButton.leadingAnchor.constraint(equalTo: topChromeBar.leadingAnchor),
-            backGlassButton.centerYAnchor.constraint(equalTo: topChromeBar.centerYAnchor),
-            backGlassButton.widthAnchor.constraint(equalToConstant: 40),
-            backGlassButton.heightAnchor.constraint(equalToConstant: 40),
+            backW,
+            backH,
 
             backIconView.centerXAnchor.constraint(equalTo: backGlassButton.contentView.centerXAnchor, constant: -1),
             backIconView.centerYAnchor.constraint(equalTo: backGlassButton.contentView.centerYAnchor),
             backIconView.widthAnchor.constraint(equalToConstant: 18),
             backIconView.heightAnchor.constraint(equalToConstant: 18),
 
-            // Top-right safe area pinned 38pt Optical Studio Lens Dial Switcher
-            lensDialSwitcher.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
-            lensDialSwitcher.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
-            lensDialSwitcher.leadingAnchor.constraint(greaterThanOrEqualTo: backGlassButton.trailingAnchor, constant: 10),
-            lensDialSwitcher.heightAnchor.constraint(equalToConstant: StudioLensDialSwitcherView.preferredHeight),
+            dialH,
             dialW,
 
             focusInfoContainer.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
@@ -1300,6 +1477,10 @@ public final class StudioRibbonHelixViewController: UIViewController, UIGestureR
             titleWidth,
             focusTitleView.widthAnchor.constraint(lessThanOrEqualTo: focusInfoContainer.widthAnchor),
         ])
+        NSLayoutConstraint.activate(topChromeStandardConstraints)
+        NSLayoutConstraint.activate(backStandardConstraints)
+        NSLayoutConstraint.activate(lensDialStandardConstraints)
+        updatePostureChromeLayout(force: true)
     }
 
     private func configureLensDialTabs() {
@@ -1312,6 +1493,9 @@ public final class StudioRibbonHelixViewController: UIViewController, UIGestureR
             )
         }
         lensDialSwitcher.configure(tabs: dialTabs, selectedId: activePresetId)
+        if isViewLoaded {
+            updatePostureChromeLayout(force: true)
+        }
     }
 
     private func resolvedFocusTitleMaxWidth() -> CGFloat {
@@ -1332,7 +1516,116 @@ public final class StudioRibbonHelixViewController: UIViewController, UIGestureR
         }
     }
 
+    private func updatePostureChromeLayout(targetSize: CGSize? = nil, force: Bool = false) {
+        let snapshot = MarcoFormFactorPostureCoordinator.shared.snapshot(for: self, overrideSize: targetSize)
+        let header = snapshot.statusHeaderGeometry
+        let effectiveW = targetSize?.width ?? (view.bounds.width > 1 ? view.bounds.width : snapshot.bounds.width)
+        let effectiveH = targetSize?.height ?? (view.bounds.height > 1 ? view.bounds.height : snapshot.bounds.height)
+        let key = "\(snapshot.posture.rawValue)|\(snapshot.partialFoldMode.rawValue)|\(snapshot.verticalBarEdge.rawValue)|\(snapshot.interfaceOrientationHint.rawValue)|\(Int(header.verticalRailBottomClearance.rounded()))|\(Int((header.verticalRailLowerBias * 100.0).rounded()))|\(Int(effectiveW.rounded()))x\(Int(effectiveH.rounded()))|\(studioTabs.count)"
+        if !force && key == lastHelixPostureKey {
+            if lensDialSwitcher.axis == .horizontal {
+                updateLensDialWidthConstraint()
+            }
+            return
+        }
+        lastHelixPostureKey = key
+
+        if snapshot.isAnyDuoPosture {
+            let backSize = CGFloat(header.leadingBackButtonSize)
+            let rowCenterY = CGFloat(header.rowCenterY)
+            let leadingAvoid = CGFloat(header.topRowLeadingAvoidance)
+            let trailingAvoid = CGFloat(header.topRowTrailingAvoidance)
+
+            NSLayoutConstraint.deactivate(topChromeStandardConstraints)
+            NSLayoutConstraint.activate(topChromeDuoConstraints)
+            NSLayoutConstraint.deactivate(backStandardConstraints)
+            backWidthConstraint?.constant = backSize
+            backHeightConstraint?.constant = backSize
+            backDuoCenterYConstraint?.constant = rowCenterY
+            backDuoLeadingConstraint?.constant = leadingAvoid
+            backDuoCenterYConstraint?.isActive = true
+            backDuoLeadingConstraint?.isActive = true
+
+            NSLayoutConstraint.deactivate(lensDialStandardConstraints)
+
+            if snapshot.usesVerticalSideDock {
+                lensDialDuoHorizontalCenterYConstraint?.isActive = false
+                lensDialDuoHorizontalTrailingConstraint?.isActive = false
+                lensDialDuoHorizontalLeadingGuardConstraint?.isActive = false
+
+                let railW = CGFloat(header.verticalRailWidth)
+                let edgeOffset = CGFloat(header.verticalRailEdgeOffset)
+                lensDialSwitcher.axis = .vertical
+                let preferredDialH = lensDialSwitcher.preferredHeightForVerticalAxis(width: railW)
+                let topClearance = CGFloat(header.verticalRailTopClearance)
+                let baseBottomMargin: CGFloat = header.isCompactRailDensity
+                    ? (max(view.safeAreaInsets.bottom, 12.0) + 8.0)
+                    : (max(view.safeAreaInsets.bottom, 16.0) + 12.0)
+                let bottomMargin = max(baseBottomMargin, CGFloat(header.verticalRailBottomClearance))
+                let availableBandH = max(0.0, effectiveH - topClearance - bottomMargin)
+                let dialH: CGFloat = (availableBandH > 0.0)
+                    ? min(preferredDialH, max(120.0, availableBandH))
+                    : preferredDialH
+                lensDialWidthConstraint?.constant = railW
+                lensDialHeightConstraint?.constant = dialH
+
+                if snapshot.verticalBarEdge == .leading {
+                    lensDialDuoVerticalTrailingConstraint?.isActive = false
+                    lensDialDuoVerticalLeadingConstraint?.constant = edgeOffset
+                    lensDialDuoVerticalLeadingConstraint?.isActive = true
+                } else {
+                    lensDialDuoVerticalLeadingConstraint?.isActive = false
+                    lensDialDuoVerticalTrailingConstraint?.constant = -edgeOffset
+                    lensDialDuoVerticalTrailingConstraint?.isActive = true
+                }
+
+                let maxDialTopY = max(8.0, effectiveH - bottomMargin - dialH)
+                let rawDialTopY = topClearance + max(0.0, (availableBandH - dialH) * CGFloat(header.verticalRailLowerBias))
+                let dialTopY = min(rawDialTopY, maxDialTopY)
+                lensDialDuoVerticalTopConstraint?.constant = dialTopY
+                lensDialDuoVerticalTopConstraint?.isActive = true
+            } else {
+                lensDialDuoVerticalTopConstraint?.isActive = false
+                lensDialDuoVerticalLeadingConstraint?.isActive = false
+                lensDialDuoVerticalTrailingConstraint?.isActive = false
+
+                lensDialSwitcher.axis = .horizontal
+                let availableForDial = max(effectiveW - leadingAvoid - backSize - trailingAvoid - 12.0, 168.0)
+                lensDialWidthConstraint?.constant = lensDialSwitcher.preferredWidth(forAvailableWidth: availableForDial)
+                lensDialHeightConstraint?.constant = StudioLensDialSwitcherView.preferredHeight
+                lensDialDuoHorizontalCenterYConstraint?.constant = rowCenterY
+                lensDialDuoHorizontalTrailingConstraint?.constant = -trailingAvoid
+                lensDialDuoHorizontalCenterYConstraint?.isActive = true
+                lensDialDuoHorizontalTrailingConstraint?.isActive = true
+                lensDialDuoHorizontalLeadingGuardConstraint?.isActive = true
+            }
+            return
+        }
+
+        // Standard iPhone / iPadOS layout
+        NSLayoutConstraint.deactivate(topChromeDuoConstraints)
+        NSLayoutConstraint.activate(topChromeStandardConstraints)
+        backDuoCenterYConstraint?.isActive = false
+        backDuoLeadingConstraint?.isActive = false
+        backWidthConstraint?.constant = 40
+        backHeightConstraint?.constant = 40
+        NSLayoutConstraint.activate(backStandardConstraints)
+
+        lensDialDuoHorizontalCenterYConstraint?.isActive = false
+        lensDialDuoHorizontalTrailingConstraint?.isActive = false
+        lensDialDuoHorizontalLeadingGuardConstraint?.isActive = false
+        lensDialDuoVerticalTopConstraint?.isActive = false
+        lensDialDuoVerticalLeadingConstraint?.isActive = false
+        lensDialDuoVerticalTrailingConstraint?.isActive = false
+
+        lensDialSwitcher.axis = .horizontal
+        lensDialHeightConstraint?.constant = StudioLensDialSwitcherView.preferredHeight
+        NSLayoutConstraint.activate(lensDialStandardConstraints)
+        updateLensDialWidthConstraint()
+    }
+
     private func updateLensDialWidthConstraint() {
+        guard lensDialSwitcher.axis == .horizontal else { return }
         let safeW = view.safeAreaLayoutGuide.layoutFrame.width
         let availableForDial = safeW > 120 ? (safeW - 78.0) : 224.0
         let targetW = lensDialSwitcher.preferredWidth(forAvailableWidth: availableForDial)
@@ -1521,7 +1814,7 @@ public final class StudioRibbonHelixViewController: UIViewController, UIGestureR
 
     @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
         MarcoHaptics.light()
-        let nextTarget: CGFloat = (zoomLevel < 0.55) ? 0.96 : 0.16
+        let nextTarget: CGFloat = (zoomLevel < 0.55) ? 0.96 : 0.0
         if UIAccessibility.isReduceMotionEnabled {
             targetZoomLevel = nil
             zoomLevel = nextTarget

@@ -321,7 +321,24 @@ final class MobileDownloads {
     private void bind(Row row, DownloadManager.Task t) {
         MobileTheme.Palette p = MobileTheme.of(a);
         int state = t.state;
-        row.status.setText(t.status());
+        String statusText = t.status();
+        if (state == DownloadManager.DONE && !a.privateMode) {
+            WatchHistory.Entry saved = findSavedDownloadBookmark(a, t);
+            if (saved != null) {
+                String epName = t.episode == null ? "" : t.episode.trim();
+                String savedEp = saved.episode == null ? "" : saved.episode.trim();
+                boolean sameEp = epName.isEmpty() || epName.equalsIgnoreCase(savedEp);
+                if (sameEp) {
+                    if (saved.complete()) {
+                        statusText = statusText + " · 已看完";
+                    } else if (saved.position > 0) {
+                        statusText =
+                                statusText + " · 已看 " + PlaybackController.formatTime(saved.position);
+                    }
+                }
+            }
+        }
+        row.status.setText(statusText);
         row.status.setTextColor(statusColor(state, p));
         float done = Math.max(0, t.percent());
         weight(row.fill, done);
@@ -378,35 +395,166 @@ final class MobileDownloads {
                 });
     }
 
-    /** Plays a finished download offline through the regular player page. */
+    static final String DOWNLOAD_SITE_KEY = "download";
+
+    /** Stable bookmark video id for offline downloaded items so WatchHistory &amp; resume work. */
+    static String downloadBookmarkId(DownloadManager.Task t) {
+        if (t == null) return "";
+        String cleanTitle = t.title == null ? "" : t.title.trim();
+        if (!cleanTitle.isEmpty()) {
+            String hash = WatchHistory.sha256Hex(cleanTitle);
+            return "dl:" + (hash.length() > 16 ? hash.substring(0, 16) : hash);
+        }
+        return t.id == null || t.id.isEmpty() ? "" : ("dl:" + t.id);
+    }
+
+    static WatchHistory.Entry findSavedDownloadBookmark(MainActivity a, DownloadManager.Task t) {
+        if (a == null || t == null) return null;
+        String targetId = downloadBookmarkId(t);
+        if (targetId.isEmpty()) return null;
+        for (WatchHistory.Entry entry : a.watchHistory()) {
+            if (entry != null
+                    && DOWNLOAD_SITE_KEY.equals(entry.site)
+                    && (targetId.equals(entry.id)
+                            || ("dl:" + t.id).equals(entry.id)
+                            || (t.title != null
+                                    && !t.title.trim().isEmpty()
+                                    && t.title.trim().equals(entry.title)))) {
+                return entry;
+            }
+        }
+        return null;
+    }
+
+    static DownloadManager.Task findTaskForHistoryEntry(
+            List<DownloadManager.Task> tasks, WatchHistory.Entry e) {
+        if (tasks == null || tasks.isEmpty() || e == null) return null;
+        String targetId = e.id == null ? "" : e.id.trim();
+        String targetTitle = e.title == null ? "" : e.title.trim();
+        String targetEp = e.episode == null ? "" : e.episode.trim();
+        DownloadManager.Task titleFallback = null;
+        for (DownloadManager.Task t : tasks) {
+            if (t == null || t.state != DownloadManager.DONE || t.path == null || t.path.isEmpty())
+                continue;
+            String bkId = downloadBookmarkId(t);
+            boolean idMatches =
+                    (!targetId.isEmpty()
+                            && (targetId.equals(bkId) || targetId.equals("dl:" + t.id)));
+            boolean titleMatches =
+                    !targetTitle.isEmpty()
+                            && t.title != null
+                            && targetTitle.equals(t.title.trim());
+            if (!idMatches && !titleMatches) continue;
+            String tEp = t.episode == null ? "" : t.episode.trim();
+            if (!targetEp.isEmpty() && targetEp.equalsIgnoreCase(tEp)) {
+                return t;
+            }
+            if (titleFallback == null) titleFallback = t;
+        }
+        return titleFallback;
+    }
+
+    private static Cms.Episode buildDownloadEpisode(DownloadManager.Task t, File file) {
+        Cms.Episode episode = new Cms.Episode();
+        episode.name =
+                (t.episode == null || t.episode.trim().isEmpty()) ? "正片" : t.episode.trim();
+        episode.url = Uri.fromFile(file).toString();
+        try {
+            episode.media.put("_downloadTaskId", t.id == null ? "" : t.id);
+            if (file.getName().toLowerCase(Locale.ROOT).endsWith(".m3u8")) {
+                episode.media.put("mimeType", DownloadManager.HLS_MIME);
+            }
+        } catch (Exception ignored) {
+        }
+        return episode;
+    }
+
+    /** Plays a finished download offline through the regular player page with WatchHistory resume. */
     static void play(MainActivity a, DownloadManager.Task t) {
-        File file = t.path.isEmpty() ? null : new File(t.path);
+        play(a, t, -1);
+    }
+
+    static void play(MainActivity a, DownloadManager.Task t, int explicitResumeMs) {
+        File file = (t == null || t.path == null || t.path.isEmpty()) ? null : new File(t.path);
         if (file == null || !file.isFile()) {
             a.toast("下载文件不存在，可能已被删除");
             return;
         }
-        a.activeLine = null;
-        a.activeEpisode = null;
-        a.resumeAt = 0;
         Cms.Site site = new Cms.Site();
-        site.key = "download";
+        site.key = DOWNLOAD_SITE_KEY;
         site.name = "本地下载";
         site.api = "";
         site.playUrl = "";
-        Cms.Video video = new Cms.Video();
-        video.id = "";
-        video.title = t.episode.isEmpty() ? t.title : t.title + " · " + t.episode;
-        video.poster = t.poster;
-        Cms.Episode episode = new Cms.Episode();
-        episode.name = t.episode;
-        episode.url = Uri.fromFile(file).toString();
-        if (file.getName().toLowerCase(Locale.ROOT).endsWith(".m3u8")) {
-            try {
-                episode.media.put("mimeType", DownloadManager.HLS_MIME);
-            } catch (Exception ignored) {
+
+        String bookmarkId = downloadBookmarkId(t);
+        String cleanTitle = (t.title == null || t.title.trim().isEmpty()) ? "离线视频" : t.title.trim();
+
+        Cms.Line localLine = new Cms.Line();
+        localLine.name = "本地下载";
+        localLine.rawName = "本地下载";
+        Cms.Episode targetEpisode = null;
+
+        List<DownloadManager.Task> siblings = new ArrayList<>();
+        try {
+            for (DownloadManager.Task cand : DownloadManager.get(a).snapshot()) {
+                if (cand == null
+                        || cand.state != DownloadManager.DONE
+                        || cand.path == null
+                        || cand.path.isEmpty()) continue;
+                if (bookmarkId.equals(downloadBookmarkId(cand))) {
+                    File cf = new File(cand.path);
+                    if (cf.isFile()) siblings.add(cand);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (siblings.isEmpty()) {
+            siblings.add(t);
+        }
+        // Reverse snapshot (newest-first) into chronological episode order.
+        java.util.Collections.reverse(siblings);
+        for (DownloadManager.Task sib : siblings) {
+            File sf = new File(sib.path);
+            if (!sf.isFile()) continue;
+            Cms.Episode ep = buildDownloadEpisode(sib, sf);
+            localLine.episodes.add(ep);
+            if (sib.id != null && sib.id.equals(t.id)) {
+                targetEpisode = ep;
             }
         }
-        Runnable render = () -> a.playerPage(site, video, episode);
+        if (targetEpisode == null) {
+            targetEpisode = buildDownloadEpisode(t, file);
+            localLine.episodes.add(targetEpisode);
+        }
+
+        Cms.Video video = new Cms.Video();
+        video.id = bookmarkId;
+        video.title = cleanTitle;
+        video.poster = t.poster == null ? "" : t.poster;
+        video.lines.add(localLine);
+
+        int resumePos = 0;
+        if (explicitResumeMs >= 0) {
+            resumePos = explicitResumeMs;
+        } else {
+            WatchHistory.Entry saved = findSavedDownloadBookmark(a, t);
+            if (saved != null) {
+                int epIdx = localLine.episodes.indexOf(targetEpisode);
+                boolean epMatches =
+                        saved.episode != null
+                                && !saved.episode.trim().isEmpty()
+                                && saved.episode.trim().equalsIgnoreCase(targetEpisode.name);
+                if (epMatches || (localLine.episodes.size() == 1 && epIdx == 0)) {
+                    resumePos = saved.resume();
+                }
+            }
+        }
+
+        a.activeLine = localLine;
+        a.activeEpisode = targetEpisode;
+        a.resumeAt = resumePos;
+        final Cms.Episode finalEp = targetEpisode;
+        Runnable render = () -> a.playerPage(site, video, finalEp);
         MainActivity.Screen screen = new MainActivity.Screen(render);
         screen.player = true;
         a.open(screen, true);

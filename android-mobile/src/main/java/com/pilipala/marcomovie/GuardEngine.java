@@ -149,6 +149,9 @@ final class GuardEngine {
         site.type = 3;
         site.playUrl = source.playUrl;
         site.searchable = source.searchable;
+        site.quickSearch = source.quickSearch;
+        site.changeable = source.changeable;
+        site.timeout = source.timeout;
         site.headers.putAll(
                 Cms.inheritedHeaders(config.origin, result.getString("origin"), source.headers));
         site.ext = new JSONObject().put("rule", rule).put("origin", result.getString("origin"));

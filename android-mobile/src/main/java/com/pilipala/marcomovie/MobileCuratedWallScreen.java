@@ -561,6 +561,9 @@ final class MobileCuratedWallScreen {
                     .addOnScrollChangedListener(
                             () -> headerVeil.setDepth(clamp01(sv.getScrollY() / veilRampPx)));
         }
+        if (hasUserSources && !a.privateMode && !items.isEmpty()) {
+            MobileDetailScreen.prefetchCuratedItems(a, items, 4);
+        }
     }
 
     private static void launchPhysicsChoreography(

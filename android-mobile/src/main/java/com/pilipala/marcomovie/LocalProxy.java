@@ -449,12 +449,12 @@ public final class LocalProxy implements Closeable {
                 try {
                     Map<String, String> accounts = siteAccounts.authorized(parts[0]);
                     if ("cloud-drive.json".equals(parts[1])) {
-                        AppLog.i("CloudPlayback", "plugin read Cloud-drive, quarkShared="
-                                + accounts.containsKey("quark"));
+                        AppLog.i(
+                                "CloudPlayback",
+                                "plugin read Cloud-drive, quarkShared="
+                                        + accounts.containsKey("quark"));
                     }
-                    payload =
-                            NetdiskCookieSync.scopedAccountPayload(
-                                    parts[1], accounts);
+                    payload = NetdiskCookieSync.scopedAccountPayload(parts[1], accounts);
                 } catch (org.json.JSONException ignored) {
                 }
             }
@@ -700,7 +700,19 @@ public final class LocalProxy implements Closeable {
                 simple(out, 404, "HLS proxy unavailable");
                 return false;
             }
-            return handler.handle(path, method, queryParams, headers, out);
+            TrackingOutputStream tracked = new TrackingOutputStream(out);
+            try {
+                return handler.handle(path, method, queryParams, headers, tracked);
+            } catch (Throwable t) {
+                AppLog.w("LocalProxy", "HLS route failed path=" + path, t);
+                if (!tracked.hasWritten()) {
+                    try {
+                        simple(out, 502, "HLS proxy error");
+                    } catch (IOException ignored) {
+                    }
+                }
+                return false;
+            }
         }
         if (isDiskCacheRoute) {
             RouteHandler handler = diskCacheRouteHandler;
@@ -708,7 +720,19 @@ public final class LocalProxy implements Closeable {
                 simple(out, 404, "Disk cache unavailable");
                 return false;
             }
-            return handler.handle(path, method, queryParams, headers, out);
+            TrackingOutputStream tracked = new TrackingOutputStream(out);
+            try {
+                return handler.handle(path, method, queryParams, headers, tracked);
+            } catch (Throwable t) {
+                AppLog.w("LocalProxy", "Disk cache route failed path=" + path, t);
+                if (!tracked.hasWritten()) {
+                    try {
+                        simple(out, 502, "Disk cache error");
+                    } catch (IOException ignored) {
+                    }
+                }
+                return false;
+            }
         }
         if (isLocalTvFileRoute) {
             return serveLocalTvFile(
@@ -824,7 +848,10 @@ public final class LocalProxy implements Closeable {
             if (FtyBaiduStream.ACTION.equals(queryParams.get("do"))) {
                 response = FtyBaiduStream.resolve(queryParams.get("stream"), headers);
             } else {
-                response = isJs ? scripts.resolve(params) : sources.resolve(app, config, resolveParams);
+                response =
+                        isJs
+                                ? scripts.resolve(params)
+                                : sources.resolve(app, config, resolveParams);
             }
         } catch (Throwable e) {
             AppLog.w("LocalProxy", "source proxy failed", e);
@@ -1027,7 +1054,18 @@ public final class LocalProxy implements Closeable {
                 && code == 200
                 && !method.equals("HEAD")) {
             byte[] probe = new byte[8192];
-            int r = body.read(probe);
+            int r;
+            try {
+                r = body.read(probe);
+            } catch (IOException e) {
+                try {
+                    body.close();
+                } catch (Throwable ignored) {
+                }
+                AppLog.w("LocalProxy", "Upstream probe read failed path=" + path, e);
+                simple(out, 502, "Upstream stream read failed");
+                return false;
+            }
             if (r > 0) {
                 prefetched = probe;
                 prefetchedLen = r;
@@ -1390,6 +1428,41 @@ public final class LocalProxy implements Closeable {
                         .getBytes("US-ASCII"));
         o.write(b);
         o.flush();
+    }
+
+    static final class TrackingOutputStream extends OutputStream {
+        private final OutputStream delegate;
+        private boolean written;
+
+        TrackingOutputStream(OutputStream delegate) {
+            this.delegate = delegate;
+        }
+
+        boolean hasWritten() {
+            return written;
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            written = true;
+            delegate.write(b);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            if (len > 0) written = true;
+            delegate.write(b, off, len);
+        }
+
+        @Override
+        public void flush() throws IOException {
+            delegate.flush();
+        }
+
+        @Override
+        public void close() throws IOException {
+            delegate.close();
+        }
     }
 
     public void close() {

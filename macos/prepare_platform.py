@@ -1886,6 +1886,30 @@ import FlutterMacOS
 import OpenGL.GL
 import OpenGL.GL3
 
+private final class TextureHWDisplayLinkBox {
+  private let lock = NSLock()
+  private weak var owner: TextureHW?
+  private var invalidated = false
+
+  init(owner: TextureHW) {
+    self.owner = owner
+  }
+
+  func invalidate() {
+    lock.lock()
+    invalidated = true
+    owner = nil
+    lock.unlock()
+  }
+
+  func tick() {
+    lock.lock()
+    let target = invalidated ? nil : owner
+    lock.unlock()
+    target?.handleDisplayLinkTick()
+  }
+}
+
 public class TextureHW: NSObject, FlutterTexture, ResizableTextureProtocol {
   public typealias UpdateCallback = () -> Void
 
@@ -1905,13 +1929,22 @@ public class TextureHW: NSObject, FlutterTexture, ResizableTextureProtocol {
     skipCheckArgs: true
   )
 
+  private let displayLinkQueue = DispatchQueue(
+    label: "com.pilipala.marcomovie.texturehw.displaylink",
+    qos: .userInteractive
+  )
   private let vsyncLock = NSLock()
   private var displayLink: CVDisplayLink?
+  private var displayLinkBox: TextureHWDisplayLinkBox?
+  private var displayLinkGeneration: UInt64 = 0
+  private var currentDisplayID: CGDirectDisplayID = 0
   private var displayObserver: NSObjectProtocol?
   private var vsyncPaced: Bool = false
   private var hasPendingUpdate: Bool = false
   private var tickInFlight: Bool = false
   private var idleTickCount: Int = 0
+  private var startDisplayLinkScheduled: Bool = false
+  private var stopDisplayLinkScheduled: Bool = false
   private var disposed: Bool = false
   public private(set) var lastRenderProducedFrame: Bool = true
 
@@ -1954,10 +1987,14 @@ public class TextureHW: NSObject, FlutterTexture, ResizableTextureProtocol {
   private func setupDisplayLink() -> Bool {
     var link: CVDisplayLink?
     var status: CVReturn = kCVReturnError
+    var resolvedDisplayID: CGDirectDisplayID = 0
     if let screen = NSScreen.main ?? NSScreen.screens.first,
        let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
       let displayID = CGDirectDisplayID(num.uint32Value)
       status = CVDisplayLinkCreateWithCGDisplay(displayID, &link)
+      if status == kCVReturnSuccess, link != nil {
+        resolvedDisplayID = displayID
+      }
     }
     if status != kCVReturnSuccess || link == nil {
       status = CVDisplayLinkCreateWithActiveCGDisplays(&link)
@@ -1965,32 +2002,40 @@ public class TextureHW: NSObject, FlutterTexture, ResizableTextureProtocol {
     guard status == kCVReturnSuccess, let created = link else {
       return false
     }
+    if resolvedDisplayID == 0 {
+      resolvedDisplayID = CVDisplayLinkGetCurrentCGDisplay(created)
+    }
 
+    let box = TextureHWDisplayLinkBox(owner: self)
     let cbStatus = CVDisplayLinkSetOutputCallback(
       created,
       { (_, _, _, _, _, userInfo) -> CVReturn in
         guard let userInfo = userInfo else {
           return kCVReturnSuccess
         }
-        let that = Unmanaged<TextureHW>.fromOpaque(userInfo).takeUnretainedValue()
-        that.handleDisplayLinkTick()
+        let target = Unmanaged<TextureHWDisplayLinkBox>.fromOpaque(userInfo).takeUnretainedValue()
+        target.tick()
         return kCVReturnSuccess
       },
-      Unmanaged.passUnretained(self).toOpaque()
+      Unmanaged.passUnretained(box).toOpaque()
     )
     guard cbStatus == kCVReturnSuccess else {
+      box.invalidate()
       return false
     }
 
     vsyncLock.lock()
     self.displayLink = created
+    self.displayLinkBox = box
+    self.displayLinkGeneration &+= 1
+    self.currentDisplayID = resolvedDisplayID
     self.vsyncPaced = true
     vsyncLock.unlock()
 
     displayObserver = NotificationCenter.default.addObserver(
       forName: Self.displayChangedNotification,
       object: nil,
-      queue: .main
+      queue: nil
     ) { [weak self] note in
       guard let self = self,
             let num = note.userInfo?["displayID"] as? NSNumber else {
@@ -2002,19 +2047,45 @@ public class TextureHW: NSObject, FlutterTexture, ResizableTextureProtocol {
   }
 
   private func updateDisplayLinkDisplay(_ displayID: CGDirectDisplayID) {
+    guard displayID != 0 else { return }
     vsyncLock.lock()
     let link = displayLink
     let isDisposed = disposed
+    let lastDisplayID = currentDisplayID
+    let gen = displayLinkGeneration
+    if isDisposed || link == nil || lastDisplayID == displayID {
+      vsyncLock.unlock()
+      return
+    }
+    currentDisplayID = displayID
     vsyncLock.unlock()
-    guard !isDisposed, let link = link else { return }
-    CVDisplayLinkSetCurrentCGDisplay(link, displayID)
+
+    guard let link = link else { return }
+    displayLinkQueue.async { [weak self] in
+      guard let self = self else { return }
+      self.vsyncLock.lock()
+      let stillActive = (!self.disposed && self.displayLinkGeneration == gen)
+      let desiredDisplayID = self.currentDisplayID
+      self.vsyncLock.unlock()
+      guard stillActive, desiredDisplayID == displayID else { return }
+      if CVDisplayLinkGetCurrentCGDisplay(link) == displayID {
+        return
+      }
+      _ = CVDisplayLinkSetCurrentCGDisplay(link, displayID)
+    }
   }
 
   private func stopAndReleaseDisplayLink() {
     vsyncLock.lock()
     disposed = true
+    startDisplayLinkScheduled = false
+    stopDisplayLinkScheduled = false
+    currentDisplayID = 0
+    displayLinkGeneration &+= 1
     let link = displayLink
     displayLink = nil
+    let box = displayLinkBox
+    displayLinkBox = nil
     let observer = displayObserver
     displayObserver = nil
     vsyncLock.unlock()
@@ -2022,9 +2093,19 @@ public class TextureHW: NSObject, FlutterTexture, ResizableTextureProtocol {
     if let observer = observer {
       NotificationCenter.default.removeObserver(observer)
     }
+    box?.invalidate()
     if let link = link {
-      if CVDisplayLinkIsRunning(link) {
-        CVDisplayLinkStop(link)
+      displayLinkQueue.async {
+        if CVDisplayLinkIsRunning(link) {
+          CVDisplayLinkStop(link)
+        }
+        _ = CVDisplayLinkSetOutputCallback(link, nil, nil)
+        if CVDisplayLinkIsRunning(link) {
+          CVDisplayLinkStop(link)
+        }
+        if let box = box {
+          withExtendedLifetime(box) {}
+        }
       }
     }
   }
@@ -2037,21 +2118,62 @@ public class TextureHW: NSObject, FlutterTexture, ResizableTextureProtocol {
     }
     hasPendingUpdate = true
     idleTickCount = 0
+    stopDisplayLinkScheduled = false
     let link = displayLink
+    let gen = displayLinkGeneration
+    let needsStart = (link != nil && !startDisplayLinkScheduled && !CVDisplayLinkIsRunning(link!))
+    if needsStart {
+      startDisplayLinkScheduled = true
+    }
     vsyncLock.unlock()
 
-    if let link = link, !CVDisplayLinkIsRunning(link) {
-      CVDisplayLinkStart(link)
+    if needsStart, let link = link {
+      displayLinkQueue.async { [weak self] in
+        guard let self = self else { return }
+        self.vsyncLock.lock()
+        self.startDisplayLinkScheduled = false
+        let stillActive = (!self.disposed && self.displayLinkGeneration == gen)
+        self.vsyncLock.unlock()
+        guard stillActive else { return }
+        if !CVDisplayLinkIsRunning(link) {
+          _ = CVDisplayLinkStart(link)
+        }
+      }
     }
   }
 
-  private func handleDisplayLinkTick() {
+  private func stopDisplayLinkIfIdleOrDisposed() {
+    vsyncLock.lock()
+    stopDisplayLinkScheduled = false
+    let link = displayLink
+    let gen = displayLinkGeneration
+    let shouldStop = disposed
+      || (!hasPendingUpdate && !tickInFlight && idleTickCount >= Self.maxIdleTicksBeforeStop)
+    vsyncLock.unlock()
+
+    if shouldStop, let link = link, CVDisplayLinkIsRunning(link) {
+      CVDisplayLinkStop(link)
+      vsyncLock.lock()
+      let restartNeeded = (!disposed && displayLinkGeneration == gen && hasPendingUpdate)
+      vsyncLock.unlock()
+      if restartNeeded && !CVDisplayLinkIsRunning(link) {
+        _ = CVDisplayLinkStart(link)
+      }
+    }
+  }
+
+  fileprivate func handleDisplayLinkTick() {
     vsyncLock.lock()
     if disposed {
-      let link = displayLink
+      let shouldDispatchStop = !stopDisplayLinkScheduled
+      if shouldDispatchStop {
+        stopDisplayLinkScheduled = true
+      }
       vsyncLock.unlock()
-      if let link = link, CVDisplayLinkIsRunning(link) {
-        CVDisplayLinkStop(link)
+      if shouldDispatchStop {
+        displayLinkQueue.async { [weak self] in
+          self?.stopDisplayLinkIfIdleOrDisposed()
+        }
       }
       return
     }
@@ -2060,10 +2182,15 @@ public class TextureHW: NSObject, FlutterTexture, ResizableTextureProtocol {
       return
     }
     if !hasPendingUpdate && idleTickCount >= Self.maxIdleTicksBeforeStop {
-      let link = displayLink
+      let shouldDispatchStop = !stopDisplayLinkScheduled
+      if shouldDispatchStop {
+        stopDisplayLinkScheduled = true
+      }
       vsyncLock.unlock()
-      if let link = link, CVDisplayLinkIsRunning(link) {
-        CVDisplayLinkStop(link)
+      if shouldDispatchStop {
+        displayLinkQueue.async { [weak self] in
+          self?.stopDisplayLinkIfIdleOrDisposed()
+        }
       }
       return
     }

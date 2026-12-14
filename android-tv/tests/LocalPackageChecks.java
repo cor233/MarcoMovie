@@ -68,6 +68,102 @@ public final class LocalPackageChecks {
                 || !py.config.sites.get(0).api.equals(py.origin)
                 || !new File(new File(new URI(py.origin)).getParentFile(), "helper.py").isFile())
             throw new AssertionError("standalone Python ZIP or helper module missing");
+        String spiderText =
+                "from base.spider import Spider as Base\nclass Spider(Base):\n def homeContent(self): return {}";
+        byte[] loose = spiderText.getBytes(StandardCharsets.UTF_8);
+        LocalSourcePackage first =
+                LocalSourcePackage.fromDocument(root, "目录/同名.py", loose, "", false);
+        LocalSourcePackage second =
+                LocalSourcePackage.fromDocument(
+                        root,
+                        "同名.py",
+                        (spiderText + "\n# another source").getBytes(StandardCharsets.UTF_8),
+                        "",
+                        false);
+        if (first.origin.equals(second.origin)
+                || !first.origin.equals(
+                        LocalSourcePackage.fromDocument(root, "同名.py", loose, "", false).origin)
+                || !first.config.sites.get(0).api.equals(first.origin)
+                || !java.util.Arrays.equals(
+                        loose, Files.readAllBytes(new File(new URI(first.origin)).toPath())))
+            throw new AssertionError("standalone PY collision, reopen or reimport failed");
+        LocalSourcePackage wrapped =
+                LocalSourcePackage.fromDocument(
+                        root,
+                        "archive.zip",
+                        zip(
+                                "./",
+                                "",
+                                "bundle/线路.py",
+                                spiderText,
+                                "bundle/helper.py",
+                                "value = 1",
+                                "__MACOSX/._线路.py",
+                                "finder metadata"),
+                        "",
+                        false);
+        if (!new File(new URI(wrapped.origin)).getName().equals("线路.py")
+                || !LocalSourcePackage.pythonPackage(root, wrapped.origin)
+                        .modules
+                        .containsKey("helper.py"))
+            throw new AssertionError("packaged Spider and helper entry selection failed");
+        File cancelled = new File(root, "cancelled-profile");
+        if (!cancelled.mkdir()) throw new AssertionError("cannot create cancelled test folder");
+        try {
+            LocalSourcePackage.fromDocument(
+                    cancelled,
+                    "cancel.zip",
+                    valid,
+                    "",
+                    false,
+                    () -> {
+                        throw new IOException("scope closed");
+                    });
+            throw new AssertionError("cancelled import accepted");
+        } catch (IOException expected) {
+            String[] installed = new File(cancelled, "source-packages").list();
+            if (installed == null || installed.length != 0)
+                throw new AssertionError("cancelled ZIP left files");
+        }
+        File realProfile = new File(root, "real-profile");
+        if (!realProfile.mkdir()) throw new AssertionError("cannot create profile");
+        File alias = new File(root, "profile-link");
+        try {
+            Files.createSymbolicLink(alias.toPath(), realProfile.toPath().toAbsolutePath());
+        } catch (IOException denied) {
+            if (File.separatorChar != (char) 92) throw denied;
+            // A Windows junction also works on agents without symbolic-link privileges.
+            Process link =
+                    new ProcessBuilder(
+                                    "cmd.exe",
+                                    "/c",
+                                    "mklink",
+                                    "/J",
+                                    alias.getAbsolutePath(),
+                                    realProfile.getAbsolutePath())
+                            .start();
+            if (link.waitFor() != 0) throw denied;
+        }
+        // Windows File.getCanonicalPath preserves links but canonicalizes their spelling.
+        // On Android/POSIX the link itself yields the different canonical profile path.
+        File profile = File.separatorChar == (char) 92 ? new File(root, "PROFILE-LINK") : alias;
+        LocalSourcePackage viaAlias =
+                LocalSourcePackage.fromDocument(
+                        profile,
+                        "alias.zip",
+                        zip("nested/main.py", spiderText, "nested/helper.py", "VALUE=1"),
+                        "",
+                        false);
+        File relocated = new File(new URI(viaAlias.origin));
+        LocalSourcePackage.PythonPackage snapshot =
+                LocalSourcePackage.pythonPackage(profile, viaAlias.origin);
+        if (!relocated.isFile()
+                || !viaAlias.origin.endsWith("/nested/main.py")
+                || viaAlias.origin.contains("/import-")
+                || !snapshot.entry.equals("nested/main.py")
+                || !snapshot.modules.containsKey("helper.py"))
+            throw new AssertionError("aliased profile lost ZIP entry or sibling module");
+        Files.delete(alias.toPath());
         LocalSourcePackage js =
                 LocalSourcePackage.open(
                         root,

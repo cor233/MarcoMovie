@@ -217,8 +217,8 @@ def run_jvm_checks() -> None:
                     )
         print("PASS API 23 bytecode check on SecureStorage classes")
 
-        # Optional Android SDK 35 compile verification when tools/android-35/android.jar exists
-        android_jar = ROOT / "tools/android-35/android.jar"
+        # Additionally verify against the locally cached TV compile SDK when available
+        android_jar = ROOT / "tools/android-36/android.jar"
         if android_jar.exists():
             sdk_classes = tmp_dir / "sdk-classes"
             sdk_classes.mkdir(parents=True, exist_ok=True)

@@ -963,13 +963,36 @@ public final class LiveTvViewController: UIViewController,
     private var groupTreeDataSource: UICollectionViewDiffableDataSource<GroupSection, String>!
     private var groupRailWidthConstraint: NSLayoutConstraint?
     private let dividerView = UIView()
+    private var dividerWidthConstraint: NSLayoutConstraint?
+    private var preferredGroupRailWidth: CGFloat = 86.0
+    private var preferredDividerWidth: CGFloat = 1.0
+    private var preferredDividerColor: UIColor = MarcoColors.separator
     private var channelsCollectionView: UICollectionView!
     private var channelsDataSource: UICollectionViewDiffableDataSource<ChannelSection, LiveChannel>!
 
-    // Adaptive header constraints
+    // Adaptive header & Duo V22 constraints
     private var compactHeaderConstraints: [NSLayoutConstraint] = []
     private var regularHeaderConstraints: [NSLayoutConstraint] = []
+    private var duoHeaderConstraints: [NSLayoutConstraint] = []
+    private var duoInlineHeaderCenterYConstraint: NSLayoutConstraint?
+    private var duoInlineHeaderHeightConstraint: NSLayoutConstraint?
+    private var duoInlineHeaderLeadingConstraint: NSLayoutConstraint?
+    private var duoSourcePickerTrailingConstraint: NSLayoutConstraint?
+    private var duoSearchTopConstraint: NSLayoutConstraint?
+    private var duoSearchLeadingConstraint: NSLayoutConstraint?
+    private var duoSearchTrailingConstraint: NSLayoutConstraint?
+    private var probeSafeHorizontalConstraints: [NSLayoutConstraint] = []
+    private var probeDuoLeadingConstraint: NSLayoutConstraint?
+    private var probeDuoTrailingConstraint: NSLayoutConstraint?
+    private var liveMiniStageLeadingConstraint: NSLayoutConstraint?
+    private var liveMiniStageTrailingConstraint: NSLayoutConstraint?
+    private var dualColumnTopNormalConstraint: NSLayoutConstraint?
+    private var dualColumnTopTabletopConstraint: NSLayoutConstraint?
+    private var dualColumnSafeHorizontalConstraints: [NSLayoutConstraint] = []
+    private var dualColumnDuoLeadingConstraint: NSLayoutConstraint?
+    private var dualColumnDuoTrailingConstraint: NSLayoutConstraint?
     private var isRegularLayoutActive: Bool?
+    private var postureObserver: NSObjectProtocol?
 
     // Shared Playback Session & Live State
     private var liveSharedSession: MarcoSharedPlaybackSession?
@@ -1068,6 +1091,9 @@ public final class LiveTvViewController: UIViewController,
                 session.teardown()
             }
         }
+        if let observer = postureObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -1127,11 +1153,29 @@ public final class LiveTvViewController: UIViewController,
             name: .marcoPrivacyDidChange,
             object: nil
         )
+        postureObserver = NotificationCenter.default.addObserver(
+            forName: .marcoDevicePostureDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self = self, self.isViewLoaded else { return }
+                self.applyAdaptiveLayout(for: self.traitCollection)
+                self.applyBottomInsets()
+                if self.isLiveMiniStageExpanded {
+                    self.liveMiniStageHeightConstraint?.constant = self.expandedLiveMiniStageHeight(for: self.view.bounds.size)
+                }
+                self.channelsCollectionView?.collectionViewLayout.invalidateLayout()
+                self.groupTreeCollectionView?.collectionViewLayout.invalidateLayout()
+            }
+        }
         needsStateRefreshWhenVisible = true
     }
 
     public override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        applyAdaptiveLayout(for: traitCollection)
+        applyBottomInsets()
         if !hasLoadedInitialChannels {
             hasLoadedInitialChannels = true
             needsStateRefreshWhenVisible = false
@@ -1146,6 +1190,8 @@ public final class LiveTvViewController: UIViewController,
 
     public override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        applyAdaptiveLayout(for: traitCollection)
+        applyBottomInsets()
         // Defensive reclaim if fullscreen live player dismissed without invoking onReturnToMiniDetail.
         if isLiveSessionHandedOff && presentedViewController == nil {
             isLiveSessionHandedOff = false
@@ -1159,15 +1205,30 @@ public final class LiveTvViewController: UIViewController,
         }
     }
 
+    public override func updateViewConstraints() {
+        MarcoFormFactorPostureCoordinator.shared.touchReservedRegionsForUIKitTracking(on: view)
+        super.updateViewConstraints()
+    }
+
+    public override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        applyAdaptiveLayout(for: traitCollection)
+        applyBottomInsets()
+    }
+
     public override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
+        applyAdaptiveLayout(for: traitCollection)
         applyBottomInsets()
     }
 
     public override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
         super.viewWillTransition(to: size, with: coordinator)
+        guard isViewLoaded else { return }
         coordinator.animate(alongsideTransition: { [weak self] _ in
-            guard let self = self else { return }
+            guard let self = self, self.isViewLoaded else { return }
+            self.applyAdaptiveLayout(for: self.traitCollection, targetSize: size)
+            self.applyBottomInsets(targetSize: size)
             if self.isLiveMiniStageExpanded {
                 self.liveMiniStageHeightConstraint?.constant = self.expandedLiveMiniStageHeight(for: size)
             }
@@ -1186,12 +1247,15 @@ public final class LiveTvViewController: UIViewController,
 
     public override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
-        if previousTraitCollection?.horizontalSizeClass != traitCollection.horizontalSizeClass {
+        guard isViewLoaded else { return }
+        if previousTraitCollection?.horizontalSizeClass != traitCollection.horizontalSizeClass
+            || previousTraitCollection?.verticalSizeClass != traitCollection.verticalSizeClass
+        {
             applyAdaptiveLayout(for: traitCollection)
             applyBottomInsets()
-            groupTreeCollectionView.reloadData()
-            channelsCollectionView.collectionViewLayout.invalidateLayout()
-            channelsCollectionView.reloadData()
+            groupTreeCollectionView?.reloadData()
+            channelsCollectionView?.collectionViewLayout.invalidateLayout()
+            channelsCollectionView?.reloadData()
             if isLiveMiniStageExpanded {
                 liveMiniStageHeightConstraint?.constant = expandedLiveMiniStageHeight(for: view.bounds.size)
             }
@@ -1201,13 +1265,21 @@ public final class LiveTvViewController: UIViewController,
         }
     }
 
-    private func applyBottomInsets() {
-        let isCompact = traitCollection.horizontalSizeClass != .regular
-        let bottomInset: CGFloat = isCompact ? 92 : 24
-        groupTreeCollectionView.contentInset.bottom = bottomInset
-        groupTreeCollectionView.verticalScrollIndicatorInsets.bottom = bottomInset
-        channelsCollectionView.contentInset.bottom = bottomInset
-        channelsCollectionView.verticalScrollIndicatorInsets.bottom = bottomInset
+    private func applyBottomInsets(targetSize: CGSize? = nil) {
+        guard isViewLoaded,
+              let groupTree = groupTreeCollectionView,
+              let channels = channelsCollectionView
+        else { return }
+        let snapshot = MarcoFormFactorPostureCoordinator.shared.snapshot(for: self, overrideSize: targetSize)
+        let bottomInset: CGFloat = snapshot.usesBottomFloatingDock ? 96.0 : 24.0
+        if abs(groupTree.contentInset.bottom - bottomInset) > 0.5 {
+            groupTree.contentInset.bottom = bottomInset
+            groupTree.verticalScrollIndicatorInsets.bottom = bottomInset
+        }
+        if abs(channels.contentInset.bottom - bottomInset) > 0.5 {
+            channels.contentInset.bottom = bottomInset
+            channels.verticalScrollIndicatorInsets.bottom = bottomInset
+        }
     }
 
     // MARK: - Top Bar & Glass Source Picker Dropdown
@@ -1269,6 +1341,14 @@ public final class LiveTvViewController: UIViewController,
 
         let guide = view.safeAreaLayoutGuide
 
+        let probeSafeLead = probeProgressBanner.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 12)
+        let probeSafeTrail = probeProgressBanner.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -12)
+        probeSafeHorizontalConstraints = [probeSafeLead, probeSafeTrail]
+        let probeDuoLead = probeProgressBanner.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12)
+        let probeDuoTrail = probeProgressBanner.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -100)
+        probeDuoLeadingConstraint = probeDuoLead
+        probeDuoTrailingConstraint = probeDuoTrail
+
         NSLayoutConstraint.activate([
             sourcePickerGlass.heightAnchor.constraint(equalToConstant: 36),
             sourcePickerButton.topAnchor.constraint(equalTo: sourcePickerGlass.contentView.topAnchor),
@@ -1279,8 +1359,8 @@ public final class LiveTvViewController: UIViewController,
             inlineSearchBar.heightAnchor.constraint(equalToConstant: 38),
 
             probeProgressBanner.topAnchor.constraint(equalTo: inlineSearchBar.bottomAnchor, constant: 4),
-            probeProgressBanner.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 12),
-            probeProgressBanner.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -12),
+            probeSafeLead,
+            probeSafeTrail,
             probeH,
 
             probeProgressLabel.topAnchor.constraint(equalTo: probeProgressBanner.topAnchor, constant: 6),
@@ -1314,6 +1394,37 @@ public final class LiveTvViewController: UIViewController,
             sourcePickerGlass.centerYAnchor.constraint(equalTo: inlineSearchBar.centerYAnchor),
             sourcePickerGlass.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -16),
             sourcePickerGlass.widthAnchor.constraint(lessThanOrEqualToConstant: 260),
+        ]
+
+        let duoCY = inlineHeaderView.centerYAnchor.constraint(equalTo: view.topAnchor, constant: 48.0)
+        let duoH = inlineHeaderView.heightAnchor.constraint(equalToConstant: 44.0)
+        duoH.priority = UILayoutPriority(999)
+        let duoLead = inlineHeaderView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20.0)
+        let duoTrail = sourcePickerGlass.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -116.0)
+        let duoSearchTop = inlineSearchBar.topAnchor.constraint(equalTo: view.topAnchor, constant: 76.0)
+        let duoSearchLead = inlineSearchBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12.0)
+        let duoSearchTrail = inlineSearchBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -100.0)
+        duoInlineHeaderCenterYConstraint = duoCY
+        duoInlineHeaderHeightConstraint = duoH
+        duoInlineHeaderLeadingConstraint = duoLead
+        duoSourcePickerTrailingConstraint = duoTrail
+        duoSearchTopConstraint = duoSearchTop
+        duoSearchLeadingConstraint = duoSearchLead
+        duoSearchTrailingConstraint = duoSearchTrail
+
+        duoHeaderConstraints = [
+            duoCY,
+            duoH,
+            duoLead,
+            inlineHeaderView.trailingAnchor.constraint(lessThanOrEqualTo: sourcePickerGlass.leadingAnchor, constant: -8),
+
+            sourcePickerGlass.centerYAnchor.constraint(equalTo: inlineHeaderView.centerYAnchor),
+            duoTrail,
+            sourcePickerGlass.widthAnchor.constraint(lessThanOrEqualToConstant: 210),
+
+            duoSearchTop,
+            duoSearchLead,
+            duoSearchTrail,
         ]
     }
 
@@ -1557,10 +1668,15 @@ public final class LiveTvViewController: UIViewController,
         liveStageBottomBar.addArrangedSubview(liveStageLandscapeButton)
         liveMiniStageCard.addSubview(liveStageBottomBar)
 
+        let stageLead = liveMiniStageContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor)
+        let stageTrail = liveMiniStageContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        liveMiniStageLeadingConstraint = stageLead
+        liveMiniStageTrailingConstraint = stageTrail
+
         NSLayoutConstraint.activate([
             liveMiniStageContainer.topAnchor.constraint(equalTo: probeProgressBanner.bottomAnchor, constant: 4),
-            liveMiniStageContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            liveMiniStageContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            stageLead,
+            stageTrail,
             stageH,
 
             liveMiniStageCard.topAnchor.constraint(equalTo: liveMiniStageContainer.topAnchor),
@@ -1735,7 +1851,7 @@ public final class LiveTvViewController: UIViewController,
             ) as! LiveGroupRailCell
             let count = self?.groups.first(where: { $0.name == name })?.channels.count ?? 0
             let isSelected = (self?.selectedGroupName == name)
-            let isCompactRail = (self?.traitCollection.horizontalSizeClass != .regular)
+            let isCompactRail = (self?.groupRailWidthConstraint?.constant ?? 86) < 120
             cell.configure(name: name, count: count, isSelected: isSelected, isCompactRail: isCompactRail)
             return cell
         }
@@ -1745,11 +1861,11 @@ public final class LiveTvViewController: UIViewController,
         dualColumnContainer.addSubview(dividerView)
 
         let channelsLayout = UICollectionViewCompositionalLayout { _, env in
-            let isRegular = env.traitCollection.horizontalSizeClass == .regular
             let availW = max(env.container.effectiveContentSize.width - 24, 220)
-            let cols: Int = isRegular ? max(2, min(3, Int(availW / 250))) : 1
-            let rowHeight: CGFloat = isRegular ? 96 : 86
-            let spacing: CGFloat = isRegular ? 10 : 8
+            let isWide = availW >= 460
+            let cols: Int = isWide ? max(2, min(3, Int(availW / 250))) : 1
+            let rowHeight: CGFloat = isWide ? 96 : 86
+            let spacing: CGFloat = isWide ? 10 : 8
 
             let item = NSCollectionLayoutItem(
                 layoutSize: NSCollectionLayoutSize(widthDimension: .fractionalWidth(1.0 / CGFloat(cols)), heightDimension: .absolute(rowHeight))
@@ -1765,9 +1881,9 @@ public final class LiveTvViewController: UIViewController,
             section.interGroupSpacing = spacing
             section.contentInsets = NSDirectionalEdgeInsets(
                 top: 8,
-                leading: isRegular ? 14 : 10,
+                leading: isWide ? 14 : 10,
                 bottom: 20,
-                trailing: isRegular ? 14 : 12
+                trailing: isWide ? 14 : 12
             )
             return section
         }
@@ -1790,7 +1906,7 @@ public final class LiveTvViewController: UIViewController,
                 for: ip
             ) as! LiveChannelCardCell
             let sched = self?.epgSchedulesByChannelId[channel.id]
-            let isCompactColumn = (self?.traitCollection.horizontalSizeClass != .regular)
+            let isCompactColumn = (cv.bounds.width < 460)
             cell.configure(
                 channel: channel,
                 schedule: sched,
@@ -1804,11 +1920,27 @@ public final class LiveTvViewController: UIViewController,
         let pixelW = 1.0 / max(UIScreen.main.scale, 1.0)
         let railW = groupTreeCollectionView.widthAnchor.constraint(equalToConstant: 86)
         groupRailWidthConstraint = railW
+        let divW = dividerView.widthAnchor.constraint(equalToConstant: pixelW)
+        dividerWidthConstraint = divW
+
+        let topNormal = dualColumnContainer.topAnchor.constraint(equalTo: liveMiniStageContainer.bottomAnchor)
+        let topTabletop = dualColumnContainer.topAnchor.constraint(equalTo: view.topAnchor, constant: 495.0)
+        dualColumnTopNormalConstraint = topNormal
+        dualColumnTopTabletopConstraint = topTabletop
+
+        let dcSafeLead = dualColumnContainer.leadingAnchor.constraint(equalTo: guide.leadingAnchor)
+        let dcSafeTrail = dualColumnContainer.trailingAnchor.constraint(equalTo: guide.trailingAnchor)
+        dualColumnSafeHorizontalConstraints = [dcSafeLead, dcSafeTrail]
+
+        let dcDuoLead = dualColumnContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor)
+        let dcDuoTrail = dualColumnContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        dualColumnDuoLeadingConstraint = dcDuoLead
+        dualColumnDuoTrailingConstraint = dcDuoTrail
 
         NSLayoutConstraint.activate([
-            dualColumnContainer.topAnchor.constraint(equalTo: liveMiniStageContainer.bottomAnchor),
-            dualColumnContainer.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
-            dualColumnContainer.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            topNormal,
+            dcSafeLead,
+            dcSafeTrail,
             dualColumnContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
             groupTreeCollectionView.topAnchor.constraint(equalTo: dualColumnContainer.topAnchor),
@@ -1818,7 +1950,7 @@ public final class LiveTvViewController: UIViewController,
 
             dividerView.topAnchor.constraint(equalTo: dualColumnContainer.topAnchor),
             dividerView.leadingAnchor.constraint(equalTo: groupTreeCollectionView.trailingAnchor),
-            dividerView.widthAnchor.constraint(equalToConstant: pixelW),
+            divW,
             dividerView.bottomAnchor.constraint(equalTo: dualColumnContainer.bottomAnchor),
 
             channelsCollectionView.topAnchor.constraint(equalTo: dualColumnContainer.topAnchor),
@@ -1828,24 +1960,167 @@ public final class LiveTvViewController: UIViewController,
         ])
     }
 
-    private func applyAdaptiveLayout(for traits: UITraitCollection) {
-        let isRegular = traits.horizontalSizeClass == .regular
-        guard isRegular != isRegularLayoutActive else { return }
-        isRegularLayoutActive = isRegular
+    private func applyAdaptiveLayout(for traits: UITraitCollection, targetSize: CGSize? = nil) {
+        guard isViewLoaded else { return }
+        let snapshot = MarcoFormFactorPostureCoordinator.shared.snapshot(for: self, overrideSize: targetSize)
+        let isPadRegularNav = snapshot.usesTopGlassCapsuleNav
+            || (!snapshot.isAnyDuoPosture && traits.horizontalSizeClass == .regular)
+        let previousRegular = isRegularLayoutActive
+        isRegularLayoutActive = isPadRegularNav
 
-        NSLayoutConstraint.deactivate(isRegular ? compactHeaderConstraints : regularHeaderConstraints)
-        NSLayoutConstraint.activate(isRegular ? regularHeaderConstraints : compactHeaderConstraints)
+        let pixelW = 1.0 / max(UIScreen.main.scale, 1.0)
 
-        inlineHeaderView.isHidden = isRegular
-        groupRailWidthConstraint?.constant = isRegular ? 184 : 86
-        rebuildSourceDropdownMenu()
+        if snapshot.isAnyDuoPosture && !isPadRegularNav {
+            NSLayoutConstraint.deactivate(compactHeaderConstraints)
+            NSLayoutConstraint.deactivate(regularHeaderConstraints)
+            NSLayoutConstraint.activate(duoHeaderConstraints)
+            inlineHeaderView.isHidden = false
+
+            let header = snapshot.statusHeaderGeometry
+            let row1CenterY = CGFloat(header.rowCenterY > 0.0 ? header.rowCenterY : Double(snapshot.topRowCenterY > 0 ? snapshot.topRowCenterY : 48.0))
+            let belowStatusMinY = max(CGFloat(header.contentBelowStatusMinY), row1CenterY + 22.0)
+            let physSafeLeft = view.window?.safeAreaInsets.left ?? view.safeAreaInsets.left
+            let physSafeRight = view.window?.safeAreaInsets.right ?? view.safeAreaInsets.right
+            let dockBand = CGFloat(DuoPostureLayoutMath.defaultVerticalDockPhysicalBandWidth)
+            let dockGap = CGFloat(DuoPostureLayoutMath.defaultVerticalDockContentGap)
+
+            let contentLeadClear: CGFloat = (snapshot.usesVerticalSideDock && snapshot.verticalBarEdge == .leading)
+                ? (max(physSafeLeft, dockBand) + dockGap)
+                : 0.0
+            let contentTrailClear: CGFloat = (snapshot.usesVerticalSideDock && snapshot.verticalBarEdge == .trailing)
+                ? (max(physSafeRight, dockBand) + dockGap)
+                : 0.0
+
+            let headerLead = max(20.0, CGFloat(header.topRowLeadingAvoidance))
+            let headerTrail = max(20.0, CGFloat(header.topRowTrailingAvoidance))
+            let searchLead = max(contentLeadClear, 12.0)
+            let searchTrail = max(contentTrailClear, 12.0)
+
+            if let cy = duoInlineHeaderCenterYConstraint, abs(cy.constant - row1CenterY) > 0.5 {
+                cy.constant = row1CenterY
+            }
+            if let h = duoInlineHeaderHeightConstraint, abs(h.constant - 44.0) > 0.5 {
+                h.constant = 44.0
+            }
+            if let lead = duoInlineHeaderLeadingConstraint, abs(lead.constant - headerLead) > 0.5 {
+                lead.constant = headerLead
+            }
+            if let trail = duoSourcePickerTrailingConstraint, abs(trail.constant - (-headerTrail)) > 0.5 {
+                trail.constant = -headerTrail
+            }
+            if let stTop = duoSearchTopConstraint, abs(stTop.constant - belowStatusMinY) > 0.5 {
+                stTop.constant = belowStatusMinY
+            }
+            if let sl = duoSearchLeadingConstraint, abs(sl.constant - searchLead) > 0.5 {
+                sl.constant = searchLead
+            }
+            if let st = duoSearchTrailingConstraint, abs(st.constant - (-searchTrail)) > 0.5 {
+                st.constant = -searchTrail
+            }
+
+            NSLayoutConstraint.deactivate(probeSafeHorizontalConstraints)
+            if let pl = probeDuoLeadingConstraint {
+                if abs(pl.constant - searchLead) > 0.5 { pl.constant = searchLead }
+                pl.isActive = true
+            }
+            if let pt = probeDuoTrailingConstraint {
+                if abs(pt.constant - (-searchTrail)) > 0.5 { pt.constant = -searchTrail }
+                pt.isActive = true
+            }
+
+            if let sl = liveMiniStageLeadingConstraint, abs(sl.constant - contentLeadClear) > 0.5 {
+                sl.constant = contentLeadClear
+            }
+            if let st = liveMiniStageTrailingConstraint, abs(st.constant - (-contentTrailClear)) > 0.5 {
+                st.constant = -contentTrailClear
+            }
+
+            NSLayoutConstraint.deactivate(dualColumnSafeHorizontalConstraints)
+            if let dcl = dualColumnDuoLeadingConstraint {
+                if abs(dcl.constant - contentLeadClear) > 0.5 { dcl.constant = contentLeadClear }
+                dcl.isActive = true
+            }
+            if let dct = dualColumnDuoTrailingConstraint {
+                if abs(dct.constant - (-contentTrailClear)) > 0.5 { dct.constant = -contentTrailClear }
+                dct.isActive = true
+            }
+
+            // V22 Hover Postures:
+            // - Tabletop (`y = 455..495pt`): if mini stage is expanded in upper pane, keep dual-column browser strictly below `495pt`.
+            // - Book (`x = 455..495pt`): left pane hosts group rail (0..455pt), 40pt crease is empty clear gap, right pane hosts channel grid (495..867pt).
+            let useTabletopSplit = snapshot.isDuoTabletop && isLiveMiniStageExpanded && snapshot.bottomDeckPaneRect.minY > 1
+            if useTabletopSplit {
+                dualColumnTopNormalConstraint?.isActive = false
+                if let tt = dualColumnTopTabletopConstraint {
+                    if abs(tt.constant - snapshot.bottomDeckPaneRect.minY) > 0.5 {
+                        tt.constant = snapshot.bottomDeckPaneRect.minY
+                    }
+                    tt.isActive = true
+                }
+            } else {
+                dualColumnTopTabletopConstraint?.isActive = false
+                dualColumnTopNormalConstraint?.isActive = true
+            }
+
+            if snapshot.isDuoBook && snapshot.leadingPaneRect.width > 1 && snapshot.hingeOcclusionRect.width > 1 {
+                let leftPaneW = max(120.0, snapshot.leadingPaneRect.maxX - contentLeadClear)
+                let creaseW = snapshot.hingeOcclusionRect.width
+                preferredGroupRailWidth = leftPaneW
+                preferredDividerWidth = creaseW
+                preferredDividerColor = .clear
+            } else {
+                preferredGroupRailWidth = (snapshot.isDuoInnerLandscape || snapshot.isDuoInnerPortrait) ? 168.0 : 86.0
+                preferredDividerWidth = pixelW
+                preferredDividerColor = MarcoColors.separator
+            }
+        } else {
+            NSLayoutConstraint.deactivate(duoHeaderConstraints)
+            NSLayoutConstraint.deactivate(isPadRegularNav ? compactHeaderConstraints : regularHeaderConstraints)
+            NSLayoutConstraint.activate(isPadRegularNav ? regularHeaderConstraints : compactHeaderConstraints)
+
+            probeDuoLeadingConstraint?.isActive = false
+            probeDuoTrailingConstraint?.isActive = false
+            NSLayoutConstraint.activate(probeSafeHorizontalConstraints)
+
+            if let sl = liveMiniStageLeadingConstraint, abs(sl.constant - 0.0) > 0.5 {
+                sl.constant = 0.0
+            }
+            if let st = liveMiniStageTrailingConstraint, abs(st.constant - 0.0) > 0.5 {
+                st.constant = 0.0
+            }
+
+            dualColumnTopTabletopConstraint?.isActive = false
+            dualColumnTopNormalConstraint?.isActive = true
+            dualColumnDuoLeadingConstraint?.isActive = false
+            dualColumnDuoTrailingConstraint?.isActive = false
+            NSLayoutConstraint.activate(dualColumnSafeHorizontalConstraints)
+
+            inlineHeaderView.isHidden = isPadRegularNav
+            preferredGroupRailWidth = isPadRegularNav ? 184.0 : 86.0
+            preferredDividerWidth = pixelW
+            preferredDividerColor = MarcoColors.separator
+        }
+
+        updateEmptyGroupRailVisibility()
+
+        if previousRegular != isPadRegularNav {
+            rebuildSourceDropdownMenu()
+        }
     }
 
     private func expandedLiveMiniStageHeight(for size: CGSize? = nil) -> CGFloat {
         let sz = size ?? view.bounds.size
         let width = max(sz.width, 320)
         let height = max(sz.height, 480)
-        let isPadOrLandscape = (traitCollection.userInterfaceIdiom == .pad) || (width > height)
+        let snapshot = MarcoFormFactorPostureCoordinator.shared.snapshot(for: self, overrideSize: size)
+        if snapshot.isDuoTabletop && snapshot.topCinemaPaneRect.height > 1 {
+            // Fit strictly above the 455..495pt horizontal crease (clearing top header + search bar ~116pt).
+            let headerFootprint: CGFloat = max(112.0, probeProgressBanner.frame.maxY + 8.0)
+            let availUpper = max(160.0, snapshot.topCinemaPaneRect.maxY - headerFootprint - 8.0)
+            return min(availUpper, round(width * 9.0 / 16.0))
+        }
+        let isPadOrLandscape = snapshot.isPad || snapshot.isDuoInnerLandscape || snapshot.isDuoOuterLandscape
+            || (traitCollection.userInterfaceIdiom == .pad) || (width > height)
         if isPadOrLandscape {
             return max(180, min(round(height * 0.36), 280))
         }
@@ -2114,6 +2389,51 @@ public final class LiveTvViewController: UIViewController,
 
     // MARK: - Dual-Column Snapshot Application
 
+    private var hasLiveChannelsToDisplay: Bool {
+        let hideUnreachable = store.storage.preferences().liveHideUnreachable
+        let displayGroups = hideUnreachable
+            ? groups.filter { $0.name != LiveChannelOrganizer.failedGroupName }
+            : groups
+        guard !displayGroups.isEmpty else { return false }
+        if hideUnreachable {
+            return displayGroups.contains { group in
+                group.channels.contains { $0.health != .unreachable }
+            }
+        }
+        return displayGroups.contains { !$0.channels.isEmpty }
+    }
+
+    private func updateEmptyGroupRailVisibility() {
+        guard isViewLoaded,
+              let groupTree = groupTreeCollectionView
+        else { return }
+        let showGroupRail = hasLiveChannelsToDisplay
+        let targetRailW: CGFloat = showGroupRail ? preferredGroupRailWidth : 0.0
+        let targetDividerW: CGFloat = showGroupRail ? preferredDividerWidth : 0.0
+
+        if groupTree.isHidden != !showGroupRail {
+            groupTree.isHidden = !showGroupRail
+        }
+        if dividerView.isHidden != !showGroupRail {
+            dividerView.isHidden = !showGroupRail
+        }
+        dividerView.backgroundColor = showGroupRail ? preferredDividerColor : .clear
+
+        var layoutChanged = false
+        if let rw = groupRailWidthConstraint, abs(rw.constant - targetRailW) > 0.5 {
+            rw.constant = targetRailW
+            layoutChanged = true
+        }
+        if let dw = dividerWidthConstraint, abs(dw.constant - targetDividerW) > 0.01 {
+            dw.constant = targetDividerW
+            layoutChanged = true
+        }
+        if layoutChanged {
+            groupTree.collectionViewLayout.invalidateLayout()
+            channelsCollectionView?.collectionViewLayout.invalidateLayout()
+        }
+    }
+
     private func applyGroupsAndChannels() {
         let hideUnreachable = store.storage.preferences().liveHideUnreachable
         let displayGroups = hideUnreachable
@@ -2123,6 +2443,9 @@ public final class LiveTvViewController: UIViewController,
         if !displayGroups.isEmpty && !displayGroups.contains(where: { $0.name == selectedGroupName }) {
             selectedGroupName = displayGroups.first?.name ?? ""
         }
+
+        // Restore or collapse left group rail BEFORE applying snapshots so dequeued rail cells see the live width.
+        updateEmptyGroupRailVisibility()
 
         // Update Left Vertical Group Rail
         var gSnap = NSDiffableDataSourceSnapshot<GroupSection, String>()
@@ -2160,11 +2483,13 @@ public final class LiveTvViewController: UIViewController,
         cSnap.appendItems(baseChannels, toSection: .channels)
         channelsDataSource.apply(cSnap, animatingDifferences: false)
 
-        if baseChannels.isEmpty && groups.isEmpty {
+        if baseChannels.isEmpty && !hasLiveChannelsToDisplay {
             let emptyContainer = UIView()
             let empty = UILabel()
             empty.translatesAutoresizingMaskIntoConstraints = false
-            empty.text = "暂无直播源。点击右上角「直播源 ▾」添加您自有的 M3U / TXT 直播源地址，或导入包含直播的订阅源。"
+            empty.text = groups.isEmpty
+                ? "暂无直播源。点击右上角「直播源 ▾」添加您自有的 M3U / TXT 直播源地址，或导入包含直播的订阅源。"
+                : "当前直播源暂无可用频道。点击右上角「直播源 ▾」切换直播源、重新测速或取消隐藏失效频道。"
             empty.font = MarcoTypography.body
             empty.textColor = MarcoColors.secondaryText
             empty.textAlignment = .center
@@ -2605,6 +2930,7 @@ public final class LiveTvViewController: UIViewController,
             session.mpvMetalView.setAspectMode(aspect)
             session.mpvMetalView.setVocalLoudness(prefs.vocalLoudness)
             session.mpvMetalView.setHdrToneMapping(plan.effectiveToneMapping)
+            session.mpvMetalView.setExperimentalHdr10NativeEdr(prefs.experimentalHdr10NativeEdr)
             session.mpvMetalView.setAnime4kEnabled(prefs.anime4kLightweight)
             session.mpvMetalView.setVolume(isLiveMuted ? 0.0 : 1.0)
             session.mpvMetalView.applyDecoderTier(tier)

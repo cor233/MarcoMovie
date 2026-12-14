@@ -5,10 +5,12 @@ import shutil
 import subprocess
 import tempfile
 
+from android_compile_support import ensure_android_jar
+
 ROOT = Path(__file__).resolve().parents[2]
 JDK = Path(os.environ.get('MARCOMOVIE_JDK', os.environ.get('JAVA_HOME', 'missing-jdk')))
 PARSER = ROOT / 'android-tv/tests/lib/json-20240303.jar'
-ANDROID = Path(os.environ.get('MARCOMOVIE_ANDROID_JAR', ROOT / 'tools/android-35/android.jar'))
+ANDROID = ensure_android_jar()
 PRODUCTION = ROOT / 'android-tv/build/classes.jar'
 SRC = ROOT / 'android-tv/src/main/java/com/pilipala/marcomovie'
 

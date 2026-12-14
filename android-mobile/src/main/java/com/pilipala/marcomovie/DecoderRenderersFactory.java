@@ -204,8 +204,16 @@ final class DecoderRenderersFactory extends DefaultRenderersFactory {
                     .setColorTransfer(defaultTransfer)
                     .build();
         }
-        boolean missingSpace = existing.colorSpace == Format.NO_VALUE;
-        boolean missingTransfer = existing.colorTransfer == Format.NO_VALUE;
+        boolean forceHdr10Base = dvProfile == 7 || (dvProfile == 8 && compatibilityId == 1);
+        boolean forceHlgBase = dvProfile == 8 && compatibilityId == 4;
+        boolean missingSpace =
+                existing.colorSpace == Format.NO_VALUE
+                        || ((forceHdr10Base || forceHlgBase)
+                                && existing.colorSpace != C.COLOR_SPACE_BT2020);
+        boolean missingTransfer =
+                existing.colorTransfer == Format.NO_VALUE
+                        || (forceHdr10Base && existing.colorTransfer != C.COLOR_TRANSFER_ST2084)
+                        || (forceHlgBase && existing.colorTransfer != C.COLOR_TRANSFER_HLG);
         boolean missingRange = existing.colorRange == Format.NO_VALUE;
         if (!missingSpace && !missingTransfer && !missingRange) {
             return existing;
@@ -522,7 +530,13 @@ final class DecoderRenderersFactory extends DefaultRenderersFactory {
                                 }
                             } else if (isHdr
                                     && Build.VERSION.SDK_INT >= 31
-                                    && !VideoOutput.displaySupportsHdr(appContext)) {
+                                    && ((appContext != null
+                                                    && appContext
+                                                                    .getSharedPreferences(
+                                                                            Prefs.FILE, 0)
+                                                                    .getInt(Prefs.VIDEO_OUTPUT, 0)
+                                                            == 1)
+                                            || !VideoOutput.displaySupportsHdr(appContext))) {
                                 mf.setInteger(
                                         "color-transfer-request",
                                         MediaFormat.COLOR_TRANSFER_SDR_VIDEO);

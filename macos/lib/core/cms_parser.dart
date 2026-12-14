@@ -19,9 +19,11 @@ class CmsParser {
   static const int maxFavoriteEntries = 120;
   static const int episodePageSize = 50;
   /// Extracts an HTTP(S) URL from user input (which may contain surrounding Chinese notes,
-  /// smart quotes, or omit the scheme) and normalizes non-ASCII IDN domain labels to Punycode.
+  /// smart quotes, invisible zero-width chars, or omit the scheme) and normalizes non-ASCII
+  /// IDN domain labels to Punycode.
   static String extractAndNormalizeUrl(String rawInput) {
     var s = rawInput
+        .replaceAll(RegExp(r'[\u200B-\u200D\uFEFF]'), '')
         .trim()
         .replaceAll('“', '"')
         .replaceAll('”', '"')
@@ -31,25 +33,26 @@ class CmsParser {
         .replaceAll('／', '/');
     if (s.isEmpty) return '';
     final explicitHttp = RegExp(
-      r'''https?://[^\s"'<>`|]+''',
+      r'''https?://[^\s"'<>`|\u3000\u3001\u3002\u300A\u300B\u300C-\u300F\u3010\u3011\uFF01\uFF08\uFF09\uFF0C\uFF1B\uFF1F]+''',
       caseSensitive: false,
     ).firstMatch(s);
     if (explicitHttp != null) {
-      s = explicitHttp.group(0)!;
+      s = explicitHttp.group(0)!.replaceFirst(RegExp(r'[,;]+$'), '');
     } else if (!s.startsWith('{') &&
         !s.startsWith('[') &&
-        !s.startsWith('http://') &&
-        !s.startsWith('https://') &&
+        !s.toLowerCase().startsWith('http://') &&
+        !s.toLowerCase().startsWith('https://') &&
         s.contains('.') &&
         !s.contains('\n')) {
-      final token = s.split(RegExp(r'\s+')).first;
+      final token = s.split(RegExp(r'\s+')).first.replaceFirst(RegExp(r'[,;]+$'), '');
       s = ['http', '://', token].join();
     }
     return normalizeUrl(s);
   }
   /// Normalizes an HTTP(S) URL including converting non-ASCII domain names (e.g. `肥猫.com`) to RFC 3492 Punycode.
   static String normalizeUrl(String rawUrl) {
-    final trimmed = rawUrl.trim();
+    final trimmed =
+        rawUrl.replaceAll(RegExp(r'[\u200B-\u200D\uFEFF]'), '').trim();
     if (trimmed.isEmpty) return '';
     final schemeMatch =
         RegExp(r'^(https?)://([^/?#]+)(.*)$', caseSensitive: false)
@@ -72,6 +75,11 @@ class CmsParser {
       if (colonIdx > 0) {
         host = hostPort.substring(0, colonIdx);
         port = hostPort.substring(colonIdx);
+      }
+      if (host.contains('%')) {
+        try {
+          host = Uri.decodeComponent(host);
+        } catch (_) {}
       }
       host = _idnToAscii(host);
     }
@@ -996,20 +1004,26 @@ class CmsParser {
       String urlCandidate = line;
       if (line.contains('|')) {
         final parts = line.split('|').map((s) => s.trim()).toList();
-        if (parts.length >= 3 && parts.last.contains('.')) {
-          if (parts[0].isNotEmpty) group = parts[0];
-          name = parts[1];
-          urlCandidate = parts.sublist(2).join('|');
-        } else if (parts.length == 2 && parts[1].contains('.')) {
-          name = parts[0];
-          urlCandidate = parts[1];
+        final firstLower = parts[0].toLowerCase();
+        if (!firstLower.startsWith('http://') && !firstLower.startsWith('https://')) {
+          if (parts.length >= 3 && parts.last.contains('.')) {
+            if (parts[0].isNotEmpty) group = parts[0];
+            name = parts[1];
+            urlCandidate = parts.sublist(2).join('|');
+          } else if (parts.length == 2 && parts[1].contains('.')) {
+            name = parts[0];
+            urlCandidate = parts[1];
+          }
         }
       } else if (line.contains(',') || line.contains('，')) {
         final normalizedLine = line.replaceAll('，', ',');
         final commaIdx = normalizedLine.indexOf(',');
         final left = normalizedLine.substring(0, commaIdx).trim();
         final right = normalizedLine.substring(commaIdx + 1).trim();
-        if (!left.startsWith('http') && right.contains('.')) {
+        final leftLower = left.toLowerCase();
+        if (!leftLower.startsWith('http://') &&
+            !leftLower.startsWith('https://') &&
+            right.contains('.')) {
           name = left;
           urlCandidate = right;
         }

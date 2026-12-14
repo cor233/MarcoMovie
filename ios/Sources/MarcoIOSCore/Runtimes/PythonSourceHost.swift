@@ -361,7 +361,7 @@ public final class PythonLocalProxyServer: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.pilipala.marcoMovie.ios.python-proxy")
     private let lock = NSLock()
-    private var listener: NWListener?
+    private var listener: LoopbackTcpListener?
     private var port: UInt16 = 0
     private var handlersByToken: [String: ProxyRequestHandler] = [:]
     private var privateTokens: Set<String> = []
@@ -558,55 +558,35 @@ public final class PythonLocalProxyServer: @unchecked Sendable {
             return existing
         }
 
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
-
-        let nwListener = try NWListener(using: params)
-        let boundPort: UInt16 = try await withCheckedThrowingContinuation { cont in
-            let once = MarcoOnceFlag()
-            nwListener.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    guard once.tryClaim() else { return }
-                    if let p = nwListener.port?.rawValue, p > 0 {
-                        cont.resume(returning: p)
-                    } else {
-                        cont.resume(throwing: MarcoError.networkFailure("Python 本地代理未能分配端口"))
-                    }
-                case .failed(let err):
-                    guard once.tryClaim() else { return }
-                    cont.resume(throwing: MarcoError.networkFailure("Python 本地代理启动失败：\(err)"))
-                case .cancelled:
-                    guard once.tryClaim() else { return }
-                    cont.resume(throwing: MarcoError.cancelled)
-                default:
-                    break
-                }
-            }
-            nwListener.newConnectionHandler = { [weak self] conn in
-                self?.handleConnection(conn)
-            }
-            nwListener.start(queue: queue)
+        let startedListener = try await LoopbackTcpListener.start(
+            queue: queue,
+            loopbackOnly: true
+        ) { [weak self] conn in
+            self?.handleConnection(conn)
         }
+        let boundPort = startedListener.port
 
         lock.lock()
-        if let prev = self.listener, prev !== nwListener {
-            prev.cancel()
+        if let prev = self.listener, self.port > 0 {
+            let existingPort = self.port
+            lock.unlock()
+            startedListener.cancel()
+            _ = prev
+            return existingPort
         }
-        self.listener = nwListener
+        self.listener = startedListener
         self.port = boundPort
         lock.unlock()
         return boundPort
     }
 
-    private func handleConnection(_ connection: NWConnection) {
+    private func handleConnection(_ connection: LoopbackTcpConnection) {
         connection.start(queue: queue)
         receiveHeaders(connection: connection, buffer: Data())
     }
 
-    private func receiveHeaders(connection: NWConnection, buffer: Data) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, isComplete, error in
+    private func receiveHeaders(connection: LoopbackTcpConnection, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, isComplete, error in
             guard let self = self else {
                 connection.cancel()
                 return
@@ -635,7 +615,7 @@ public final class PythonLocalProxyServer: @unchecked Sendable {
         }
     }
 
-    private func processRequest(headerText: String, connection: NWConnection) async {
+    private func processRequest(headerText: String, connection: LoopbackTcpConnection) async {
         let lines = headerText.components(separatedBy: "\r\n")
         guard let firstLine = lines.first else {
             sendError(connection: connection, status: "400 Bad Request")
@@ -831,7 +811,7 @@ public final class PythonLocalProxyServer: @unchecked Sendable {
         _ decoded: PythonProxyDecodedResponse,
         method: String,
         requestRange: String?,
-        connection: NWConnection
+        connection: LoopbackTcpConnection
     ) {
         var outHeaders: [String: String] = [:]
         let respConnTokens = Set(
@@ -915,13 +895,13 @@ public final class PythonLocalProxyServer: @unchecked Sendable {
         if !isHead && !body.isEmpty {
             wire.append(body)
         }
-        connection.send(content: wire, completion: .contentProcessed { _ in
+        connection.send(content: wire, isComplete: true) { _ in
             connection.cancel()
-        })
+        }
     }
 
     private func sendError(
-        connection: NWConnection,
+        connection: LoopbackTcpConnection,
         status: String,
         extraHeaders: [String: String] = [:]
     ) {
@@ -936,9 +916,9 @@ public final class PythonLocalProxyServer: @unchecked Sendable {
         }
         lines.append("")
         lines.append("")
-        connection.send(content: Data(lines.joined(separator: "\r\n").utf8), completion: .contentProcessed { _ in
+        connection.send(content: Data(lines.joined(separator: "\r\n").utf8), isComplete: true) { _ in
             connection.cancel()
-        })
+        }
     }
 }
 
@@ -1008,6 +988,7 @@ public actor PythonSourceHost {
     private var lastSyncedCredentialsFingerprint: String?
     private var lastSyncedSandboxDir: String?
     private var networkResetCount: Int = 0
+    private var inFlightNetworkResetTask: Task<Void, Never>?
 
     public init(
         transport: PythonNativeBridgeTransport? = nil,
@@ -1039,7 +1020,24 @@ public actor PythonSourceHost {
 
     /// Cancels all active in-flight Python spider calls immediately and closes open sessions
     /// so urllib3 / requests / httpx keep-alive pools pinned to dead VPN tunnels are purged.
+    /// Single-flight coalesced so burst VPN transitions never race `cancelCall` with `closeAll`.
     public func resetNetworkPools() async {
+        if let existing = inFlightNetworkResetTask {
+            await existing.value
+            return
+        }
+        let task = Task { [weak self] in
+            guard let self = self else { return }
+            await self.performResetNetworkPoolsLocked()
+        }
+        inFlightNetworkResetTask = task
+        await task.value
+        if inFlightNetworkResetTask == task {
+            inFlightNetworkResetTask = nil
+        }
+    }
+
+    private func performResetNetworkPoolsLocked() async {
         networkResetCount += 1
         let activeSnapshot = activeCallIdsBySessionId
         activeCallIdsBySessionId.removeAll()

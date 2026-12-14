@@ -12,12 +12,14 @@ class TvRemoteDialog extends Dialog {
         this.host = host;
     }
 
-    @Override protected void onStart() {
+    @Override
+    protected void onStart() {
         super.onStart();
         TvGlassTier.frostWindow(host, getWindow());
     }
 
-    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
         return host.handleQuickExit(event) || super.dispatchKeyEvent(event);
     }
 }

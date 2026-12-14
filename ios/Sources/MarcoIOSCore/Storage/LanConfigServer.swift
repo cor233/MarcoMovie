@@ -33,7 +33,7 @@ public final class LanConfigServer: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.pilipala.marcoMovie.ios.lan-config")
     private let lock = NSLock()
-    private var listener: NWListener?
+    private var listener: LoopbackTcpListener?
     private(set) public var port: UInt16 = 0
     private var isClosed = false
 
@@ -96,51 +96,29 @@ public final class LanConfigServer: @unchecked Sendable {
             return p
         }
 
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
-        if loopbackOnly {
-            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
-        }
-
-        let nwListener = try NWListener(using: params)
-        nwListener.newConnectionHandler = { [weak self] conn in
+        let startedListener = try await LoopbackTcpListener.start(
+            queue: self.queue,
+            loopbackOnly: loopbackOnly
+        ) { [weak self] conn in
             self?.handleConnection(conn)
         }
+        let boundPort = startedListener.port
 
-        let boundPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
-            let once = MarcoOnceFlag()
-            nwListener.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    guard once.tryClaim() else { return }
-                    if let p = nwListener.port?.rawValue, p > 0 {
-                        continuation.resume(returning: p)
-                    } else {
-                        continuation.resume(throwing: MarcoError.networkFailure("局域网配置服务端口分配失败"))
-                    }
-                case .failed(let err):
-                    guard once.tryClaim() else { return }
-                    continuation.resume(throwing: MarcoError.networkFailure("局域网配置服务启动失败：\(err)"))
-                case .cancelled:
-                    guard once.tryClaim() else { return }
-                    continuation.resume(throwing: MarcoError.networkFailure("局域网配置服务已停止"))
-                default:
-                    break
-                }
+        let redundant: LoopbackTcpListener? = withLock {
+            if self.listener != nil && self.port > 0 {
+                return startedListener
             }
-            nwListener.start(queue: self.queue)
-        }
-
-        withLock {
-            self.listener = nwListener
+            self.listener = startedListener
             self.port = boundPort
             self.isClosed = false
+            return nil
         }
-        return boundPort
+        redundant?.cancel()
+        return withLock { self.port }
     }
 
     public func stop() {
-        let current = withLock { () -> NWListener? in
+        let current = withLock { () -> LoopbackTcpListener? in
             isClosed = true
             let existing = listener
             listener = nil
@@ -235,9 +213,8 @@ public final class LanConfigServer: @unchecked Sendable {
 
     // MARK: - HTTP Handling
 
-    private func handleConnection(_ connection: NWConnection) {
-        if case let .hostPort(host, _) = connection.endpoint {
-            let peerStr = "\(host)"
+    private func handleConnection(_ connection: LoopbackTcpConnection) {
+        if let peerStr = connection.peerHost, !peerStr.isEmpty {
             if !Self.isAllowedPeerHost(peerStr) {
                 connection.start(queue: queue)
                 sendText(connection: connection, status: 403, text: "仅允许局域网设备访问")
@@ -249,12 +226,12 @@ public final class LanConfigServer: @unchecked Sendable {
     }
 
     private func readHttpMessage(
-        connection: NWConnection,
+        connection: LoopbackTcpConnection,
         buffer: Data,
         expectedBodyLength: Int?,
         headerEndOffset: Int?
     ) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] chunk, _, isComplete, error in
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] chunk, isComplete, error in
             guard let self = self else {
                 connection.cancel()
                 return
@@ -319,7 +296,7 @@ public final class LanConfigServer: @unchecked Sendable {
         return 0
     }
 
-    private func dispatchHttpRequest(connection: NWConnection, headerData: Data, bodyData: Data) {
+    private func dispatchHttpRequest(connection: LoopbackTcpConnection, headerData: Data, bodyData: Data) {
         let headerStr = String(decoding: headerData, as: UTF8.self)
         let lines = headerStr.components(separatedBy: "\r\n")
         guard let reqLine = lines.first else {
@@ -550,7 +527,7 @@ public final class LanConfigServer: @unchecked Sendable {
         }
     }
 
-    private func handleBindRequest(connection: NWConnection, method: String, bodyData: Data) {
+    private func handleBindRequest(connection: LoopbackTcpConnection, method: String, bodyData: Data) {
         if method == "GET" {
             do {
                 let cfg = storage.loadWebDavConfig()
@@ -635,24 +612,24 @@ public final class LanConfigServer: @unchecked Sendable {
 
     // MARK: - Responses & Mobile HTML Console
 
-    private func sendText(connection: NWConnection, status: Int, text: String) {
+    private func sendText(connection: LoopbackTcpConnection, status: Int, text: String) {
         sendRaw(connection: connection, status: status, contentType: "text/plain; charset=utf-8", body: Data(text.utf8))
     }
 
-    private func sendHtml(connection: NWConnection, status: Int, html: String) {
+    private func sendHtml(connection: LoopbackTcpConnection, status: Int, html: String) {
         sendRaw(connection: connection, status: status, contentType: "text/html; charset=utf-8", body: Data(html.utf8))
     }
 
-    private func sendJson(connection: NWConnection, status: Int, json: String) {
+    private func sendJson(connection: LoopbackTcpConnection, status: Int, json: String) {
         sendRaw(connection: connection, status: status, contentType: "application/json; charset=utf-8", body: Data(json.utf8))
     }
 
-    private func sendJsonObject(connection: NWConnection, status: Int, obj: [String: Any]) {
+    private func sendJsonObject(connection: LoopbackTcpConnection, status: Int, obj: [String: Any]) {
         let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
         sendRaw(connection: connection, status: status, contentType: "application/json; charset=utf-8", body: data)
     }
 
-    private func sendRaw(connection: NWConnection, status: Int, contentType: String, body: Data) {
+    private func sendRaw(connection: LoopbackTcpConnection, status: Int, contentType: String, body: Data) {
         let reason: String
         switch status {
         case 200: reason = "OK"
@@ -676,9 +653,9 @@ public final class LanConfigServer: @unchecked Sendable {
         ].joined(separator: "\r\n")
         var packet = Data(header.utf8)
         packet.append(body)
-        connection.send(content: packet, completion: .contentProcessed { _ in
+        connection.send(content: packet, isComplete: true) { _ in
             connection.cancel()
-        })
+        }
     }
 
     private static func escapeHtml(_ s: String) -> String {

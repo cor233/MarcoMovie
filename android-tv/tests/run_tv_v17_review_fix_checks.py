@@ -69,6 +69,7 @@ class TailHostSlice {
   final Player player=new Player();WatchHistory.Entry playingBookmark;final PrefsDouble prefs=new PrefsDouble();final Status playStatus=new Status();
   boolean isTvDevice(){return tv;}void showControls(boolean b){}void toast(String s){} }
  boolean isUserSeeking(){return false;}void recordUserSeek(int x){}boolean step(int x){return false;}
+ boolean step(int direction, boolean automatic) { return step(direction); }
  int displayPosition(int x){return displayOverride>=0?displayOverride:x;}
  int introPosition(int duration){return intro;}long outroPosition(int duration){return tail;}
 '''

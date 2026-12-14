@@ -26,12 +26,14 @@ final class LocalConfigBrowser {
         if (Build.VERSION.SDK_INT >= 23
                 && a.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
                         != PackageManager.PERMISSION_GRANTED) {
-            a.requestPermissions(new String[] { Manifest.permission.READ_EXTERNAL_STORAGE }, REQUEST_READ);
+            a.requestPermissions(
+                    new String[] {Manifest.permission.READ_EXTERNAL_STORAGE}, REQUEST_READ);
             return;
         }
         List<File> roots = new ArrayList<>();
         List<String> labels = new ArrayList<>();
-        File downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+        File downloads =
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
         if (downloads != null) {
             roots.add(downloads);
             labels.add("下载目录");
@@ -42,22 +44,23 @@ final class LocalConfigBrowser {
             labels.add("内部存储");
         }
         File[] dirs = a.getExternalFilesDirs(null);
-        if (dirs != null) for (File dir : dirs) {
-            if (dir == null) continue;
-            String full = dir.getAbsolutePath();
-            int cut = full.indexOf("/Android/data/");
-            if (cut > 0) {
-                File volume = new File(full.substring(0, cut));
-                if (!roots.contains(volume)) {
-                    roots.add(volume);
-                    labels.add("外部存储 / U盘 · " + volume.getName());
+        if (dirs != null)
+            for (File dir : dirs) {
+                if (dir == null) continue;
+                String full = dir.getAbsolutePath();
+                int cut = full.indexOf("/Android/data/");
+                if (cut > 0) {
+                    File volume = new File(full.substring(0, cut));
+                    if (!roots.contains(volume)) {
+                        roots.add(volume);
+                        labels.add("外部存储 / U盘 · " + volume.getName());
+                    }
+                }
+                if (!roots.contains(dir)) {
+                    roots.add(dir);
+                    labels.add("应用专属目录 · " + dir.getName());
                 }
             }
-            if (!roots.contains(dir)) {
-                roots.add(dir);
-                labels.add("应用专属目录 · " + dir.getName());
-            }
-        }
         String dialogTitle = liveOnly ? "选择本地直播源文件的位置" : "选择配置文件的位置";
         String altLabel = liveOnly ? "扫码 / 网址导入" : "手机扫码";
         new AppDialog.Builder(a)
@@ -99,36 +102,55 @@ final class LocalConfigBrowser {
                     || s.endsWith(".txt")
                     || s.endsWith(".json");
         }
-        return s.endsWith(".json") || s.endsWith(".txt") || s.endsWith(".zip")
-                || s.endsWith(".m3u") || s.endsWith(".m3u8")
-                || s.endsWith(".py") || s.endsWith(".js") || s.endsWith(".mjs");
+        return s.endsWith(".json")
+                || s.endsWith(".txt")
+                || s.endsWith(".zip")
+                || s.endsWith(".m3u")
+                || s.endsWith(".m3u8")
+                || s.endsWith(".py")
+                || s.endsWith(".js")
+                || s.endsWith(".mjs");
     }
 
     private static void folder(MainActivity a, File root, File current, boolean liveOnly) {
         int generation = a.generation;
-        a.worker.execute(() -> {
-            List<File> entries = new ArrayList<>();
-            try {
-                File[] list = current.listFiles();
-                String prefix = root.getCanonicalPath() + File.separator;
-                if (list != null) for (File f : list) {
-                    if (!f.isHidden() && (f.isDirectory() || (f.isFile() && supported(f.getName(), liveOnly)))
-                            && f.getCanonicalPath().startsWith(prefix)) entries.add(f);
-                }
-                Collections.sort(entries, (x,y) -> x.isDirectory() == y.isDirectory()
-                        ? x.getName().compareToIgnoreCase(y.getName()) : x.isDirectory() ? -1 : 1);
-            } catch (IOException | SecurityException unavailable) {
-                entries.clear();
-            }
-            a.ui.post(() -> {
-                if (a.isFinishing() || generation != a.generation) return;
-                page(a, root, current, entries, 0, liveOnly);
-            });
-        });
+        a.worker.execute(
+                () -> {
+                    List<File> entries = new ArrayList<>();
+                    try {
+                        File[] list = current.listFiles();
+                        String prefix = root.getCanonicalPath() + File.separator;
+                        if (list != null)
+                            for (File f : list) {
+                                if (!f.isHidden()
+                                        && (f.isDirectory()
+                                                || (f.isFile() && supported(f.getName(), liveOnly)))
+                                        && f.getCanonicalPath().startsWith(prefix)) entries.add(f);
+                            }
+                        Collections.sort(
+                                entries,
+                                (x, y) ->
+                                        x.isDirectory() == y.isDirectory()
+                                                ? x.getName().compareToIgnoreCase(y.getName())
+                                                : x.isDirectory() ? -1 : 1);
+                    } catch (IOException | SecurityException unavailable) {
+                        entries.clear();
+                    }
+                    a.ui.post(
+                            () -> {
+                                if (a.isFinishing() || generation != a.generation) return;
+                                page(a, root, current, entries, 0, liveOnly);
+                            });
+                });
     }
 
     private static void page(
-            MainActivity a, File root, File current, List<File> entries, int start, boolean liveOnly) {
+            MainActivity a,
+            File root,
+            File current,
+            List<File> entries,
+            int start,
+            boolean liveOnly) {
         int end = Math.min(start + 32, entries.size());
         List<String> labels = new ArrayList<>();
         labels.add(current.equals(root) ? "返回存储位置" : "上一级目录");
@@ -143,23 +165,70 @@ final class LocalConfigBrowser {
         String emptyTitle = liveOnly ? "此目录没有可读取的直播源文件 (M3U/TXT/JSON)" : "此目录没有可读取的配置文件";
         String title = entries.isEmpty() ? emptyTitle : current.getName();
         String altLabel = liveOnly ? "扫码 / 网址导入" : "手机扫码";
-        new AppDialog.Builder(a).setTitle(title).setItems(labels.toArray(new String[0]), (d,w) -> {
-            if (w == 0) {
-                if (current.equals(root)) open(a, liveOnly);
-                else folder(a, root, current.getParentFile(), liveOnly);
-            } else if (w == prev) page(a, root, current, entries, start - 32, liveOnly);
-            else if (w == next) page(a, root, current, entries, end, liveOnly);
-            else {
-                File selected = entries.get(start + w - 1);
-                if (selected.isDirectory()) folder(a, root, selected, liveOnly);
-                else SourceController.importLocalUri(a, Uri.fromFile(selected), liveOnly);
-            }
-        }).setNegativeButton(
-                altLabel,
-                (d, w) -> {
-                    if (liveOnly) SourceController.showLiveImportDialog(a);
-                    else a.importDialog();
-                }).show();
+        AppDialog.Builder picker =
+                new AppDialog.Builder(a)
+                        .setTitle(title)
+                        .setItems(
+                                labels.toArray(new String[0]),
+                                (d, w) -> {
+                                    if (w == 0) {
+                                        if (current.equals(root)) open(a, liveOnly);
+                                        else folder(a, root, current.getParentFile(), liveOnly);
+                                    } else if (w == prev)
+                                        page(a, root, current, entries, start - 32, liveOnly);
+                                    else if (w == next)
+                                        page(a, root, current, entries, end, liveOnly);
+                                    else {
+                                        File selected = entries.get(start + w - 1);
+                                        if (selected.isDirectory())
+                                            folder(a, root, selected, liveOnly);
+                                        else
+                                            TvLocalSourceImporter.importUris(
+                                                    a,
+                                                    Collections.singletonList(
+                                                            Uri.fromFile(selected)),
+                                                    liveOnly);
+                                    }
+                                })
+                        .setNegativeButton(
+                                altLabel,
+                                (d, w) -> {
+                                    if (liveOnly) SourceController.showLiveImportDialog(a);
+                                    else a.importDialog();
+                                });
+        if (!liveOnly) {
+            List<File> files = new ArrayList<>();
+            for (File f : entries) if (f.isFile()) files.add(f);
+            if (!files.isEmpty()) picker.setNeutralButton("批量选择", (d, w) -> chooseFiles(a, files));
+        }
+        picker.show();
+    }
+
+    private static void chooseFiles(MainActivity a, List<File> files) {
+        List<String> names = new ArrayList<>();
+        for (File file : files) names.add(file.getName());
+        android.widget.ListView list = new android.widget.ListView(a);
+        list.setLayoutParams(
+                new android.widget.LinearLayout.LayoutParams(
+                        -1, Math.min(a.dp(240), Math.max(a.dp(80), a.windowHeight() / 3))));
+        list.setChoiceMode(android.widget.ListView.CHOICE_MODE_MULTIPLE);
+        list.setAdapter(
+                new android.widget.ArrayAdapter<>(
+                        a, android.R.layout.simple_list_item_multiple_choice, names));
+        new AppDialog.Builder(a)
+                .setTitle("选择要添加的本地文件")
+                .setView(list)
+                .setNegativeButton("取消", null)
+                .setPositiveButton(
+                        "添加所选",
+                        (dialog, which) -> {
+                            List<Uri> uris = new ArrayList<>();
+                            for (int i = 0; i < files.size(); i++)
+                                if (list.isItemChecked(i)) uris.add(Uri.fromFile(files.get(i)));
+                            if (uris.isEmpty()) a.toast("未选择文件");
+                            else TvLocalSourceImporter.importUris(a, uris, false);
+                        })
+                .show();
     }
 
     private LocalConfigBrowser() {}

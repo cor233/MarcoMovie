@@ -126,11 +126,11 @@ final class ImageLoader {
         if (!(pool instanceof ThreadPoolExecutor)) return;
         ThreadPoolExecutor tpe = (ThreadPoolExecutor) pool;
         try {
-            if (tpe.getMaximumPoolSize() < 10) {
-                tpe.setMaximumPoolSize(10);
+            if (tpe.getMaximumPoolSize() < 14) {
+                tpe.setMaximumPoolSize(14);
             }
-            if (tpe.getCorePoolSize() < 8) {
-                tpe.setCorePoolSize(8);
+            if (tpe.getCorePoolSize() < 10) {
+                tpe.setCorePoolSize(10);
             }
         } catch (Throwable ignored) {
         }
@@ -630,6 +630,19 @@ final class ImageLoader {
         void onBitmap(Bitmap bitmap);
     }
 
+    interface FocusSizedPoster {
+        boolean reservesFocusPixels();
+    }
+
+    private static boolean reservesFocusPixels(Object target) {
+        return target instanceof FocusSizedPoster
+                && ((FocusSizedPoster) target).reservesFocusPixels();
+    }
+
+    interface BitmapFallbackCallback extends BitmapCallback {
+        void onUnavailable();
+    }
+
     /**
      * Lightweight off-thread poster loader for custom Canvas views (such as {@code
      * CatalogScreen.TvHistoryCardView} and {@code GlobalSearchScreen.TvSearchPosterArtView}) using
@@ -680,13 +693,20 @@ final class ImageLoader {
                 && !isLocalArtworkAddress(normalized)) {
             return;
         }
-        Bitmap immediate = cachedPosterBitmap(a, normalized, targetWidth, targetHeight);
-        if (immediate != null) {
-            callback.onBitmap(immediate);
-            return;
+        boolean focusSized = reservesFocusPixels(ownerToken);
+        if (focusSized) {
+            targetWidth = TvV17PosterCard.focusedArtPixels(targetWidth);
+            targetHeight = TvV17PosterCard.focusedArtPixels(targetHeight);
         }
         final int width = ImageDecodePolicy.targetWidth(targetWidth, false);
         final int height = ImageDecodePolicy.targetHeight(targetHeight, false);
+        Bitmap immediate = cachedPosterBitmap(a, normalized, width, height);
+        if (immediate != null
+                && (!focusSized
+                        || (immediate.getWidth() >= width && immediate.getHeight() >= height))) {
+            callback.onBitmap(immediate);
+            return;
+        }
         final String key = ImageDecodePolicy.cacheKey(normalized, width, height, true, false);
         final int bindToken = NEXT_BIND_TOKEN.incrementAndGet();
         final Waiter selfWaiter = new Waiter(ownerToken, callback, bindToken, scopeToken, ticket);
@@ -823,9 +843,7 @@ final class ImageLoader {
                                         });
                             } catch (Throwable ignored) {
                             } finally {
-                                synchronized (IN_FLIGHT) {
-                                    if (IN_FLIGHT.get(key) == owned) IN_FLIGHT.remove(key);
-                                }
+                                finishFailedArtwork(a, key, owned);
                             }
                         });
         boolean cancelImmediately = false;
@@ -844,6 +862,25 @@ final class ImageLoader {
             if (f.isDone() || f.isCancelled()) it.remove();
         }
         a.artworkRequests.add(request);
+    }
+
+    // Successful decodes already removed this entry. Report a failure only to still-bound
+    // callers that explicitly requested a fallback, including those sharing the same download.
+    private static void finishFailedArtwork(MainActivity a, String key, InFlightEntry owned) {
+        synchronized (IN_FLIGHT) {
+            if (IN_FLIGHT.get(key) != owned) return;
+            IN_FLIGHT.remove(key);
+        }
+        // After removal, new binds and cancellation can no longer mutate this entry's waiters.
+        for (Waiter waiter : owned.waiters) {
+            if (waiter.callback instanceof BitmapFallbackCallback) {
+                a.ui.post(
+                        () -> {
+                            if (!a.isFinishing() && isBitmapWaiterStillValid(waiter, a.generation))
+                                ((BitmapFallbackCallback) waiter.callback).onUnavailable();
+                        });
+            }
+        }
     }
 
     static void poster(MainActivity a, String address, ImageView image, boolean detail) {
@@ -879,6 +916,11 @@ final class ImageLoader {
                 if (rawViewW <= 64 && lp.width > 64) rawViewW = lp.width;
                 if (rawViewH <= 64 && lp.height > 64) rawViewH = lp.height;
             }
+        }
+        boolean focusSized = !detail && reservesFocusPixels(image);
+        if (focusSized) {
+            rawViewW = TvV17PosterCard.focusedArtPixels(rawViewW);
+            rawViewH = TvV17PosterCard.focusedArtPixels(rawViewH);
         }
         int initialW = ImageDecodePolicy.targetWidth(rawViewW, detail);
         int initialH = ImageDecodePolicy.targetHeight(rawViewH, detail);
@@ -921,11 +963,13 @@ final class ImageLoader {
             if (image.getAlpha() != 1f) image.setAlpha(1f);
             image.setImageBitmap(preview);
             if (!a.isTvDevice()) com.pilipala.glass.GlassworkSurface.invalidateBackdrop(image);
-            if (!detail || (preview.getWidth() >= initialW && preview.getHeight() >= initialH)) {
+            if ((!detail && !focusSized)
+                    || (preview.getWidth() >= initialW && preview.getHeight() >= initialH)) {
                 return;
             }
         }
-        startPosterLoad(a, address, image, detail, ticket, bindToken, scopeToken);
+        startPosterLoad(
+                a, address, image, detail, ticket, bindToken, scopeToken, initialW, initialH);
     }
 
     /**
@@ -1049,11 +1093,15 @@ final class ImageLoader {
                                         BitmapFactory.decodeByteArray(
                                                 bytes, 0, bytes.length, options);
                                 if (decoded == null) return;
-                                Bitmap trimmed =
-                                        TvClearLogoResolver.trimTransparentMarginsIfNeeded(decoded);
-                                if (trimmed != null && trimmed != decoded) {
-                                    decoded.recycle();
-                                    decoded = trimmed;
+                                if (!normalized.contains("tv_clearlogo_v3_")
+                                        && !normalized.contains("tv_clearlogo_v4_")) {
+                                    Bitmap trimmed =
+                                            TvClearLogoResolver.trimTransparentMarginsIfNeeded(
+                                                    decoded);
+                                    if (trimmed != null && trimmed != decoded) {
+                                        decoded.recycle();
+                                        decoded = trimmed;
+                                    }
                                 }
                                 final Bitmap bitmap = decoded;
                                 if (Thread.currentThread().isInterrupted()
@@ -1061,6 +1109,9 @@ final class ImageLoader {
                                     bitmap.recycle();
                                     return;
                                 }
+                                // Pre-compute dark-ink status off the main thread so ClearLogoView
+                                // setBitmap() hits O(1) cache with zero UI-thread getPixels().
+                                TvClearLogoResolver.isDarkInkBitmap(bitmap);
                                 putCachedBitmap(a, normalized, key, bitmap);
                                 final java.util.List<Waiter> targets;
                                 synchronized (IN_FLIGHT) {
@@ -1087,9 +1138,7 @@ final class ImageLoader {
                                         });
                             } catch (Throwable ignored) {
                             } finally {
-                                synchronized (IN_FLIGHT) {
-                                    if (IN_FLIGHT.get(key) == owned) IN_FLIGHT.remove(key);
-                                }
+                                finishFailedArtwork(a, key, owned);
                             }
                         });
         boolean cancelImmediately = false;
@@ -1171,24 +1220,15 @@ final class ImageLoader {
             boolean detail,
             final int ticket,
             final int bindToken,
-            final int scopeToken) {
+            final int scopeToken,
+            final int width,
+            final int height) {
         if (ticket != a.generation
                 || isScopeCancelled(scopeToken)
                 || !address.equals(image.getTag())
                 || !Integer.valueOf(bindToken).equals(image.getTag(TAG_BIND_TOKEN))) {
             return;
         }
-        int rawViewW = image.getWidth();
-        int rawViewH = image.getHeight();
-        if (rawViewW <= 64 || rawViewH <= 64) {
-            android.view.ViewGroup.LayoutParams lp = image.getLayoutParams();
-            if (lp != null) {
-                if (rawViewW <= 64 && lp.width > 64) rawViewW = lp.width;
-                if (rawViewH <= 64 && lp.height > 64) rawViewH = lp.height;
-            }
-        }
-        final int width = ImageDecodePolicy.targetWidth(rawViewW, detail);
-        final int height = ImageDecodePolicy.targetHeight(rawViewH, detail);
         final boolean crop = image.getScaleType() == ImageView.ScaleType.CENTER_CROP;
         final String key = ImageDecodePolicy.cacheKey(address, width, height, crop, detail);
         Bitmap cached = a.images.get(key);
@@ -1348,9 +1388,7 @@ final class ImageLoader {
                                 }
                             } catch (Throwable ignored) {
                             } finally {
-                                synchronized (IN_FLIGHT) {
-                                    if (IN_FLIGHT.get(key) == owned) IN_FLIGHT.remove(key);
-                                }
+                                finishFailedArtwork(a, key, owned);
                                 if (connection != null) {
                                     RequestScope.detach(connection);
                                     connection.disconnect();
@@ -1619,6 +1657,46 @@ final class ImageLoader {
                 continue;
             }
 
+            // Fast HTTP/2 pooled path for standard external CDNs (Douban, Bilibili, Bing, etc.)
+            if (TvArtworkHttp.canUsePooledClient(candidate)) {
+                Map<String, String> embyFast = resolveEmbyImageHeaders(a, candidate);
+                if (embyFast.isEmpty()) {
+                    Map<String, String> fastHeaders =
+                            new java.util.LinkedHashMap<>(
+                                    ProxyAddress.requestHeaders(candidate, source.headers));
+                    fastHeaders.put("Accept", "image/webp,image/png,image/jpeg,*/*;q=0.8");
+                    if (!hasExplicitReferer) {
+                        String ref = defaultArtworkReferer(candidate);
+                        if (!ref.isEmpty()) {
+                            fastHeaders.put("Referer", ref);
+                        }
+                    }
+                    if (!hasCustomUa && primaryUa != null) {
+                        fastHeaders.put("User-Agent", primaryUa);
+                    }
+                    TvArtworkHttp.HttpResult fastRes =
+                            TvArtworkHttp.getBytesWithStatus(
+                                    candidate,
+                                    fastHeaders,
+                                    connectTimeoutMs,
+                                    readTimeoutMs,
+                                    (detail ? 8 : 3) * 1024 * 1024);
+                    if (fastRes != null
+                            && fastRes.code >= 200
+                            && fastRes.code < 300
+                            && fastRes.bytes != null
+                            && isDecodablePosterBytes(fastRes.bytes)) {
+                        writeDiskCachedPoster(a, candidate, fastRes.bytes);
+                        return fastRes.bytes;
+                    }
+                    if (fastRes != null && (fastRes.code == 404 || fastRes.code == 410)) {
+                        recordNegativeUrl(candidate, NEGATIVE_URL_TTL_MS);
+                        lastError = new Cms.HttpStatusException(fastRes.code);
+                        continue;
+                    }
+                }
+            }
+
             for (int attempt = 0; attempt < 2; attempt++) {
                 boolean retryAfter403 = (attempt == 1);
                 boolean forceDoh = false;
@@ -1632,7 +1710,8 @@ final class ImageLoader {
                             connection.disconnect();
                         }
                         URL u = new URL(currentUrl);
-                        boolean useDoh = forceDoh || TvTmdbArtworkClient.shouldUseDohForHost(u.getHost());
+                        boolean useDoh =
+                                forceDoh || TvTmdbArtworkClient.shouldUseDohForHost(u.getHost());
                         connection =
                                 useDoh
                                         ? TvTmdbArtworkClient.openDohConnection(
@@ -1648,8 +1727,7 @@ final class ImageLoader {
                         }
                         connection.setRequestProperty(
                                 "Accept", "image/webp,image/png,image/jpeg,*/*;q=0.8");
-                        Map<String, String> embyHeaders =
-                                resolveEmbyImageHeaders(a, currentUrl);
+                        Map<String, String> embyHeaders = resolveEmbyImageHeaders(a, currentUrl);
                         for (Map.Entry<String, String> h : embyHeaders.entrySet()) {
                             connection.setRequestProperty(h.getKey(), h.getValue());
                         }
@@ -1668,9 +1746,7 @@ final class ImageLoader {
                         if (lastCode >= 300 && lastCode < 400 && lastCode != 304) {
                             String loc = connection.getHeaderField("Location");
                             if (loc == null || loc.trim().isEmpty()) break;
-                            currentUrl =
-                                    Cms.normalizeHttp(
-                                            new URL(u, loc.trim()).toString());
+                            currentUrl = Cms.normalizeHttp(new URL(u, loc.trim()).toString());
                             continue;
                         }
                         break;
@@ -1705,7 +1781,10 @@ final class ImageLoader {
                         }
                     }
                     break;
-                } catch (UnknownHostException | ConnectException | SocketTimeoutException | SSLException e) {
+                } catch (UnknownHostException
+                        | ConnectException
+                        | SocketTimeoutException
+                        | SSLException e) {
                     lastError = e;
                     if (!candHost.isEmpty() && TvTmdbArtworkClient.shouldUseDohForHost(candHost)) {
                         TvTmdbArtworkClient.markLastHostIpFailed(candHost);
@@ -1808,24 +1887,23 @@ final class ImageLoader {
         return url;
     }
 
-    static void applyArtworkHeaders(
-            HttpURLConnection connection, String url, Map<String, String> existing) {
-        if (hasHeaderIgnoreCase(existing, "Referer")) return;
+    static String defaultArtworkReferer(String url) {
+        if (url == null || url.isEmpty()) return "";
         String lower = url.toLowerCase(Locale.ROOT);
         if (lower.contains("doubanio.com") || lower.contains("douban.com")) {
-            connection.setRequestProperty("Referer", "https://movie.douban.com/");
+            return "https://movie.douban.com/";
         } else if (lower.contains("hdslb.com")
                 || lower.contains("biliimg.com")
                 || lower.contains("bilibili.com")) {
-            connection.setRequestProperty("Referer", "https://www.bilibili.com/");
+            return "https://www.bilibili.com/";
         } else if (lower.contains("bcebos.com") || lower.contains("baidu.com")) {
-            connection.setRequestProperty("Referer", "https://baike.baidu.com/");
+            return "https://baike.baidu.com/";
         } else if (lower.contains("bgm.tv") || lower.contains("bangumi.tv")) {
-            connection.setRequestProperty("Referer", "https://bgm.tv/");
+            return "https://bgm.tv/";
         } else if (lower.contains("bing.net") || lower.contains("bing.com")) {
-            connection.setRequestProperty("Referer", "https://cn.bing.com/");
+            return "https://cn.bing.com/";
         } else if (lower.contains("qpic.cn") || lower.contains("gtimg.cn")) {
-            connection.setRequestProperty("Referer", "https://v.qq.com/");
+            return "https://v.qq.com/";
         } else if (lower.contains("ykimg.com")
                 || lower.contains("alicdn.com")
                 || lower.contains("iqiyipic.com")
@@ -1833,14 +1911,24 @@ final class ImageLoader {
                 || lower.contains("mgtv.com")
                 || lower.contains("hitv.com")) {
             try {
-                String urlHost = connection.getURL() != null ? connection.getURL().getHost() : "";
+                String urlHost = new URL(url).getHost();
                 if (urlHost != null && !urlHost.trim().isEmpty()) {
-                    connection.setRequestProperty("Referer", "https://" + urlHost + "/");
+                    return "https://" + urlHost + "/";
                 }
             } catch (Exception ignored) {
             }
         } else if (lower.contains("sinaimg.cn")) {
-            connection.setRequestProperty("Referer", "https://weibo.com/");
+            return "https://weibo.com/";
+        }
+        return "";
+    }
+
+    static void applyArtworkHeaders(
+            HttpURLConnection connection, String url, Map<String, String> existing) {
+        if (hasHeaderIgnoreCase(existing, "Referer")) return;
+        String ref = defaultArtworkReferer(url);
+        if (!ref.isEmpty()) {
+            connection.setRequestProperty("Referer", ref);
         }
     }
 

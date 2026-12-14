@@ -169,6 +169,12 @@ final class Prefs {
     static final String PLAYER_CORNER_HUD_ANCHOR = "player_corner_hud_anchor";
     static final String PLAYER_CORNER_HUD_OFFSET_X = "player_corner_hud_offset_x";
     static final String PLAYER_CORNER_HUD_OFFSET_Y = "player_corner_hud_offset_y";
+    static final String PLAYER_CORNER_HUD_FOLLOW_CONTROLS = "player_corner_hud_follow_controls";
+    static final String PLAYER_CORNER_HUD_SAVED_MASK = "player_corner_hud_saved_mask";
+    static final String PLAYER_ARTISTIC_WATERMARK_MODE = "player_artistic_watermark_mode";
+    static final String PLAYER_ARTISTIC_WATERMARK_POS = "player_artistic_watermark_pos";
+    static final String PLAYER_ARTISTIC_WATERMARK_SCALE = "player_artistic_watermark_scale";
+    static final String UPDATE_PREFER_GITHUB = "update_prefer_github";
     static final String MINI_PROGRESS_BAR = "mini_progress_bar";
     static final String BACKGROUND_PLAY = "background_play";
     static final String AUTO_PIP = "auto_pip";
@@ -296,6 +302,12 @@ final class Prefs {
         PLAYER_CORNER_HUD_ANCHOR,
         PLAYER_CORNER_HUD_OFFSET_X,
         PLAYER_CORNER_HUD_OFFSET_Y,
+        PLAYER_CORNER_HUD_FOLLOW_CONTROLS,
+        PLAYER_CORNER_HUD_SAVED_MASK,
+        PLAYER_ARTISTIC_WATERMARK_MODE,
+        PLAYER_ARTISTIC_WATERMARK_POS,
+        PLAYER_ARTISTIC_WATERMARK_SCALE,
+        UPDATE_PREFER_GITHUB,
         MINI_PROGRESS_BAR,
         BACKGROUND_PLAY,
         AUTO_PIP,
@@ -353,6 +365,8 @@ final class Prefs {
                                     SWIPE_SWAP_LR,
                                     REMEMBER_SOURCE_BRIGHTNESS,
                                     LETTERBOX_BLUR,
+                                    PLAYER_CORNER_HUD_FOLLOW_CONTROLS,
+                                    UPDATE_PREFER_GITHUB,
                                     MINI_PROGRESS_BAR,
                                     BACKGROUND_PLAY,
                                     AUTO_PIP,
@@ -451,7 +465,7 @@ final class Prefs {
         ranges.put(SUBTITLE_OFFSET_X, new int[] {-100, 100});
         ranges.put(PICTURE_EFFECT, new int[] {0, 3});
         ranges.put(AUDIO_EFFECT, new int[] {0, 3});
-        ranges.put(SEARCH_THREADS, new int[] {2, 6});
+        ranges.put(SEARCH_THREADS, new int[] {2, 16});
         ranges.put(SEARCH_TIMEOUT, new int[] {10, 30});
         ranges.put(MEDIA_CACHE_MB, new int[] {0, 1024});
         ranges.put(LOUDNESS_BOOST, new int[] {0, 15});
@@ -473,6 +487,10 @@ final class Prefs {
         mr.put(PLAYER_CORNER_HUD_ANCHOR, new int[] {0, 4});
         mr.put(PLAYER_CORNER_HUD_OFFSET_X, new int[] {-1000, 1000});
         mr.put(PLAYER_CORNER_HUD_OFFSET_Y, new int[] {-1000, 1000});
+        mr.put(PLAYER_CORNER_HUD_SAVED_MASK, new int[] {0, 31});
+        mr.put(PLAYER_ARTISTIC_WATERMARK_MODE, new int[] {0, 2});
+        mr.put(PLAYER_ARTISTIC_WATERMARK_POS, new int[] {0, 2});
+        mr.put(PLAYER_ARTISTIC_WATERMARK_SCALE, new int[] {50, 180});
         mr.put(MOBILE_HUD_TOGGLES, new int[] {0, 31});
         mr.put(DANMAKU_AREA, new int[] {0, 3});
         mr.put(DANMAKU_OPACITY, new int[] {0, 100});
@@ -581,6 +599,18 @@ final class Prefs {
 
     static int clampSkipSeconds(int seconds) {
         return Math.max(0, Math.min(180, seconds));
+    }
+
+    static int clampWatermarkMode(int mode) {
+        return Math.max(0, Math.min(2, mode));
+    }
+
+    static int clampWatermarkPos(int pos) {
+        return Math.max(0, Math.min(2, pos));
+    }
+
+    static int clampWatermarkScale(int percent) {
+        return Math.max(50, Math.min(180, percent));
     }
 
     static int clampSearchTimeoutSeconds(int seconds) {

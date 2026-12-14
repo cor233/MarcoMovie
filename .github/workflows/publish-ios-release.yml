@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: Verified CI run ID containing MarcoMovie-iOS-iPadOS-IPA and MarcoMovie-iOS14-Compat-IPA
+        description: Verified CI run ID containing the Duo main IPA and iOS 14 compatibility IPA artifacts
         required: true
         type: string
       version:
@@ -134,6 +134,7 @@ jobs:
           python3 - <<'PY'
           import hashlib, os, plistlib, shutil, subprocess, zipfile
           from pathlib import Path
+          from ios.patch_ios_ipa import DUO_MIN_SDK, verify_macho_ios_arm64_data
 
           version = os.environ["VERSION"]
           expected_build = os.environ["EXPECTED_BUILD"]
@@ -180,7 +181,7 @@ jobs:
 
           assert alias_ipa.read_bytes() == main_ipa.read_bytes(), "Clear alias is not byte-identical to main IPA"
 
-          # Verify Info.plist & Mac compatibility inside all 3 IPA packages
+          # Verify Info.plist in every IPA and check the main executable's linked Duo SDK.
           expected_min_os = {
               alias_ipa.name: "15.0",
               main_ipa.name: "15.0",
@@ -192,7 +193,8 @@ jobs:
               sizes[ipa.name] = ipa.stat().st_size
               digests[ipa.name] = hashlib.sha256(ipa.read_bytes()).hexdigest()
               with zipfile.ZipFile(ipa, "r") as zf:
-                  plist_data = plistlib.loads(zf.read("Payload/MarcoMovieIOS.app/Info.plist"))
+                  bundle = "Payload/MarcoMovieIOS.app"
+                  plist_data = plistlib.loads(zf.read(f"{bundle}/Info.plist"))
                   assert plist_data["CFBundleIdentifier"] == "com.pilipala.marcoMovie"
                   assert plist_data["CFBundleShortVersionString"] == version
                   assert plist_data["CFBundleVersion"] == expected_build
@@ -200,6 +202,15 @@ jobs:
                   assert plist_data.get("UIApplicationSupportsIndirectInputEvents") is True
                   assert plist_data.get("LSApplicationCategoryType") == "public.app-category.entertainment"
                   assert "UISupportedDevices" not in plist_data
+                  if ipa == main_ipa:
+                      assert plist_data["CFBundleExecutable"] == "MarcoMovieIOS"
+                      executable = f"{bundle}/MarcoMovieIOS"
+                      verify_macho_ios_arm64_data(
+                          zf.read(executable),
+                          f"{ipa.name}/{executable}",
+                          max_min_ios=expected_min_os[ipa.name],
+                          min_sdk=DUO_MIN_SDK,
+                      )
 
           # Write source.zip .sha256
           src_size = src_zip.stat().st_size

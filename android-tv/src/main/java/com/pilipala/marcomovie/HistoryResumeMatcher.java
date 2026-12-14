@@ -1,10 +1,6 @@
 package com.pilipala.marcomovie;
 
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Locale;
-import java.util.Objects;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -79,13 +75,25 @@ final class HistoryResumeMatcher {
     }
 
     static EpisodeMatch matchEpisode(Cms.Video video, WatchHistory.Entry bookmark) {
+        return matchEpisode(video, bookmark, false);
+    }
+
+    static EpisodeMatch matchAlternativeEpisode(Cms.Video video, WatchHistory.Entry bookmark) {
+        return matchEpisode(video, bookmark, true);
+    }
+
+    private static EpisodeMatch matchEpisode(
+            Cms.Video video, WatchHistory.Entry bookmark, boolean alternative) {
         if (video == null || video.lines == null || video.lines.isEmpty()) return null;
         String bmLine = bookmark == null || bookmark.line == null ? "" : bookmark.line.trim();
         String bmEp = bookmark == null || bookmark.episode == null ? "" : bookmark.episode.trim();
         int bmIndex = bookmark == null ? 0 : Math.max(0, bookmark.index);
         int bmEpNum = extractEpisodeNumber(bmEp);
         int bmSeason = extractSeasonNumber(bmEp);
-        boolean bmMovieLike = looksLikeMovieEpisode(bmEp) && bmIndex == 0;
+        if (alternative && bmSeason == 0 && bookmark != null) {
+            bmSeason = extractSeasonNumber(bookmark.title);
+        }
+        boolean bmMovieLike = looksLikeMovieEpisode(bmEp) && bmIndex == 0 && (!alternative || bmEpNum == 0);
 
         EpisodeMatch best = null;
         for (Cms.Line line : video.lines) {
@@ -104,6 +112,11 @@ final class HistoryResumeMatcher {
                 Cms.Episode ep = line.episodes.get(i);
                 if (ep == null) continue;
                 String candName = ep.name == null ? "" : ep.name.trim();
+                int candNum = extractEpisodeNumber(candName);
+                int candSeason = extractSeasonNumber(candName);
+                if (alternative && (!Cms.hasEpisodeTarget(ep.url)
+                        || (bmSeason > 0 && candSeason > 0 && bmSeason != candSeason)
+                        || (bmEpNum > 0 && candNum != bmEpNum))) continue;
                 int score = -1;
 
                 // 1. Exact episode name match
@@ -111,17 +124,17 @@ final class HistoryResumeMatcher {
                     score = 120 + lineBonus;
                 } else {
                     // 2. Normalized episode number match (e.g. 第05集 <-> EP05 <-> S01E05 <-> 05)
-                    int candNum = extractEpisodeNumber(candName);
                     if (bmEpNum > 0 && candNum == bmEpNum) {
                         score = 96 + lineBonus;
-                        int candSeason = extractSeasonNumber(candName);
                         if (bmSeason > 0 && candSeason > 0) {
                             score += (bmSeason == candSeason) ? 10 : -45;
                         }
-                    } else if (lineCount == 1 && (bmMovieLike || bmEp.isEmpty())) {
+                    } else if (lineCount == 1
+                            && (bmMovieLike || (bmEp.isEmpty() && (!alternative || bmIndex == 0)))) {
                         // 3. Single-stream movie match across sources
                         score = 82 + lineBonus;
-                    } else if (bmIndex >= 0 && bmIndex == i && (lineCount > 1 || bmIndex == 0)) {
+                    } else if (!alternative && bmIndex >= 0 && bmIndex == i
+                            && (lineCount > 1 || bmIndex == 0)) {
                         // 4. Positional index fallback
                         score = (sameLine ? 72 : 50) + lineBonus;
                     }
@@ -136,7 +149,7 @@ final class HistoryResumeMatcher {
         if (best != null) return best;
 
         // Final safe fallback for single-item movie entries when source renamed everything.
-        if (bmIndex == 0) {
+        if (!alternative && bmIndex == 0) {
             for (Cms.Line line : video.lines) {
                 if (line != null && line.episodes != null && line.episodes.size() == 1) {
                     return new EpisodeMatch(line, line.episodes.get(0), 42);
@@ -197,74 +210,6 @@ final class HistoryResumeMatcher {
                         .replaceAll("\\s+", " ")
                         .trim();
         return cleaned.isEmpty() ? raw.trim() : cleaned;
-    }
-
-    static List<Cms.Site> rankAlternativeSites(
-            List<Cms.Site> availableSearchableSites,
-            String failedSiteKey,
-            String preferredSiteKey,
-            int maxCount) {
-        List<Cms.Site> out = new ArrayList<>();
-        if (availableSearchableSites == null
-                || availableSearchableSites.isEmpty()
-                || maxCount <= 0) {
-            return out;
-        }
-        List<Cms.Site> preferred = new ArrayList<>();
-        List<Cms.Site> light = new ArrayList<>();
-        List<Cms.Site> standard = new ArrayList<>();
-        List<Cms.Site> heavy = new ArrayList<>();
-
-        for (Cms.Site site : availableSearchableSites) {
-            if (site == null || site.key == null) continue;
-            if (failedSiteKey != null && failedSiteKey.equals(site.key)) continue;
-            if (SearchCoordinator.isSiteWedged(site.key)) continue;
-            if (SourceController.isConfigOrNetdiskSite(site)) continue;
-            if (preferredSiteKey != null && preferredSiteKey.equals(site.key)) {
-                preferred.add(site);
-            } else if (isFastSite(site)) {
-                light.add(site);
-            } else if (isHeavySite(site)) {
-                heavy.add(site);
-            } else {
-                standard.add(site);
-            }
-        }
-        appendUpTo(out, preferred, maxCount);
-        appendUpTo(out, light, maxCount);
-        appendUpTo(out, standard, maxCount);
-        appendUpTo(out, heavy, maxCount);
-        return out;
-    }
-
-    private static void appendUpTo(List<Cms.Site> dst, List<Cms.Site> src, int maxCount) {
-        for (Cms.Site s : src) {
-            if (dst.size() >= maxCount) return;
-            boolean dup = false;
-            for (Cms.Site existing : dst) {
-                if (Objects.equals(existing.key, s.key)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) dst.add(s);
-        }
-    }
-
-    private static boolean isFastSite(Cms.Site site) {
-        String api = site.api == null ? "" : site.api;
-        return site.supported()
-                || HttpT4Engine.eligible(site)
-                || api.startsWith(com.pilipala.emby.EmbyLibrary.PREFIX)
-                || api.startsWith(AlistEngine.PREFIX);
-    }
-
-    private static boolean isHeavySite(Cms.Site site) {
-        String api = site.api == null ? "" : site.api;
-        return api.startsWith("catpaw://")
-                || DrpyEngine.eligible(site)
-                || GuardEngine.eligible(site)
-                || JsEngine.eligible(site);
     }
 
     private static boolean looksLikeNetdiskLineName(String lineName) {

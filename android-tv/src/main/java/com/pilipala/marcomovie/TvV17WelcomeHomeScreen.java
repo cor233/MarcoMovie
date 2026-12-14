@@ -350,8 +350,7 @@ final class TvV17WelcomeHomeScreen {
 
         FrameLayout iconWrap = new FrameLayout(a);
         iconWrap.setBackground(
-                TvV17Surface.rounded(
-                        (accentColor & 0x00ffffff) | 0x24000000, a.dp(13), 0, 0));
+                TvV17Surface.rounded((accentColor & 0x00ffffff) | 0x24000000, a.dp(13), 0, 0));
         WelcomeGlyph glyph = new WelcomeGlyph(a, glyphKind, accentColor);
         iconWrap.addView(glyph, new FrameLayout.LayoutParams(-1, -1));
         LinearLayout.LayoutParams iLp = new LinearLayout.LayoutParams(a.dp(44), a.dp(44));

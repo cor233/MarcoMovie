@@ -92,7 +92,10 @@ final class LivePreferences {
             for (Map.Entry<String, List<String>> entry : orders.entrySet()) {
                 String gName = entry.getKey() == null ? "" : entry.getKey().trim();
                 List<String> keys = entry.getValue();
-                if (gName.isEmpty() || SEARCH_GROUP_NAME.equals(gName) || keys == null || keys.isEmpty()) {
+                if (gName.isEmpty()
+                        || SEARCH_GROUP_NAME.equals(gName)
+                        || keys == null
+                        || keys.isEmpty()) {
                     continue;
                 }
                 JSONArray arr = new JSONArray();
@@ -217,7 +220,8 @@ final class LivePreferences {
             Context ctx, String groupName, List<String> orderedKeys) {
         String gKey = groupName == null ? "" : groupName.trim();
         if (ctx == null || gKey.isEmpty() || SEARCH_GROUP_NAME.equals(gKey)) return false;
-        Map<String, List<String>> current = new LinkedHashMap<String, List<String>>(loadGroupOrders(ctx));
+        Map<String, List<String>> current =
+                new LinkedHashMap<String, List<String>>(loadGroupOrders(ctx));
         if (orderedKeys == null || orderedKeys.isEmpty()) {
             current.remove(gKey);
         } else {
@@ -340,6 +344,12 @@ final class LivePreferences {
                 raw, favorites, blockedGroups, searchQuery, groupOrders);
     }
 
+    static List<LiveCatalog.Group> buildDisplayGroups(
+            LiveCatalog.Catalog raw, Set<String> favorites, Set<String> blockedGroups,
+            String searchQuery, Map<String, List<String>> groupOrders, LiveEpgService.Guide guide) {
+        return LiveSession.buildDisplayGroups(raw, favorites, blockedGroups, searchQuery, groupOrders, guide);
+    }
+
     static LiveSession openSession(
             MainActivity a, LiveCatalog.Source source, LiveCatalog.Catalog catalog) {
         return new LiveSession(
@@ -372,7 +382,8 @@ final class LivePreferences {
             String wanted = lastSourceUrl.trim();
             for (int i = 0; i < sources.size(); i++) {
                 LiveCatalog.Source s = sources.get(i);
-                if (s != null && (wanted.equals(s.selectionKey()) || wanted.equals(s.url))) return i;
+                if (s != null && (wanted.equals(s.selectionKey()) || wanted.equals(s.url)))
+                    return i;
             }
         }
         return 0;

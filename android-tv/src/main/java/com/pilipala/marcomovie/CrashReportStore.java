@@ -381,12 +381,51 @@ final class CrashReportStore {
         }
     }
 
+    enum ExitPhase { STARTUP, PLAYER_OPENING, PLAYER_PREPARED, PLAYER_RELEASE }
+
+    private static final java.util.concurrent.atomic.AtomicInteger exitStateSerial =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    static void notePlayerState(MainActivity activity, ExitPhase phase) {
+        noteExitState(activity, phase, activity.prefs.getInt(Prefs.PLAYER_ENGINE, 0),
+                activity.prefs.getInt(Prefs.DECODER_MODE, 0));
+    }
+
+    static void noteExitState(MainActivity activity, ExitPhase phase, int engine, int decoder) {
+        if (Build.VERSION.SDK_INT < 30) return;
+        final byte[] state = activity.privateMode ? null : encodeExitState(phase, engine, decoder);
+        final int serial = exitStateSerial.incrementAndGet();
+        activity.worker.execute(() -> {
+            if (serial == exitStateSerial.get()) Api30ExitReasonHelper.updateState(activity, state, serial);
+        });
+    }
+
+    static byte[] encodeExitState(ExitPhase phase, int engine, int decoder) {
+        return new byte[] {'M', 'M', 1, (byte) phase.ordinal(),
+                (byte) (engine >= 0 && engine <= 3 ? engine : -1),
+                (byte) (decoder >= 0 && decoder <= 2 ? decoder : -1)};
+    }
+
+    static String describeExitState(byte[] state) {
+        if (state == null || state.length != 6 || state[0] != 'M' || state[1] != 'M'
+                || state[2] != 1 || state[3] < 0 || state[3] >= ExitPhase.values().length) return "";
+        String[] engines = {"Exo", "System", "IJK", "MPV"};
+        String[] decoders = {"Auto", "Hardware", "Software preferred"};
+        StringBuilder out = new StringBuilder(ExitPhase.values()[state[3]].name());
+        if (state[4] >= 0 && state[4] < engines.length)
+            out.append(" / Requested engine: ").append(engines[state[4]]);
+        if (state[5] >= 0 && state[5] < decoders.length)
+            out.append(" / Requested decoder: ").append(decoders[state[5]]);
+        return out.toString();
+    }
+
     /** Only Java frame names from the main thread enter a user-reviewable ANR report. */
     static String mainThreadFrames(java.io.InputStream trace) throws java.io.IOException {
         if (trace == null) return "";
         byte[] buffer = new byte[96 * 1024];
         int total = 0, n;
-        while (total < buffer.length && (n = trace.read(buffer, total, buffer.length - total)) > 0) total += n;
+        while (total < buffer.length && (n = trace.read(buffer, total, buffer.length - total)) > 0)
+            total += n;
         StringBuilder frames = new StringBuilder();
         boolean main = false;
         int count = 0;
@@ -410,6 +449,21 @@ final class CrashReportStore {
     }
 
     private static final class Api30ExitReasonHelper {
+        private static byte[] writtenState;
+
+        static synchronized void updateState(Context context, byte[] state, int serial) {
+            if (serial != exitStateSerial.get() || Arrays.equals(writtenState, state)) return;
+            try {
+                ActivityManager am = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+                if (am != null) {
+                    am.setProcessStateSummary(state);
+                    writtenState = state;
+                }
+            } catch (RuntimeException ignored) {
+                // Some television variants restrict or throttle process summaries.
+            }
+        }
+
         static void collect(MainActivity activity) {
             if (Build.VERSION.SDK_INT < 30) return;
             ActivityManager am =
@@ -471,17 +525,21 @@ final class CrashReportStore {
                                 + " / RSS(KB): "
                                 + info.getRss()
                                 + (desc.isEmpty() ? "" : ("\nDescription: " + desc));
+                String state = describeExitState(info.getProcessStateSummary());
+                if (!state.isEmpty()) r.stackTrace += "\nLast playback state: " + state;
+                String frames = "";
                 if (reason == ApplicationExitInfo.REASON_ANR) {
                     try (java.io.InputStream input = info.getTraceInputStream()) {
-                        String frames = mainThreadFrames(input);
-                        if (!frames.isEmpty()) r.stackTrace += "\nMain thread:" + frames;
+                        frames = mainThreadFrames(input);
                     } catch (Exception unavailable) {
                         // Some television firmware supplies an exit reason without a trace.
                     }
+                    r.stackTrace += frames.isEmpty()
+                            ? "\nMain thread: no Java frames available from Android"
+                            : "\nMain thread:" + frames;
                 }
-                r.fingerprint =
-                        computeFingerprint(
-                                kind, "reason_" + reason + "_sig_" + info.getStatus(), desc);
+                r.fingerprint = computeFingerprint(
+                        kind, "reason_" + reason + "_sig_" + info.getStatus(), frames);
                 saveReport(filesDir, r);
                 existing.add(r);
             }

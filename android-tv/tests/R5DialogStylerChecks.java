@@ -98,6 +98,196 @@ public final class R5DialogStylerChecks {
         return m.invoke(null, args);
     }
 
+    private static android.content.SharedPreferences memoryPreferences() {
+        Map<String, Object> values = new LinkedHashMap<>();
+        ClassLoader loader = R5DialogStylerChecks.class.getClassLoader();
+        return (android.content.SharedPreferences)
+                java.lang.reflect.Proxy.newProxyInstance(
+                        loader,
+                        new Class<?>[] {android.content.SharedPreferences.class},
+                        (prefs, method, args) -> {
+                            if ("edit".equals(method.getName())) {
+                                Map<String, Object> changes = new LinkedHashMap<>();
+                                return java.lang.reflect.Proxy.newProxyInstance(
+                                        loader,
+                                        new Class<?>[] {
+                                            android.content.SharedPreferences.Editor.class
+                                        },
+                                        (editor, operation, fields) -> {
+                                            if (operation.getName().startsWith("put")) {
+                                                changes.put((String) fields[0], fields[1]);
+                                                return editor;
+                                            }
+                                            if ("apply".equals(operation.getName())
+                                                    || "commit".equals(operation.getName())) {
+                                                values.putAll(changes);
+                                                return true;
+                                            }
+                                            throw new AssertionError(operation.getName());
+                                        });
+                            }
+                            if ("getAll".equals(method.getName()))
+                                return new LinkedHashMap<>(values);
+                            if ("contains".equals(method.getName()))
+                                return values.containsKey(args[0]);
+                            if (method.getName().startsWith("get"))
+                                return values.getOrDefault(args[0], args[1]);
+                            throw new AssertionError(method.getName());
+                        });
+    }
+
+    private static void tickQr(java.util.concurrent.ExecutorService worker, long millis)
+            throws Exception {
+        SystemClock.advanceUptimeMs(millis);
+        Handler.flushDelayedOnce();
+        worker.submit(() -> {}).get(5, java.util.concurrent.TimeUnit.SECONDS);
+        Handler.flushPending();
+    }
+
+    private static Cms.Site configCenter(String key) {
+        Cms.Site site = new Cms.Site();
+        site.key = key;
+        site.name = key;
+        site.api = "csp_PanConfig";
+        return site;
+    }
+
+    private static FrameLayout openQrWindow(
+            MainActivity a, Button anchor, Cms.Site source, int[] successes) {
+        NetdiskQrBubble.arm(a, anchor, "quark", "夸克", source, () -> successes[0]++);
+        FrameLayout dialog = new FrameLayout(a);
+        FrameLayout body = new FrameLayout(a);
+        dialog.addView(body);
+        TextView text = new TextView(a);
+        text.setText("等待扫码");
+        body.addView(text);
+        dialog.dispatchAttachedToWindow();
+        check(
+                NetdiskQrBubble.tryCapturePluginQrWindow(a, dialog, body),
+                "capture the active QR window");
+        return dialog;
+    }
+
+    private static void checkQrAccountOwnership() throws Exception {
+        MainActivity a = createHost(960, 540, 1f);
+        a.config = new Cms.Config();
+        a.configOrigin = "fixture:qr";
+        Cms.Site first = configCenter("source-A"), other = configCenter("source-B");
+        a.config.sites.add(first);
+        a.config.sites.add(other);
+        a.prefs = memoryPreferences();
+        a.prefs.edit().putString(Prefs.ACCOUNT_CONFIG_CENTER_KEY, first.key).apply();
+        Context.setTestStore(NetdiskCookieSync.VAULT_PREF_NAME, memoryPreferences());
+        setField(a, "engines", new LinkedHashMap<String, SourceEngine>());
+        java.util.concurrent.ExecutorService worker =
+                java.util.concurrent.Executors.newSingleThreadExecutor();
+        setField(a, "worker", worker);
+        Button anchor = new Button(a);
+        a.root.addView(anchor);
+        int[] successes = {0};
+        try {
+            String oldFlag =
+                    "netdisk_obs_login_v2_"
+                            + Integer.toHexString((a.configOrigin + "|" + first.key).hashCode())
+                            + "_baidu";
+            a.prefs.edit().putInt(oldFlag, 1).apply();
+            Cms.Video card = new Cms.Video();
+            card.title = "百度会员";
+            card.remarks = "未登录";
+            AccountPanel.harvestConfigCenterVideos(a, Collections.singletonList(card));
+            check(
+                    a.prefs.getInt(oldFlag, -1) == 0
+                            && !AccountPanel.scopedPanLogins(a, first).contains("baidu")
+                            && !AccountPanel.isDriveLoggedIn(a, "baidu"),
+                    "explicit logout invalidates even an old migrated login flag and a VIP title");
+            card.remarks = "VIP";
+            AccountPanel.harvestConfigCenterVideos(a, Collections.singletonList(card));
+            check(a.prefs.getInt(oldFlag, -1) == 0, "membership alone cannot restore a login");
+            AccountPanel.recordObservedSpiderRow(a, "百度网盘 已绑定", "已启用");
+            check(
+                    AccountPanel.scopedPanLogins(a, first).contains("baidu"),
+                    "confirmed login belongs to its source");
+            AccountPanel.recordObservedSpiderRow(a, "百度网盘", "已退出");
+            check(
+                    !AccountPanel.scopedPanLogins(a, first).contains("baidu"),
+                    "explicit row logout persists");
+
+            Path unrelated = a.getFilesDir().toPath().resolve("tvfan/quark.txt");
+            Files.createDirectories(unrelated.getParent());
+            FrameLayout window = openQrWindow(a, anchor, first, successes);
+            Files.write(unrelated, "__pus=fixture-source-B".getBytes(StandardCharsets.UTF_8));
+            tickQr(worker, 800);
+            check(
+                    successes[0] == 0
+                            && !NetdiskCookieSync.hasVaultCredential(a, "quark")
+                            && NetdiskQrBubble.isArmedOrShowing(),
+                    "source B's refresh while A awaits scanning cannot complete A or populate its vault");
+            NetdiskQrBubble.tryShowForStructuredAction(a, other, "夸克", "登录成功", "", "");
+            window.dispatchDetachedFromWindow();
+            tickQr(worker, 800);
+            tickQr(worker, 3500);
+            check(
+                    successes[0] == 0 && !NetdiskCookieSync.hasVaultCredential(a, "quark"),
+                    "other source's late success cannot authenticate the current session");
+            NetdiskQrBubble.arm(a, anchor, "115", "115", first, () -> successes[0]++);
+            NetdiskQrBubble.tryShowForStructuredAction(a, first, "115", "授权成功", "", "");
+            tickQr(worker, 3500);
+            check(
+                    successes[0] == 1 && !NetdiskCookieSync.hasVaultCredential(a, "115"),
+                    "unverified plugin can confirm its own login without transferring another credential");
+
+            Field uf = Unsafe.class.getDeclaredField("theUnsafe");
+            uf.setAccessible(true);
+            Unsafe unsafe = (Unsafe) uf.get(null);
+            CspEngine verified = (CspEngine) unsafe.allocateInstance(CspEngine.class);
+            setField(verified, "verifiedPanAccountStore", true);
+            a.engines.put(first.key, verified);
+            Path pan =
+                    android.os.Environment.getExternalStorageDirectory()
+                            .toPath()
+                            .resolve("DuoDuo/.quark");
+            Files.createDirectories(pan.getParent());
+            window = openQrWindow(a, anchor, first, successes);
+            Files.write(
+                    pan,
+                    "{\"user\":{\"cookie\":\"__pus=fixture-pan\"}}"
+                            .getBytes(StandardCharsets.UTF_8));
+            tickQr(worker, 800);
+            check(
+                    successes[0] == 1,
+                    "a matching credential change alone does not close a pending QR window");
+            window.dispatchDetachedFromWindow();
+            tickQr(worker, 800);
+            check(
+                    successes[0] == 2 && NetdiskCookieSync.hasVaultCredential(a, "quark"),
+                    "unique verified Pan engine may persist a changed provider record on its own window closure");
+            CspEngine otherPan = (CspEngine) unsafe.allocateInstance(CspEngine.class);
+            setField(otherPan, "verifiedPanAccountStore", true);
+            a.engines.put(other.key, otherPan);
+            NetdiskQrBubble.arm(a, anchor, "quark", "夸克", first, () -> successes[0]++);
+            NetdiskQrBubble.tryShowForStructuredAction(a, first, "夸克", "登录成功", "", "");
+            Files.write(
+                    pan,
+                    "{\"user\":{\"cookie\":\"__pus=other-pan\"}}".getBytes(StandardCharsets.UTF_8));
+            tickQr(worker, 3500);
+            check(
+                    successes[0] == 3
+                            && "__pus=fixture-pan"
+                                    .equals(NetdiskCookieSync.readVaultMap(a).get("quark")),
+                    "two Pan engines sharing storage can confirm the source but cannot transfer an ambiguous account");
+            openQrWindow(a, anchor, first, successes);
+            a.prefs.edit().putString(Prefs.ACCOUNT_CONFIG_CENTER_KEY, other.key).apply();
+            tickQr(worker, 800);
+            check(
+                    !NetdiskQrBubble.isArmedOrShowing() && successes[0] == 3,
+                    "switching source cancels the previous session");
+        } finally {
+            NetdiskQrBubble.dismissActive(false);
+            Handler.clearPending();
+            worker.shutdownNow();
+        }
+    }
+
     private static final class CustomPluginSwitch extends Button {
         CustomPluginSwitch(Context ctx) {
             super(ctx);
@@ -121,8 +311,7 @@ public final class R5DialogStylerChecks {
         Switch sw = new Switch(a);
         sw.setChecked(true);
         sw.setText("开启");
-        switchRow.addView(
-                switchLabel, new LinearLayout.LayoutParams(0, -2, 1f));
+        switchRow.addView(switchLabel, new LinearLayout.LayoutParams(0, -2, 1f));
         switchRow.addView(
                 sw, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, -2));
         cardRoot.addView(switchRow, new LinearLayout.LayoutParams(-1, -2));
@@ -170,11 +359,7 @@ public final class R5DialogStylerChecks {
                 PluginDialogStyler.class,
                 "styleHierarchyPass",
                 new Class<?>[] {
-                    MainActivity.class,
-                    ViewGroup.class,
-                    ViewGroup.class,
-                    int.class,
-                    int.class
+                    MainActivity.class, ViewGroup.class, ViewGroup.class, int.class, int.class
                 },
                 a,
                 decor,
@@ -346,8 +531,7 @@ public final class R5DialogStylerChecks {
                 new RelativeLayout.LayoutParams(a.dp(700), ViewGroup.LayoutParams.WRAP_CONTENT);
         RelativeLayout.LayoutParams rRightLp =
                 new RelativeLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         rRightLp.addRule(RelativeLayout.ALIGN_PARENT_RIGHT);
         relRow.addView(relLeftGroup, rLeftLp);
         relRow.addView(relSw, rRightLp);
@@ -356,12 +540,7 @@ public final class R5DialogStylerChecks {
                 PluginDialogStyler.class,
                 "styleSubtree",
                 new Class<?>[] {
-                    MainActivity.class,
-                    View.class,
-                    ViewGroup.class,
-                    int.class,
-                    int.class,
-                    int.class
+                    MainActivity.class, View.class, ViewGroup.class, int.class, int.class, int.class
                 },
                 a,
                 relRow,
@@ -549,7 +728,8 @@ public final class R5DialogStylerChecks {
                     AccountPanel.computeTvMaxBodyHeight(
                             visibleH, headH, footerH, verticalGaps, outerMarginY);
             check(
-                    bodyH >= 120 && headH + footerH + verticalGaps + bodyH <= visibleH - outerMarginY,
+                    bodyH >= 120
+                            && headH + footerH + verticalGaps + bodyH <= visibleH - outerMarginY,
                     "R5.2b computeTvMaxBodyHeight fits cleanly at UI_SCALE_PERCENT=" + vp[2] + "%");
         }
 
@@ -653,7 +833,10 @@ public final class R5DialogStylerChecks {
                         && pane120Tv >= host120Tv.dp(140)
                         && pane120Tv <= host120Tv.dp(270)
                         && paneTiny > 0
-                        && paneTiny <= 450 - Math.min(hostTiny120.dp(48), 450 / 10) - hostTiny120.dp(248),
+                        && paneTiny
+                                <= 450
+                                        - Math.min(hostTiny120.dp(48), 450 / 10)
+                                        - hostTiny120.dp(248),
                 "R5.3c TvDanmuSearchDialog dynamic paneHeight fits 100%/110%/120% scale without overflow");
 
         TextView animeRow = new TextView(a);
@@ -701,23 +884,41 @@ public final class R5DialogStylerChecks {
     private static void testSourceInvariants(Path root) throws Exception {
         Path tvSrc = root.resolve("android-tv/src/main/java/com/pilipala/marcomovie");
         String accountSrc =
-                new String(Files.readAllBytes(tvSrc.resolve("AccountPanel.java")), StandardCharsets.UTF_8);
+                new String(
+                        Files.readAllBytes(tvSrc.resolve("AccountPanel.java")),
+                        StandardCharsets.UTF_8);
         String spiderSrc =
-                new String(Files.readAllBytes(tvSrc.resolve("SpiderGatewayDialog.java")), StandardCharsets.UTF_8);
+                new String(
+                        Files.readAllBytes(tvSrc.resolve("SpiderGatewayDialog.java")),
+                        StandardCharsets.UTF_8);
         String danmuSearchSrc =
-                new String(Files.readAllBytes(tvSrc.resolve("TvDanmuSearchDialog.java")), StandardCharsets.UTF_8);
+                new String(
+                        Files.readAllBytes(tvSrc.resolve("TvDanmuSearchDialog.java")),
+                        StandardCharsets.UTF_8);
         String scrapeSrc =
-                new String(Files.readAllBytes(tvSrc.resolve("TvSeriesScrapeDialog.java")), StandardCharsets.UTF_8);
+                new String(
+                        Files.readAllBytes(tvSrc.resolve("TvSeriesScrapeDialog.java")),
+                        StandardCharsets.UTF_8);
         String cloudSrc =
-                new String(Files.readAllBytes(tvSrc.resolve("CloudSyncDialog.java")), StandardCharsets.UTF_8);
+                new String(
+                        Files.readAllBytes(tvSrc.resolve("CloudSyncDialog.java")),
+                        StandardCharsets.UTF_8);
         String filterSrc =
-                new String(Files.readAllBytes(tvSrc.resolve("VideoFilterDialog.java")), StandardCharsets.UTF_8);
+                new String(
+                        Files.readAllBytes(tvSrc.resolve("VideoFilterDialog.java")),
+                        StandardCharsets.UTF_8);
         String danmuPanelSrc =
-                new String(Files.readAllBytes(tvSrc.resolve("DanmuSettingsPanel.java")), StandardCharsets.UTF_8);
+                new String(
+                        Files.readAllBytes(tvSrc.resolve("DanmuSettingsPanel.java")),
+                        StandardCharsets.UTF_8);
         String phoneSrc =
-                new String(Files.readAllBytes(tvSrc.resolve("PhoneConfigDialog.java")), StandardCharsets.UTF_8);
+                new String(
+                        Files.readAllBytes(tvSrc.resolve("PhoneConfigDialog.java")),
+                        StandardCharsets.UTF_8);
         String catPawSrc =
-                new String(Files.readAllBytes(tvSrc.resolve("CatPawSettings.java")), StandardCharsets.UTF_8);
+                new String(
+                        Files.readAllBytes(tvSrc.resolve("CatPawSettings.java")),
+                        StandardCharsets.UTF_8);
 
         check(
                 accountSrc.contains("setTvOverlaySuspended")
@@ -733,7 +934,8 @@ public final class R5DialogStylerChecks {
                 !spiderSrc.contains("new TvScrollView"),
                 "R5.3b SpiderGatewayDialog eliminates double-nested TvScrollView");
         check(
-                !danmuSearchSrc.contains("new ListView") && danmuSearchSrc.contains("new TvScrollView"),
+                !danmuSearchSrc.contains("new ListView")
+                        && danmuSearchSrc.contains("new TvScrollView"),
                 "R5.3c TvDanmuSearchDialog replaces ListView with dual TvScrollView columns");
         check(
                 scrapeSrc.contains("TvQrInputHelper.wrap(a, input, \"单集真实集号\")")
@@ -847,7 +1049,8 @@ public final class R5DialogStylerChecks {
 
         check(
                 sw1.getBackground() instanceof PluginDialogStyler.TvToggleCapsuleDrawable
-                        && sw2.getBackground() instanceof PluginDialogStyler.TvToggleCapsuleDrawable,
+                        && sw2.getBackground()
+                                instanceof PluginDialogStyler.TvToggleCapsuleDrawable,
                 "C3.1 Switch inside drive-named row receives TvToggleCapsuleDrawable (never hijacked as drive row)");
         check(
                 skipLabel.getVisibility() == View.VISIBLE,
@@ -876,8 +1079,7 @@ public final class R5DialogStylerChecks {
         lvCloseBtn.setText("关闭");
         lvCloseBtn.setLayoutParams(
                 new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT));
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         lvRow.addView(lvLabel, new LinearLayout.LayoutParams(0, -2, 1f));
         lvRow.addView(lvCloseBtn);
         lv.addView(lvRow);
@@ -990,7 +1192,8 @@ public final class R5DialogStylerChecks {
                 android.graphics.Bitmap.createBitmap(
                         240, 240, android.graphics.Bitmap.Config.ARGB_8888));
         asyncCard.addView(qrIv, new LinearLayout.LayoutParams(240, 240));
-        boolean captured = NetdiskQrBubble.tryCapturePluginQrWindow(a, asyncQrDecor, asyncQrContent);
+        boolean captured =
+                NetdiskQrBubble.tryCapturePluginQrWindow(a, asyncQrDecor, asyncQrContent);
         check(
                 captured && accDecor.getVisibility() == View.VISIBLE && accDecor.getAlpha() == 1f,
                 "M1b Async QR capture unsuspends AccountPanel behind NetdiskQrBubble");
@@ -1047,8 +1250,10 @@ public final class R5DialogStylerChecks {
         Button doneBtn = filterDlg2.getButton(-2);
         doneBtn.requestFocus();
         doneBtn.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_UP));
-        View year2Pill = filterDlg2.getWindow().getDecorView().findViewWithTag("video-filter-opt:year:2");
-        View year0Pill = filterDlg2.getWindow().getDecorView().findViewWithTag("video-filter-opt:year:0");
+        View year2Pill =
+                filterDlg2.getWindow().getDecorView().findViewWithTag("video-filter-opt:year:2");
+        View year0Pill =
+                filterDlg2.getWindow().getDecorView().findViewWithTag("video-filter-opt:year:0");
         check(
                 year0Pill.hasFocus() && selMap2.isEmpty(),
                 "C4d Footer DPAD_UP returns to selected pill in last row without mutating selections");
@@ -1060,20 +1265,23 @@ public final class R5DialogStylerChecks {
         filterDlg2.dismiss();
         Handler.clearPending();
 
-        // Challenge 5: TvDanmuSearchDialog must NOT nest TvScrollView inside AppDialog's TvScrollView
-        DandanplayProvider dandan =
-                new DandanplayProvider("https://example.invalid", "", "");
+        // Challenge 5: TvDanmuSearchDialog must NOT nest TvScrollView inside AppDialog's
+        // TvScrollView
+        DandanplayProvider dandan = new DandanplayProvider("https://example.invalid", "", "");
         android.app.Dialog danmuDlg =
                 TvDanmuSearchDialog.show(a, dandan, "测试剧集", "第01集", 1, cand -> {});
         View danmuDecor = danmuDlg.getWindow().getDecorView();
         int maxNesting = maxTvScrollViewNesting(danmuDecor, 0);
         check(
                 maxNesting == 1,
-                "C5 TvDanmuSearchDialog has zero nested TvScrollView (max nesting=" + maxNesting + ")");
+                "C5 TvDanmuSearchDialog has zero nested TvScrollView (max nesting="
+                        + maxNesting
+                        + ")");
         danmuDlg.dismiss();
         Handler.clearPending();
 
-        // Challenge 2 & Reviewer Minor 3: LanCatPawRelay Connection: close, Host 403, chunked rewrite
+        // Challenge 2 & Reviewer Minor 3: LanCatPawRelay Connection: close, Host 403, chunked
+        // rewrite
         byte[] reqNoConn =
                 ("GET /status HTTP/1.1\r\nHost: 127.0.0.1:45678\r\n\r\n")
                         .getBytes(StandardCharsets.ISO_8859_1);
@@ -1113,7 +1321,8 @@ public final class R5DialogStylerChecks {
                 "M3 LanCatPawRelay rewrites chunked text body with updated hex chunk length");
 
         int[] upstreamHits = {0};
-        try (ServerSocket mockUpstream = new ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))) {
+        try (ServerSocket mockUpstream =
+                new ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))) {
             int upPort = mockUpstream.getLocalPort();
             Thread upThread =
                     new Thread(
@@ -1125,13 +1334,21 @@ public final class R5DialogStylerChecks {
                                         InputStream in = s.getInputStream();
                                         byte[] buf = new byte[2048];
                                         int n = in.read(buf);
-                                        String req = n > 0 ? new String(buf, 0, n, StandardCharsets.ISO_8859_1) : "";
+                                        String req =
+                                                n > 0
+                                                        ? new String(
+                                                                buf,
+                                                                0,
+                                                                n,
+                                                                StandardCharsets.ISO_8859_1)
+                                                        : "";
                                         OutputStream out = s.getOutputStream();
                                         out.write(
                                                 ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
                                                         .getBytes(StandardCharsets.ISO_8859_1));
                                         out.flush();
-                                        // Only close if Connection: close was forwarded; otherwise keep open (hang!)
+                                        // Only close if Connection: close was forwarded; otherwise
+                                        // keep open (hang!)
                                         if (req.toLowerCase(java.util.Locale.ROOT)
                                                 .contains("connection: close")) {
                                             s.close();
@@ -1179,7 +1396,9 @@ public final class R5DialogStylerChecks {
                     byte[] respBuf = new byte[1024];
                     int total = 0;
                     int r;
-                    while ((r = evilCli.getInputStream().read(respBuf, total, respBuf.length - total))
+                    while ((r =
+                                    evilCli.getInputStream()
+                                            .read(respBuf, total, respBuf.length - total))
                             >= 0) {
                         total += r;
                     }
@@ -1192,7 +1411,41 @@ public final class R5DialogStylerChecks {
         }
     }
 
+    private static void checkAccountEngineReload() throws Exception {
+        MainActivity a = createHost(960, 540, 1f);
+        setField(a, "engines", new LinkedHashMap<String, SourceEngine>());
+        setField(a, "engineInitializations", new SingleFlight<SourceEngine>());
+        Cms.Site site = new Cms.Site();
+        site.key = "fixture-current";
+        site.api = "https://fixture.invalid/catalog";
+        site.type = 1;
+        SourceEngine original = new JsonCmsEngine(site);
+        a.engines.put(site.key, original);
+        a.engines.put("fixture-idle", new JsonCmsEngine(site));
+        a.current = new MainActivity.Screen(() -> {});
+        a.current.player = true;
+        Field field = Unsafe.class.getDeclaredField("theUnsafe");
+        field.setAccessible(true);
+        a.playbackControls =
+                (PlaybackControls)
+                        ((Unsafe) field.get(null)).allocateInstance(PlaybackControls.class);
+        setField(a.playbackControls, "site", site);
+        check(
+                SourceController.evictIdleVodEnginesForCookieSync(a) == 1
+                        && !a.engines.containsKey("fixture-idle")
+                        && SourceController.engine(a, site) == original,
+                "sync retires an idle engine while preserving the current player's live engine");
+        a.current.player = false;
+        a.playbackControls = null;
+        SourceEngine reloaded = SourceController.engine(a, site);
+        check(
+                reloaded != original && SourceController.engine(a, site) == reloaded,
+                "the first later playback gets a new engine and subsequent lookups reuse it");
+    }
+
     public static void main(String[] args) throws Exception {
+        checkAccountEngineReload();
+        checkQrAccountOwnership();
         Path root = Paths.get(args.length > 0 ? args[0] : ".").toAbsolutePath().normalize();
         MainActivity a = createHost(960, 540, 1.0f);
         testToggleExclusionAndCapsuleDrawable(a);

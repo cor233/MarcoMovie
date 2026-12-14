@@ -47,28 +47,77 @@ public final class TvAppleOverhaulChecks {
                         == TvGlassTier.TIER_BALANCED,
                 "Manual Cinema on low-RAM TV safely caps at TIER_BALANCED");
 
-        org.json.JSONArray movies = new org.json.JSONArray()
-                .put(new org.json.JSONObject().put("id", 7).put("media_type", "movie").put("title", "同名").put("release_date", "2019-01-01"))
-                .put(new org.json.JSONObject().put("id", 9).put("media_type", "movie").put("title", "同名").put("release_date", "2024-02-01"));
-        check(TmdbArtwork.match(movies, "同名", "2024", false).getInt("id") == 9, "TMDB matches exact title and release year");
-        check(TmdbArtwork.match(movies, "同名", "", false) == null, "ambiguous remakes without a year are skipped");
-        check(TmdbArtwork.match(movies, "同名续集", "2024", false) == null, "TMDB rejects partial title");
-        org.json.JSONArray gallery = new org.json.JSONArray()
-                .put(new org.json.JSONObject().put("width", 1920).put("height", 1080).put("iso_639_1", "zh").put("file_path", "/cover.jpg"))
-                .put(new org.json.JSONObject().put("width", 3840).put("height", 2160).put("file_path", "/landscape.jpg"))
-                .put(new org.json.JSONObject().put("width", 1920).put("height", 1080).put("file_path", "//other.example/file.jpg"));
+        org.json.JSONArray movies =
+                new org.json.JSONArray()
+                        .put(
+                                new org.json.JSONObject()
+                                        .put("id", 7)
+                                        .put("media_type", "movie")
+                                        .put("title", "同名")
+                                        .put("release_date", "2019-01-01"))
+                        .put(
+                                new org.json.JSONObject()
+                                        .put("id", 9)
+                                        .put("media_type", "movie")
+                                        .put("title", "同名")
+                                        .put("release_date", "2024-02-01"));
+        check(
+                TmdbArtwork.match(movies, "同名", "2024", false).getInt("id") == 9,
+                "TMDB matches exact title and release year");
+        check(
+                TmdbArtwork.match(movies, "同名", "", false) == null,
+                "ambiguous remakes without a year are skipped");
+        check(
+                TmdbArtwork.match(movies, "同名续集", "2024", false) == null,
+                "TMDB rejects partial title");
+        org.json.JSONArray gallery =
+                new org.json.JSONArray()
+                        .put(
+                                new org.json.JSONObject()
+                                        .put("width", 1920)
+                                        .put("height", 1080)
+                                        .put("iso_639_1", "zh")
+                                        .put("file_path", "/cover.jpg"))
+                        .put(
+                                new org.json.JSONObject()
+                                        .put("width", 3840)
+                                        .put("height", 2160)
+                                        .put("file_path", "/landscape.jpg"))
+                        .put(
+                                new org.json.JSONObject()
+                                        .put("width", 1920)
+                                        .put("height", 1080)
+                                        .put("file_path", "//other.example/file.jpg"));
         TmdbArtwork.Images images = TmdbArtwork.rank(gallery);
-        check(images.ranked.size() == 2 && images.ranked.get(0).endsWith("/original/cover.jpg"), "TMDB prefers high resolution localized art");
-        check(images.ranked.get(1).endsWith("/original/landscape.jpg"), "TMDB includes textless original backdrops");
-        gallery.put(new org.json.JSONObject().put("width", 1280).put("height", 720).put("iso_639_1", "zh").put("file_path", "/small.jpg"));
-        gallery.put(new org.json.JSONObject().put("width", 1500).put("height", 2250).put("file_path", "/portrait.jpg"));
+        check(
+                images.ranked.size() == 2 && images.ranked.get(0).endsWith("/original/cover.jpg"),
+                "TMDB prefers high resolution localized art");
+        check(
+                images.ranked.get(1).endsWith("/original/landscape.jpg"),
+                "TMDB includes textless original backdrops");
+        gallery.put(
+                new org.json.JSONObject()
+                        .put("width", 1280)
+                        .put("height", 720)
+                        .put("iso_639_1", "zh")
+                        .put("file_path", "/small.jpg"));
+        gallery.put(
+                new org.json.JSONObject()
+                        .put("width", 1500)
+                        .put("height", 2250)
+                        .put("file_path", "/portrait.jpg"));
         images = TmdbArtwork.rank(gallery);
-        check(images.ranked.size() == 3 && images.ranked.get(2).endsWith("/small.jpg"),
+        check(
+                images.ranked.size() == 3 && images.ranked.get(2).endsWith("/small.jpg"),
                 "HD textless art precedes small localized art and portrait cards are excluded");
-        String trace = "\"other\" prio=5\n  at other.example.Foo.run(Foo.java:1)\n\"main\" prio=5\n  at app.example.Sample.line(Sample.java:30)\n"
-                + "  at https://invalid.example/secrets(args)\n\"worker\" prio=5\n  at x.Other.run(Native Method)";
-        check(CrashReportStore.mainThreadFrames(new java.io.ByteArrayInputStream(trace.getBytes("UTF-8")))
-                .equals("\n  at app.example.Sample.line"), "ANR excerpts preserve only main-thread method names");
+        String trace =
+                "\"other\" prio=5\n  at other.example.Foo.run(Foo.java:1)\n\"main\" prio=5\n  at app.example.Sample.line(Sample.java:30)\n"
+                        + "  at https://invalid.example/secrets(args)\n\"worker\" prio=5\n  at x.Other.run(Native Method)";
+        check(
+                CrashReportStore.mainThreadFrames(
+                                new java.io.ByteArrayInputStream(trace.getBytes("UTF-8")))
+                        .equals("\n  at app.example.Sample.line"),
+                "ANR excerpts preserve only main-thread method names");
 
         // 2. TvFocusSound PCM WAV synthesis & throttle
         byte[] tickWav = TvFocusSound.buildTickWavBytes(false);
@@ -143,6 +192,23 @@ public final class TvAppleOverhaulChecks {
                 downTarget == expectedAnchor,
                 "Scrolling down anchors card near 43% golden band (got " + downTarget + ")");
 
+        // Two visible rows at 100..175 and 185..280, with neighbors ending at 88
+        // and starting at 310. Touching an edge still counts as a visible row.
+        check(
+                TvScrollView.ViewportLinearLayout.sameRange(89, 309, 88, 175, 185, 310),
+                "Sub-row scrolling reuses the same visible children");
+        check(
+                TvScrollView.ViewportLinearLayout.sameRange(175, 185, 88, 175, 185, 310),
+                "Rows at either viewport edge remain visible");
+        check(
+                !TvScrollView.ViewportLinearLayout.sameRange(88, 309, 88, 175, 185, 310)
+                        && !TvScrollView.ViewportLinearLayout.sameRange(89, 310, 88, 175, 185, 310),
+                "Touching an adjacent row from either direction refreshes its display list");
+        check(
+                !TvScrollView.ViewportLinearLayout.sameRange(176, 309, 88, 175, 185, 310)
+                        && !TvScrollView.ViewportLinearLayout.sameRange(89, 184, 88, 175, 185, 310),
+                "Leaving the first or last visible row invalidates the cached span");
+
         // 6. Source wiring & Prefs invariant checks
         check(Prefs.KEYS.length == 46, "Prefs.KEYS.length stays strictly 46");
         check(
@@ -205,7 +271,8 @@ public final class TvAppleOverhaulChecks {
                                 || (searchSrc.contains(
                                                 "tvReservedSuggestZone.addView(tvLeftSuggestionScroll,")
                                         && searchSrc.contains("tvPinyinSlot = new FrameLayout(")
-                                        && searchSrc.contains("left.addView(tvReservedSuggestZone,"))),
+                                        && searchSrc.contains(
+                                                "left.addView(tvReservedSuggestZone,"))),
                 "TV search clips horizontal scrollers and keeps fixed candidate slots above the keys");
 
         String posterCardSrc =
@@ -478,9 +545,13 @@ public final class TvAppleOverhaulChecks {
         check(
                 bubbleSrc.contains("final int bubbleSide = a.dp(204);")
                         && bubbleSrc.contains("card.setPadding(pad, pad, pad, pad);")
+                        && bubbleSrc.contains(
+                                "card.addView(qrIv, new LinearLayout.LayoutParams(qrSize, qrSize))")
+                        && bubbleSrc.contains("card.addView(statusTv, captionLp)")
+                        && bubbleSrc.contains("captionLp.topMargin = captionGap")
                         && stylerSrc.contains("compactStandaloneQrDialogToSquare(")
                         && stylerSrc.contains("final int squareSide = a.dp(212);"),
-                "Netdisk QR popups enforce compact 1:1 square layout with equal four-side margins");
+                "Netdisk QR image stays square with the status in its own row below the code");
 
         // 9. Unified 10-drive first-class cards, pikpak routing, accurate detection & cleanup
         String accountSrc =

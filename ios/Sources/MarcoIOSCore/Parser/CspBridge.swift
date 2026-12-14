@@ -129,9 +129,17 @@ public final class CspBridge: @unchecked Sendable {
             || isDoubanSearchUtilitySite(site)
             || isDoubanSite(site)
             || isMyDriveSite(site)
+            || (isExternalLibrarySite(site) && !site.isExternalMediaLibrary)
             || lowerApi.hasPrefix("csp_douban")
+            || lowerApi.hasPrefix("csp_newdouban")
             || name.contains("片单")
             || name.contains("扫码")
+    }
+
+    /// True when `site` is either a configured native external media library or a TVBox
+    /// external media library CSP marker (`csp_EmbyGuard`, `csp_AListGuard`, `csp_WebDAVGuard`).
+    public static func isExternalLibrarySite(_ site: CmsSite) -> Bool {
+        site.isExternalLibrarySite
     }
 
     /// True when `site` is a directly browseable & playable VOD/script/netdisk
@@ -140,12 +148,24 @@ public final class CspBridge: @unchecked Sendable {
         site.supported && !isGuideOrDirectorySite(site)
     }
 
+    public static func isDoubanApi(_ rawApi: String) -> Bool {
+        let lower = rawApi.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        if lower == "csp_newdouban" || lower == "csp_newdoubanguard" {
+            return true
+        }
+        return CmsSite.cspVariantCandidates(lower).contains { cand in
+            cand == "csp_douban"
+                || cand == "csp_newdouban"
+                || cand.contains("doudou")
+                || cand.contains("douban")
+        }
+    }
+
     public static func isDoubanSite(_ site: CmsSite) -> Bool {
         if isBannerNoticeSite(site) { return true }
-        let lowerApi = site.api.lowercased()
         let lowerName = site.name.lowercased()
-        return lowerApi.contains("doudou")
-            || lowerApi.contains("douban")
+        return isDoubanApi(site.api)
             || lowerName.contains("豆豆")
             || lowerName.contains("豆瓣")
     }
@@ -179,10 +199,20 @@ public final class CspBridge: @unchecked Sendable {
             || lowerName.contains("配置中心")
     }
 
+    public static func isBiliApi(_ rawApi: String) -> Bool {
+        let lower = rawApi.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        if lower == "csp_biliys" || lower == "csp_biliysguard" || lower == "csp_biliguard" {
+            return true
+        }
+        return CmsSite.cspVariantCandidates(lower).contains { cand in
+            cand == "csp_bili" || cand == "csp_biliys" || cand.contains("bili")
+        }
+    }
+
     public static func isBiliSite(_ site: CmsSite) -> Bool {
-        let lowerApi = site.api.lowercased()
         let lowerKey = site.key.lowercased()
-        return lowerApi.contains("bili") || lowerKey.contains("bili")
+        return isBiliApi(site.api) || lowerKey.contains("bili")
     }
 
     public static func isFirstAidSite(_ site: CmsSite) -> Bool {
@@ -409,6 +439,7 @@ public final class CspBridge: @unchecked Sendable {
     public static func structuredBackendsForSite(_ site: CmsSite) -> [BackendEndpoint] {
         let explicitApp = isExplicitAppApi(site)
         if (!explicitApp && (site.isGuardPortedSource || isNetdiskSite(site)))
+            || isExternalLibrarySite(site)
             || CspRuleEngines.supports(site)
             || isBiliSite(site)
             || isDoubanSite(site)
@@ -426,7 +457,7 @@ public final class CspBridge: @unchecked Sendable {
         let isHtmlSiteExt: Bool = {
             if explicitApp { return false }
             guard let re = try? NSRegularExpression(
-                pattern: #"^csp_(?:libvio|newcz|sixv.*|s_zps.*|wogg.*|seedhub.*|ypanso.*|bpanso.*|kkss.*|uuss.*|push.*)$"#,
+                pattern: #"^csp_(?:libvio|newcz|sixv.*|xb6v.*|dy6v.*|6v.*|guanying.*|ainewguanying.*|s_zps.*|wogg.*|seedhub.*|ypanso.*|bpanso.*|kkss.*|uuss.*|push.*)$"#,
                 options: [.caseInsensitive]
             ) else { return false }
             return re.firstMatch(in: trimmedApi, range: NSRange(trimmedApi.startIndex..., in: trimmedApi)) != nil

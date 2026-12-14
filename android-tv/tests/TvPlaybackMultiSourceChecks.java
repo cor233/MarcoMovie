@@ -28,6 +28,137 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class TvPlaybackMultiSourceChecks {
     private static int passed = 0;
 
+    private static void testNetdiskSharePages() throws Exception {
+        for (String address :
+                new String[] {
+                    "PAN.QUARK.CN/s/Sample01?p=code#/list",
+                    "drive.uc.cn/s/Sample01/",
+                    "fast.uc.cn/s/Sample01",
+                    "www.alipan.com/s/Sample01/folder/Folder2",
+                    "www.aliyundrive.com/s/Sample01",
+                    "pan.baidu.com/s/1Sample_-",
+                    "pan.baidu.com/share/init?surl=Sample",
+                    "yun.baidu.com/wap/link?uk=1&shareid=42",
+                    "cloud.189.cn/t/Sample",
+                    "cloud.189.cn/web/share?a=1&code=Sample",
+                    "caiyun.139.com/m/i?Sample",
+                    "yun.139.com/w/i/Sample",
+                    "123pan.com/s/Sample-1.html",
+                    "www.123912.com/s/Sample-1",
+                    "pan.xunlei.com/s/Sample01",
+                    "115cdn.com/s/Sample",
+                    "mypikpak.com/s/Sample",
+                    "pan.quark.cn/s/Sample01|User-Agent=TV Test",
+                    "drive.uc.cn/s/Sample@Referer=fixture"
+                }) {
+            check(Cms.isNetdiskSharePage("https://" + address), "share viewer: " + address);
+        }
+        for (String address :
+                new String[] {
+                    "pan.quark.cn/download/opaque?sign=example",
+                    "drive.uc.cn/api/file?id=12",
+                    "pan.baidu.com/share/download?shareid=12",
+                    "pan.baidu.com/share/init?other=shareid=1",
+                    "cloud.189.cn/web/share?decode=Example",
+                    "caiyun.139.com/m/index",
+                    "pan.quark.cn/s/Sample/stream.mp4",
+                    "pan.quark.cn/s/movie.mkv",
+                    "pan.quark.cn/s/",
+                    "www.alipan.com/s/Sample/download",
+                    "cdn.quark.cn/s/Sample",
+                    "pan.quark.cn.example.test/s/Sample",
+                    "stream.example.test/proxy?url=https://pan.quark.cn/s/Sample",
+                    "stream.example.test/get|Referer=https://drive.uc.cn/s/Sample"
+                }) {
+            check(
+                    !Cms.isNetdiskSharePage("https://" + address),
+                    "keep direct or unrelated address: " + address);
+        }
+        check(
+                !Cms.isNetdiskSharePage(null) && !Cms.isNetdiskSharePage("netdisk://file"),
+                "non-HTTP episode IDs do not match a share landing page");
+    }
+
+    private static final class PlayerFixture extends com.github.catvod.crawler.Spider {
+        private final Object[] replies;
+        int calls;
+
+        PlayerFixture(Object... replies) {
+            this.replies = replies;
+        }
+
+        @Override
+        public String playerContent(String flag, String id, List<String> vipFlags)
+                throws Exception {
+            Object reply = replies[calls++];
+            if (reply instanceof Exception) throw (Exception) reply;
+            return (String) reply;
+        }
+    }
+
+    private static void testSpiderShareResponse() throws Exception {
+        String share = "https://" + "pan.quark.cn/s/Sample";
+        String direct = "https://media.example.test/fetch?id=1&sign=fixture";
+        PlayerFixture missing = new PlayerFixture("", null);
+        check(
+                new org.json.JSONObject(CspEngine.resolveSpiderPlayer(missing, "", share))
+                                .getString("url")
+                                .isEmpty()
+                        && missing.calls == 2,
+                "empty spider response must not play the original share page");
+        check(
+                new org.json.JSONObject(
+                                CspEngine.resolveSpiderPlayer(new PlayerFixture(share), "", direct))
+                        .getString("url")
+                        .isEmpty(),
+                "a spider-returned raw share stays unresolved even with a direct input");
+        for (String url : new String[] {direct, "magnet:?xt=urn:btih:fixture"}) {
+            check(
+                    new org.json.JSONObject(
+                                    CspEngine.resolveSpiderPlayer(
+                                            new PlayerFixture(null, ""), "", url))
+                            .getString("url")
+                            .equals(url),
+                    "empty spider retains valid direct episode fallback");
+        }
+        check(
+                new org.json.JSONObject(
+                                CspEngine.resolveSpiderPlayer(
+                                        new PlayerFixture("", direct), "", share))
+                        .getString("url")
+                        .equals(direct),
+                "retry can resolve a share to an extensionless URL");
+        PlayerFixture denied = new PlayerFixture(new IOException("请登录后重试"));
+        org.json.JSONObject login =
+                new org.json.JSONObject(CspEngine.resolveSpiderPlayer(denied, "", direct));
+        check(
+                denied.calls == 1
+                        && login.getString("url").isEmpty()
+                        && PlaybackFailure.requiresNetdiskLogin(login.getString("msg")),
+                "explicit login exception stops before a second invocation or direct fallback");
+        IOException failed = new IOException("temporary network failure");
+        try {
+            CspEngine.resolveSpiderPlayer(new PlayerFixture(failed, failed), "", direct);
+            check(false, "a plugin error must not be converted to its input URL");
+        } catch (IOException expected) {
+            check(expected == failed, "failed retries preserve the original exception");
+        }
+        String json = new org.json.JSONObject().put("msg", "分享已取消").put("url", "").toString();
+        check(
+                json.equals(CspEngine.resolveSpiderPlayer(new PlayerFixture(json), "", share)),
+                "structured plugin failure preserves its exact response");
+        org.json.JSONObject plain =
+                new org.json.JSONObject(
+                        CspEngine.resolveSpiderPlayer(new PlayerFixture("分享已取消"), "", direct));
+        check(
+                plain.getString("url").isEmpty() && plain.getString("msg").equals("分享已取消"),
+                "plain explicit failure is not replaced by a direct input");
+        String parser = new org.json.JSONObject().put("parse", 1).put("url", share).toString();
+        check(
+                parser.equals(CspEngine.resolveSpiderPlayer(new PlayerFixture(parser), "", share)),
+                "explicit share parser requests remain intact");
+    }
+
     private static void check(boolean cond, String label) {
         if (!cond) throw new AssertionError("FAILED: " + label);
         passed++;
@@ -342,7 +473,127 @@ public final class TvPlaybackMultiSourceChecks {
                 "Legacy custom toolbar order is strictly preserved across Classic and Modern styles");
     }
 
+    private static void testSinglePassSourceMerge() throws Exception {
+        String origin = "https://first.example/catalog/config.json";
+        String source =
+                "{/* directory comment */\"sites\":[{\"key\":\"影院\",\"name\":\"影院\","
+                        + "\"type\":4,\"api\":\"./api\",\"extension_owned\":{\"n\":3},"
+                        + "\"header\":{\"X-Fixture\":\"one\"}}]}";
+        org.json.JSONObject[] decoded = new org.json.JSONObject[1];
+        Cms.Config parsed = Cms.parseConfig(source, origin, decoded);
+        check(
+                source.equals(parsed.raw)
+                        && decoded[0]
+                                        .getJSONArray("sites")
+                                        .getJSONObject(0)
+                                        .getJSONObject("extension_owned")
+                                        .getInt("n")
+                                == 3,
+                "One source decode retains raw text and extension-owned JSON for merging");
+        Cms.Config canonical = Cms.parseMergedConfig(decoded[0], origin);
+        Cms.Config reparsed = Cms.parseConfig(decoded[0].toString(), origin);
+        check(
+                canonical.raw.equals(reparsed.raw)
+                        && canonical.sites.get(0).api.equals(reparsed.sites.get(0).api)
+                        && canonical.sites.get(0).headers.equals(reparsed.sites.get(0).headers),
+                "Direct canonical merge preserves emitted JSON, base URL resolution and headers");
+        String array = "[{\"key\":\"array\",\"type\":1,\"api\":\"./api\"}]";
+        check(
+                Cms.parseConfig(array, origin, decoded).sites.size() == 1 && decoded[0] == null,
+                "Array-format subscription keeps the legacy no-raw-object merge semantics");
+        testDecodedMergeRowEquivalence();
+    }
+
+    private static void testDecodedMergeRowEquivalence() throws Exception {
+        String base = "https://sub.example/path/config.json";
+        org.json.JSONArray rows =
+                new org.json.JSONArray()
+                        .put(
+                                new org.json.JSONObject()
+                                        .put("key", "one")
+                                        .put("type", 4)
+                                        .put("api", "./t4")
+                                        .put("jar", "./a.jar;md5;abc")
+                                        .put("parse", 1)
+                                        .put(
+                                                "header",
+                                                new org.json.JSONObject()
+                                                        .put("X-Custom", "t4")
+                                                        .put("User-Agent", "old")
+                                                        .put("Connection", "unsafe"))
+                                        .put(
+                                                "ext",
+                                                new org.json.JSONObject()
+                                                        .put("url", "../dir")
+                                                        .put("ua", "ext")))
+                        .put(
+                                new org.json.JSONObject()
+                                        .put("key", "two")
+                                        .put("type", 4)
+                                        .put("api", "csp_Two")
+                                        .put("jar", "./a.jar;md5;abc")
+                                        .put("jx", 1)
+                                        .put("searchable", 0))
+                        .put(
+                                new org.json.JSONObject()
+                                        .put("key", "three")
+                                        .put("api", "./feed.xml")
+                                        .put("ua", "synthetic")
+                                        .put("playUrl", "https://explicit.example/"));
+        org.json.JSONObject src = new org.json.JSONObject().put("sites", rows);
+        org.json.JSONObject[] obj = new org.json.JSONObject[1];
+        Cms.Config source = Cms.parseConfig(src.toString(), base, obj);
+        org.json.JSONArray outRows = obj[0].getJSONArray("sites");
+        java.util.List<Cms.Site> decoded = new java.util.ArrayList<>();
+        for (int i = 0; i < source.sites.size(); i++) {
+            Cms.Site site = source.sites.get(i);
+            org.json.JSONObject row = outRows.getJSONObject(i);
+            row.put("key", site.key + "::12345678")
+                    .put("name", site.name)
+                    .put("group", "合并")
+                    .put("type", site.type)
+                    .put("api", site.api);
+            if (!site.jar.isEmpty()) row.put("jar", site.jar);
+            decoded.add(i == 2 ? null : site);
+        }
+        // The first source had parse/jx enabled but no own parser. Another subscription supplies
+        // one.
+        obj[0].put(
+                "parses",
+                new org.json.JSONArray()
+                        .put(
+                                new org.json.JSONObject()
+                                        .put("type", 1)
+                                        .put("url", "https://merged-parse.example/")));
+        String mergedOrigin = "marco-tv-multi://test";
+        Cms.Config reference = Cms.parseConfig(obj[0].toString(), mergedOrigin);
+        Cms.Config merged = Cms.parseMergedConfig(obj[0], mergedOrigin, decoded);
+        check(
+                merged.raw.equals(reference.raw),
+                "merging decoded source rows preserves exact exported JSON");
+        for (int i = 0; i < reference.sites.size(); i++) {
+            Cms.Site a = merged.sites.get(i), b = reference.sites.get(i);
+            check(
+                    a.key.equals(b.key)
+                            && a.originalKey.equals(b.originalKey)
+                            && a.originalApi.equals(b.originalApi)
+                            && a.api.equals(b.api)
+                            && a.jar.equals(b.jar)
+                            && a.name.equals(b.name)
+                            && a.group.equals(b.group)
+                            && a.type == b.type
+                            && a.playUrl.equals(b.playUrl)
+                            && a.requiresParser == b.requiresParser
+                            && a.searchable == b.searchable
+                            && a.headers.equals(b.headers)
+                            && String.valueOf(a.ext).equals(String.valueOf(b.ext)),
+                    "canonical merge matches reparse for type, identities, origin, parser, ext and headers "
+                            + i);
+        }
+    }
+
     private static void testMultiSourceStoreContracts(File rootDir) throws Exception {
+        testWarehouseJarOwnership(new File(rootDir, "warehouse_jar_ownership"));
         // ---- Scenario 1: Two subscriptions A & B with IDENTICAL site key="same" and name="同名影视"
         // ----
         File s1Dir = new File(rootDir, "scenario1_conflict");
@@ -665,14 +916,56 @@ public final class TvPlaybackMultiSourceChecks {
             if (s.api.contains("bigB.test")) countB++;
         }
         check(
-                large.config.sites.size() == 3000
-                        && countA == 1500
-                        && countB == 1500,
+                large.config.sites.size() == 3000 && countA == 1500 && countB == 1500,
                 "Complete effective search pool contains 1500+1500 sites (got "
                         + countA
                         + "+"
                         + countB
                         + ")");
+    }
+
+    private static void testWarehouseJarOwnership(File dir) throws Exception {
+        ConfigLibrary library = new ConfigLibrary(dir);
+        TvMultiSourceStore store = new TvMultiSourceStore(dir);
+        for (String name : new String[] {"one", "two", "none"}) {
+            org.json.JSONArray sites = new org.json.JSONArray();
+            for (String variant : new String[] {"override", "inherit"}) {
+                org.json.JSONObject row =
+                        new org.json.JSONObject()
+                                .put("key", variant)
+                                .put("name", name + "-" + variant)
+                                .put("type", 3)
+                                .put("api", "csp_Test");
+                if ("override".equals(variant)) row.put("jar", "./site.jar");
+                sites.put(row);
+            }
+            org.json.JSONObject root = new org.json.JSONObject().put("sites", sites);
+            if (!"none".equals(name)) root.put("spider", "./default.jar");
+            String origin = "https://" + name + ".example/config.json";
+            Cms.Config standalone = Cms.parseConfig(root.toString(), origin);
+            check(
+                    standalone.sites.get(0).defaultJar(standalone).equals(standalone.spider),
+                    "A standalone site may fall back to its own subscription");
+            store.registerSubscription(library, root.toString(), origin, name, true, 1000L);
+        }
+        Cms.Config merged = store.buildEffectiveConfig(library, "", (cfg, site) -> true).config;
+        check(merged.sites.size() == 6, "Keep same-key plugin sites from all three warehouses");
+        for (Cms.Config cfg :
+                new Cms.Config[] {merged, Cms.parseConfig(merged.raw, merged.origin)}) {
+            for (Cms.Site site : cfg.sites) {
+                String[] parts = site.name.split("-");
+                String base = "https://" + parts[0] + ".example/";
+                boolean ownDefault = !"none".equals(parts[0]);
+                boolean override = "override".equals(parts[1]);
+                String primary =
+                        override ? base + "site.jar" : ownDefault ? base + "default.jar" : "";
+                String alternate = override && ownDefault ? base + "default.jar" : "";
+                check(
+                        site.primaryJar(cfg).equals(primary)
+                                && site.defaultJar(cfg).equals(alternate),
+                        "A merged site must never obtain another warehouse's JAR: " + site.name);
+            }
+        }
     }
 
     private static void testPostReviewReworkCounterexamples(File rootDir) throws Exception {
@@ -4613,7 +4906,8 @@ public final class TvPlaybackMultiSourceChecks {
                     rerouted.startsWith("http://127.0.0.1:9978/proxy?do=quark&id=abc"),
                     "R13.3: reroutes /proxy?do=quark from dead loopback port to LocalProxy 9978");
 
-            // 4. ensureReachablePlayableUrl promotes Quality #1 & preserves top-level Cookie/UA/Referer
+            // 4. ensureReachablePlayableUrl promotes Quality #1 & preserves top-level
+            // Cookie/UA/Referer
             Cms.Site quarkSite = new Cms.Site();
             quarkSite.key = "wogg_quark";
             quarkSite.name = "木偶哥哥|网盘";
@@ -4652,7 +4946,8 @@ public final class TvPlaybackMultiSourceChecks {
                             && "TestAgent/1.0".equals(ep.headers.get("User-Agent")),
                     "R13.4b: applyCandidateHeaders preserves top-level netdisk Cookie/Referer/UA on quality fallback");
 
-            // 5. Context-aware 4-arg canAutoHopToLine: allows 夸克GO原画 -> 夸克原画, blocks QR & cross-drive
+            // 5. Context-aware 4-arg canAutoHopToLine: allows 夸克GO原画 -> 夸克原画, blocks QR &
+            // cross-drive
             Cms.Line quarkGo = new Cms.Line();
             quarkGo.name = "夸克GO原画";
             Cms.Line quarkPreview = new Cms.Line();
@@ -4703,7 +4998,7 @@ public final class TvPlaybackMultiSourceChecks {
                     "R13.7: Tier-2 allows cloud->cloud non-GO non-QR fallback on same video (UC -> 夸克预覧画质)");
             check(
                     !PlaybackController.canAutoHopCrossDriveFallback(
-                            quarkSite, ucLine, quarkGo, qpEp)
+                                    quarkSite, ucLine, quarkGo, qpEp)
                             && !PlaybackController.canAutoHopCrossDriveFallback(
                                     quarkSite, ucLine, quarkQr, qrEp),
                     "R13.7b: Tier-2 refuses GO-proxy and QR/login lines");
@@ -4717,17 +5012,290 @@ public final class TvPlaybackMultiSourceChecks {
         }
     }
 
+    private static void testPlaybackFallbackProbeLimit() {
+        Cms.Site site = new Cms.Site();
+        site.key = "multi";
+        for (int playRequest = 0; playRequest < 2; playRequest++) {
+            PlaybackController.PlayerProbeBudget budget =
+                    new PlaybackController.PlayerProbeBudget();
+            check(
+                    budget.remember(site, "原画", "old-id")
+                            && !budget.remember(site, "原画", "old-id")
+                            && budget.remember(site, "原画", "refreshed-id"),
+                    "a manual play request can resolve the primary and a changed detail ID once");
+            int siblingCalls = 0;
+            for (int i = 0; i < 80; i++) {
+                if (budget.takeBackup(site, "线路" + (i / 2), "id-" + (i / 2), true)) {
+                    siblingCalls++;
+                }
+            }
+            check(
+                    siblingCalls == 2 && !budget.hasBackup(true) && budget.hasBackup(false),
+                    "80 broken or duplicate siblings leave one call for the same-site search");
+            check(
+                    !budget.takeBackup(site, "原画", "old-id", false)
+                            && !budget.takeBackup(site, "原画", "refreshed-id", false)
+                            && !budget.takeBackup(site, "线路0", "id-0", false)
+                            && budget.takeBackup(site, "原画", "new-search-id", false),
+                    "search skips earlier targets and gets to probe its preferred new episode ID");
+            for (int i = 0; i < 80; i++) {
+                if (budget.takeBackup(site, "搜索结果" + i, "search-" + i, false)) {
+                    throw new AssertionError("search exceeded shared three-backup limit");
+                }
+            }
+        }
+        PlaybackController.PlayerProbeBudget local = new PlaybackController.PlayerProbeBudget();
+        int calls = 0;
+        for (int i = 0; i < 80; i++) {
+            if (local.takeBackup(site, "线路" + i, "failed-id-" + i, false)) calls++;
+        }
+        check(calls == 3, "nonsearchable sources can spend all three attempts on their siblings");
+    }
+
+    private static void testExpiredPlaybackRecovery() throws Exception {
+        Cms.Site site = new Cms.Site();
+        site.api = "csp_test";
+        Cms.Line first = new Cms.Line();
+        first.name = "原画";
+        Cms.Episode original = new Cms.Episode();
+        original.media
+                .put("_lineHopCount", 1)
+                .put("_triedLines", new org.json.JSONArray().put(first.name))
+                .put("_freshReResolve", true)
+                .put("_ioReconnectCount", 2)
+                .put("_eofReconnectCount", 3);
+        // A real detail refresh returns new episodes and player() returns another new episode.
+        Cms.Episode fresh = new Cms.Episode();
+        MediaOptions.copyRecoveryState(original, fresh);
+        org.json.JSONObject response =
+                new org.json.JSONObject().put("url", "https://media.test/expired.mp4");
+        Cms.Episode resolved = PlaybackController.pluginEpisode(site, fresh, response);
+        check(
+                !PlaybackController.shouldFreshReResolveOriginalLine(
+                                site, first, resolved, false, 0, null)
+                        && resolved.media.getInt("_lineHopCount") == 1
+                        && first.name.equals(
+                                resolved.media.getJSONArray("_triedLines").getString(0))
+                        && resolved.media.getInt("_ioReconnectCount") == 2
+                        && resolved.media.getInt("_eofReconnectCount") == 3,
+                "fresh detail + player response preserves attempted lines and exhausted"
+                        + " reconnects");
+        MediaOptions.copyRecoveryState(null, fresh);
+        resolved = PlaybackController.pluginEpisode(site, fresh, response);
+        check(
+                !resolved.media.has("_freshReResolve")
+                        && !resolved.media.has("_triedLines")
+                        && !resolved.media.has("_lineHopCount")
+                        && !resolved.media.has("_ioReconnectCount")
+                        && !resolved.media.has("_eofReconnectCount"),
+                "explicit replay with a cached episode gets a new retry budget");
+        org.json.JSONObject auth = new org.json.JSONObject().put("tip", "请扫码登录");
+        try {
+            PlaybackController.pluginEpisode(
+                    site,
+                    fresh,
+                    new org.json.JSONObject().put("url", "episode-id").put("msg", "请先登录"));
+            throw new AssertionError("unresolved episode IDs must not trigger more login dialogs");
+        } catch (PlaybackController.LoginRequired expected) {
+            check("请先登录".equals(expected.getMessage()), "opaque ID cannot mask a login request");
+        }
+        try {
+            PlaybackController.pluginEpisode(site, fresh, auth);
+            throw new AssertionError(
+                    "empty playback URL with explicit login request must stop resolution");
+        } catch (PlaybackController.LoginRequired expected) {
+            check(
+                    "请扫码登录".equals(expected.getMessage()),
+                    "login challenge stops recovery with the original message");
+        }
+        check(
+                PlaybackController.pluginEpisode(
+                                        site, fresh, new org.json.JSONObject().put("msg", "资源已失效"))
+                                .url
+                                .isEmpty()
+                        && !PlaybackController.pluginEpisode(
+                                        site,
+                                        fresh,
+                                        auth.put("url", "https://media.test/working.mp4"))
+                                .url
+                                .isEmpty(),
+                "ordinary expired result can try alternatives and a playable result still opens");
+
+        Cms.Video video = new Cms.Video();
+        for (int i = 0; i < 5; i++) {
+            Cms.Line line = new Cms.Line();
+            line.name = "线路" + i;
+            Cms.Episode episode = new Cms.Episode();
+            episode.name = "第1集";
+            episode.url = "https://media.test/" + i + ".mp4";
+            line.episodes.add(episode);
+            video.lines.add(line);
+        }
+        Cms.Line line = video.lines.get(0);
+        Cms.Episode catalog = line.episodes.get(0);
+        for (int hop = 0; hop < 3; hop++) {
+            resolved = PlaybackController.pluginEpisode(site, catalog, response);
+            PlaybackController.FreshOriginalTarget next =
+                    PlaybackController.nextLineAfterPlaybackFailure(
+                            site, video, line, catalog, resolved);
+            check(
+                    next != null
+                            && next.line == video.lines.get(hop + 1)
+                            && next.episode.media.getInt("_lineHopCount") == hop + 1
+                            && next.episode.media.getJSONArray("_triedLines").length() == hop + 1,
+                    "expired decoder result advances once to a previously untried line");
+            line = next.line;
+            catalog = next.episode;
+            Cms.Episode refreshed = new Cms.Episode();
+            refreshed.name = catalog.name;
+            refreshed.url = catalog.url;
+            MediaOptions.copyRecoveryState(catalog, refreshed);
+            catalog = refreshed;
+        }
+        resolved = PlaybackController.pluginEpisode(site, catalog, response);
+        check(
+                PlaybackController.nextLineAfterPlaybackFailure(
+                                site, video, line, catalog, resolved)
+                        == null,
+                "all dead links stop after three hops, even when each detail refresh recreates episodes");
+        Cms.Episode selectedAgain = line.episodes.get(0);
+        check(
+                selectedAgain.media.getInt("_lineHopCount") == 3,
+                "cached catalog item was part of the failed request");
+        MediaOptions.copyRecoveryState(null, selectedAgain);
+        resolved = PlaybackController.pluginEpisode(site, selectedAgain, response);
+        PlaybackController.FreshOriginalTarget retry =
+                PlaybackController.nextLineAfterPlaybackFailure(
+                        site, video, line, selectedAgain, resolved);
+        check(
+                retry != null
+                        && retry.episode.media.getInt("_lineHopCount") == 1
+                        && retry.episode.media.getJSONArray("_triedLines").length() == 1,
+                "explicit retry using the same catalog item gets a fresh budget");
+    }
+
+    private static void testPendingSourceDetail() throws Exception {
+        org.json.JSONObject item =
+                new org.json.JSONObject()
+                        .put("vod_id", "fixture-work")
+                        .put("vod_name", "公开测试节目")
+                        .put("vod_play_from", "原线路")
+                        .put("vod_play_url", "待补链#第1集$  #第2集$undefined#第3集$null");
+        org.json.JSONObject listing =
+                new org.json.JSONObject().put("list", new org.json.JSONArray().put(item));
+        String pending = listing.toString();
+        check(
+                !TvDetailHost.hasPlayableLines(Cms.listing(pending).videos.get(0))
+                        && SourceController.usableDetailResponse(pending) == null,
+                "a listing with only pending targets needs the real source detail and is not reusable");
+        item.put(
+                "vod_play_list",
+                new org.json.JSONArray()
+                        .put(
+                                new org.json.JSONObject()
+                                        .put("from", "原线路")
+                                        .put("url", "第1集$待补链")
+                                        .put(
+                                                "urls",
+                                                new org.json.JSONArray()
+                                                        .put(
+                                                                new org.json.JSONObject()
+                                                                        .put("name", "待补链")
+                                                                        .put(
+                                                                                "url",
+                                                                                "opaque$id#payload"))
+                                                        .put(
+                                                                new org.json.JSONObject()
+                                                                        .put("name", "未提供")
+                                                                        .put("url", "null")))));
+        String detail = listing.toString();
+        Cms.Video actual = Cms.listing(detail).videos.get(0);
+        check(
+                TvDetailHost.hasPlayableLines(actual)
+                        && actual.lines.size() == 1
+                        && actual.lines.get(0).episodes.size() == 1
+                        && actual.lines.get(0).episodes.get(0).url.equals("opaque$id#payload")
+                        && !Cms.hasReadyLines(actual)
+                        && SourceController.usableDetailResponse(detail) == null,
+                "a real opaque target under a pending label remains available to the user but is not cached as ready");
+        item.remove("vod_play_list");
+        item.put("vod_play_url", "待补链$1#第2集$opaque$second#第3集$待補鏈");
+        Cms.Line valid = Cms.listing(listing.toString()).videos.get(0).lines.get(0);
+        check(
+                valid.episodes.size() == 2
+                        && "1".equals(valid.episodes.get(0).url)
+                        && "opaque$second".equals(valid.episodes.get(1).url),
+                "valid opaque targets keep their original display label, order and dollar delimiters");
+        check(
+                listing.toString()
+                        .equals(SourceController.usableDetailResponse(listing.toString())),
+                "a real episode alongside a pending label permits positive caching");
+        item.put("vod_play_from", "补链 待补链").put("vod_play_url", "正片$opaque-fixture-value");
+        actual = Cms.listing(listing.toString()).videos.get(0);
+        check(
+                actual.hasPendingLinkNotice
+                        && Cms.pendingLine(actual.lines.get(0))
+                        && TvDetailHost.hasPlayableLines(actual)
+                        && !Cms.hasReadyLines(actual)
+                        && SourceController.usableDetailResponse(listing.toString()) == null,
+                "a source-marked pending line retains its opaque target without being auto-selected or cached");
+        item.put("vod_play_from", "原线路").put("vod_play_url", "第1集$失效待补链");
+        actual = Cms.listing(listing.toString()).videos.get(0);
+        check(
+                actual.hasPendingLinkNotice
+                        && !TvDetailHost.hasPlayableLines(actual)
+                        && SourceController.usableDetailResponse(listing.toString()) == null,
+                "literal offline target text is not passed to a player");
+        check(
+                SourceController.usableDetailResponse("not-json") == null,
+                "a corrupt cached detail must not suppress the next source detail lookup");
+    }
+
     public static void main(String[] args) throws Exception {
+        testPendingSourceDetail();
+        testPlaybackFallbackProbeLimit();
+        testExpiredPlaybackRecovery();
         File tmpRoot =
                 args.length > 0
                         ? new File(args[0])
                         : Files.createTempDirectory("tv-playback-ms-checks-").toFile();
         tmpRoot.mkdirs();
 
+        File syncDir = new File(tmpRoot, "synced-switches");
+        ConfigLibrary library = new ConfigLibrary(syncDir);
+        TvMultiSourceStore switches = new TvMultiSourceStore(syncDir);
+        String raw = "{\"sites\":[{\"key\":\"a\",\"type\":1,\"api\":\"https://fixture.invalid/api\"}]}";
+        ConfigLibrary.Entry first = library.remember(raw, "https://first.invalid/config", "A", "", 100L);
+        ConfigLibrary.Entry second = library.remember(raw, "https://second.invalid/config", "B", "", 200L);
+        switches.applySyncedSubscription(first, true, 100L);
+        switches.applySyncedSubscription(second, false, 200L);
+        java.lang.reflect.Method export = CloudSyncDialog.class.getDeclaredMethod("subscriptionForSync",
+                TvMultiSourceStore.State.class, ConfigLibrary.Entry.class, String.class, String.class);
+        export.setAccessible(true);
+        java.util.List<CloudSync.SubscriptionItem> payload = new java.util.ArrayList<>();
+        for (ConfigLibrary.Entry entry : library.entries()) {
+            payload.add((CloudSync.SubscriptionItem) export.invoke(null, switches.readState(), entry, library.raw(entry), ""));
+        }
+        File peerDir = new File(tmpRoot, "synced-peer");
+        java.lang.reflect.Method receive = CloudSyncDialog.class.getDeclaredMethod("persistMergedSubscriptionsToLibrary",
+                File.class, java.util.List.class, String.class);
+        receive.setAccessible(true);
+        receive.invoke(null, peerDir, payload, "{}");
+        TvMultiSourceStore peer = new TvMultiSourceStore(peerDir);
+        TvMultiSourceStore.State received = peer.readState();
+        check(received.findByLibraryEntryId(first.id).enabled && !received.findByLibraryEntryId(second.id).enabled,
+                "Cloud sync round trip persists both enabled and explicitly disabled subscriptions on a fresh TV");
+        peer.setSubscriptionEnabled(received.findByLibraryEntryId(first.id).id, false);
+        receive.invoke(null, peerDir, payload, "{}");
+        check(!peer.readState().findByLibraryEntryId(first.id).enabled,
+                "Repeating an older sync preserves the local disable");
         testR7ReworkContracts();
+        testNetdiskSharePages();
+        testSpiderShareResponse();
         testLightSeekCapsuleContracts();
         testMinimalistSpeedMonitorContracts();
         testClassicTwoTierToolbarContracts();
+        testSinglePassSourceMerge();
         testMultiSourceStoreContracts(tmpRoot);
         testPostReviewReworkCounterexamples(tmpRoot);
         testSecondRecheckReworkContracts(tmpRoot);

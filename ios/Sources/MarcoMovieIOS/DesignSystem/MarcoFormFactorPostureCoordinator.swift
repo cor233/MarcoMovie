@@ -1,29 +1,43 @@
 // Copyright (C) 2026 Pilipala. SPDX-License-Identifier: GPL-3.0-only
-// Marco Movie iOS — Centralized Main-Actor Form-Factor & iPhone Duo Posture Coordinator
+// Marco Movie iOS — Centralized Main-Actor Form-Factor & iPhone Duo 6-Posture Coordinator
 
 import MarcoIOSCore
+#if canImport(MarcoNativeBridges)
+import MarcoNativeBridges
+#endif
+import ObjectiveC.runtime
 import UIKit
 
 /// Centralized main-actor coordinator resolving live UIKit form-factor snapshots for iPhone,
-/// foldable iPhone Duo (Outer Cover / Inner Landscape / Inner Portrait / Tabletop / Book),
-/// and iPadOS Portrait / Landscape canvases.
+/// foldable iPhone Duo (all 6 hardware postures), and iPadOS canvases.
 ///
-/// Supports CLI / environment launch overrides (`-MarcoSimPosture` / `MARCO_SIM_POSTURE`),
-/// in-app Settings preview overrides (`PlaybackPreferences.duoPosturePreviewMode`), and
-/// runtime-safe ObjC reflection for future foldable SDK `verticalBarEdge` / `reservedRegions`.
+/// Delegates all iOS 27.1+ foldable runtime bridging (`UIView.reservedRegionsOfKind:` with
+/// `UIViewReservedRegionKind.divisionRegionKind` / `occlusionRegionKind`, `UITraitCollection.verticalBarEdge`,
+/// and `UIHingeInteraction.initWithUpdateHandler:`) to the Objective-C++ `@try/@catch` bridge
+/// `MMFoldableDisplayBridge` — zero private header imports, zero unavailable `UIHingeInteraction.init()`,
+/// zero raw Swift IMP casts, and zero unprotected KVC. Never caches empty `reservedRegions` results.
 @MainActor
 public final class MarcoFormFactorPostureCoordinator {
     public static let shared = MarcoFormFactorPostureCoordinator()
 
-    /// Launch-argument / test-driven posture override. Always takes precedence over `userPreferenceOverride`.
+    private static var hingeInteractionAssociatedKey: UInt8 = 0
+
+    /// Coalesced follow-up refresh timers triggered after `UIHingeInteraction` updates so
+    /// `UIView.reservedRegionsOfKind:` is re-read once the real-device hinge finishes settling.
+    private var hingeFollowUpWorkItems: [DispatchWorkItem] = []
+
+    /// Launch-argument / automated test-driven posture override.
     public private(set) var simulatedOverride: MarcoSimulatedPostureOverride?
 
-    /// User-selected Settings preview posture override (`"auto"` resolves to `nil`).
-    public private(set) var userPreferenceOverride: MarcoSimulatedPostureOverride?
+    /// Process-level hardware foldable session latch: once real iPhone Duo hardware is positively confirmed
+    /// (live `UIHingeInteraction`, active `.division` fold crease/hinge, asymmetric vertical bar edge, or natural
+    /// Duo outer/inner screen geometry without a `simulatedOverride`), stays `true` for the session so mid-rotation
+    /// near-square intermediate frames never drop transiently to `.compactPhone`.
+    public private(set) var hasConfirmedFoldableHardwareSession: Bool = false
 
-    /// Active posture override applied during geometry resolution.
+    /// Active posture override applied during geometry resolution (test/CLI harness only; never user preference).
     public var effectiveOverride: MarcoSimulatedPostureOverride? {
-        simulatedOverride ?? userPreferenceOverride
+        simulatedOverride
     }
 
     private init() {
@@ -31,10 +45,19 @@ public final class MarcoFormFactorPostureCoordinator {
             arguments: ProcessInfo.processInfo.arguments,
             environment: ProcessInfo.processInfo.environment
         )
-        self.userPreferenceOverride = nil
     }
 
-    /// Sets or clears a runtime simulated Duo posture override and broadcasts `.marcoDevicePostureDidChange`.
+    /// Resets the process-level foldable hardware session latch (strictly for deterministic unit & simulator tests).
+    public func resetConfirmedFoldableHardwareSessionForTesting() {
+        hasConfirmedFoldableHardwareSession = false
+    }
+
+    /// Explicitly toggles the foldable hardware session latch in simulator / hosted UI tests.
+    public func setConfirmedFoldableHardwareSessionForTesting(_ confirmed: Bool) {
+        hasConfirmedFoldableHardwareSession = confirmed
+    }
+
+    /// Sets or clears a runtime simulated posture override (automated simulator tests) and broadcasts `.marcoDevicePostureDidChange`.
     public func setSimulatedOverride(_ override: MarcoSimulatedPostureOverride?) {
         simulatedOverride = override
         NotificationCenter.default.post(name: .marcoDevicePostureDidChange, object: self)
@@ -46,23 +69,113 @@ public final class MarcoFormFactorPostureCoordinator {
         NotificationCenter.default.post(name: .marcoDevicePostureDidChange, object: self)
     }
 
-    /// Applies the user's Settings preview mode string (`"auto"`, `"duoOuter"`, `"duoInnerLandscape"`,
-    /// `"duoInnerPortrait"`, `"duoTabletop"`, `"duoBookFolded"`) and broadcasts `.marcoDevicePostureDidChange`.
-    public func applyUserPreviewMode(_ rawMode: String) {
-        userPreferenceOverride = MarcoSimulatedPostureOverride.parse(rawValue: rawMode)
+    /// Broadcasts a live hardware posture re-evaluation signal (called by `UIHingeInteraction`,
+    /// `updateViewConstraints`, `viewDidLayoutSubviews`, and trait change callbacks — never skips due to cached empty probes).
+    public func notifyHardwarePostureMayHaveChanged(from view: UIView? = nil) {
+        _ = view
         NotificationCenter.default.post(name: .marcoDevicePostureDidChange, object: self)
+    }
+
+    // MARK: - Live Hardware Hinge Interaction & UIKit Reserved-Region Tracking
+
+    /// Attaches a crash-proof iOS 27.1+ `UIHingeInteraction` (initialized strictly via `initWithUpdateHandler:`
+    /// inside Objective-C `@try/@catch`) to `view` whenever running on foldable hardware. Idempotent per view.
+    public func attachLivePostureMonitoring(to view: UIView) {
+        if objc_getAssociatedObject(view, &Self.hingeInteractionAssociatedKey) != nil {
+            return
+        }
+        #if canImport(MarcoNativeBridges)
+        let attached = MMFoldableAttachHingeInteraction(view) { [weak self, weak view] in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.handleHingeUpdate(from: view)
+                }
+            }
+        }
+        if let attached {
+            // Do NOT set `hasConfirmedFoldableHardwareSession = true` here!
+            // `UIHingeInteraction` is a standard UIKit class present on ALL iOS 27.1+ devices
+            // (including straight slab iPhones and iPads), so successfully attaching the interaction
+            // only subscribes to hinge callbacks and NEVER proves foldable Duo hardware.
+            objc_setAssociatedObject(
+                view,
+                &Self.hingeInteractionAssociatedKey,
+                attached,
+                .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+            )
+        }
+        #else
+        _ = view
+        #endif
+    }
+
+    /// Reads `UIView.reservedRegionsOfKind:` inside `updateViewConstraints()` so iOS 27.1+ UIKit
+    /// automatically tracks active/inactive fold & occlusion regions and re-invokes constraints on transitions.
+    public func touchReservedRegionsForUIKitTracking(on view: UIView) {
+        #if canImport(MarcoNativeBridges)
+        _ = MMFoldableQueryActiveReservedRegions(view)
+        #else
+        _ = view
+        #endif
+    }
+
+    private func handleHingeUpdate(from view: UIView?) {
+        // On real iPhone Duo hardware (iOS 27.1+), `UIView.reservedRegionsOfKind:` can lag `UIHingeInteraction`
+        // by 3–14ms when flattening and up to ~1.0s when folding to rest without changing view bounds.
+        // Emit an immediate refresh PLUS coalesced follow-up re-probes so fold transitions always settle cleanly.
+        for item in hingeFollowUpWorkItems {
+            item.cancel()
+        }
+        hingeFollowUpWorkItems.removeAll(keepingCapacity: true)
+
+        notifyHardwarePostureMayHaveChanged(from: view)
+
+        let delays: [TimeInterval] = [0.05, 0.30, 1.10]
+        for delay in delays {
+            let workItem = DispatchWorkItem { [weak self, weak view] in
+                MainActor.assumeIsolated {
+                    self?.notifyHardwarePostureMayHaveChanged(from: view)
+                }
+            }
+            hingeFollowUpWorkItems.append(workItem)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+        }
     }
 
     // MARK: - Snapshot Resolution
 
-    /// Resolves a `MarcoPostureSnapshot` directly from explicit window bounds, trait collection,
-    /// safe areas, and optional scene/window handles for runtime-safe foldable SDK reflection.
+    /// Maps `UIInterfaceOrientation` onto UIKit-free `DuoInterfaceOrientationHint`.
+    public static func interfaceOrientationHint(
+        from orientation: UIInterfaceOrientation?
+    ) -> DuoInterfaceOrientationHint {
+        guard let orientation else { return .unknown }
+        switch orientation {
+        case .portrait:
+            return .portrait
+        case .portraitUpsideDown:
+            return .portraitUpsideDown
+        case .landscapeLeft:
+            return .landscapeLeft
+        case .landscapeRight:
+            return .landscapeRight
+        case .unknown:
+            return .unknown
+        @unknown default:
+            return .unknown
+        }
+    }
+
+    /// Resolves a live `MarcoPostureSnapshot` directly from explicit window bounds, trait collection,
+    /// safe areas, and optional scene/window/rootView handles via `MMFoldableDisplayBridge`.
+    /// Never caches empty `reservedRegions` results.
     public func snapshot(
         for size: CGSize,
         traitCollection: UITraitCollection,
         safeAreaInsets: UIEdgeInsets = .zero,
         windowScene: UIWindowScene? = nil,
-        window: UIWindow? = nil
+        window: UIWindow? = nil,
+        rootView: UIView? = nil,
+        interfaceOrientation: UIInterfaceOrientation? = nil
     ) -> MarcoPostureSnapshot {
         let isPadIdiom: Bool = {
             switch traitCollection.userInterfaceIdiom {
@@ -76,15 +189,63 @@ public final class MarcoFormFactorPostureCoordinator {
         }()
 
         let resolvedWindowScene = windowScene ?? window?.windowScene
-        let detectedBarEdge = probeVerticalBarEdge(
-            from: traitCollection,
-            windowScene: resolvedWindowScene
-        )
+        let effectiveInterfaceOrientation = interfaceOrientation ?? resolvedWindowScene?.interfaceOrientation
+        let orientationHint = Self.interfaceOrientationHint(from: effectiveInterfaceOrientation)
+        let screenSize = resolvedWindowScene?.screen.bounds.size ?? UIScreen.main.bounds.size
+        let screenShort = min(screenSize.width, screenSize.height)
+        let screenLong = max(screenSize.width, screenSize.height)
+        let screenIsNaturallyFoldableGeometry = screenLong > 0.0
+            && Double(screenShort / screenLong) >= DuoPostureLayoutMath.duoOuterMinPortraitAspectRatio
+        let matchesFullWindowBounds: Bool = {
+            guard let winSize = window?.bounds.size, winSize.width > 1.0, winSize.height > 1.0 else {
+                return true
+            }
+            return abs(size.width - winSize.width) <= 24.0 && abs(size.height - winSize.height) <= 24.0
+        }()
+
         let detectedRegions = probeReservedRegions(
             from: resolvedWindowScene,
             window: window,
+            rootView: rootView ?? window?.rootViewController?.view,
             bounds: size
         )
+        let hasFoldDivision = detectedRegions.contains {
+            $0.kind == .horizontalFoldCrease || $0.kind == .verticalFoldHinge
+        }
+
+        let activeOverride = effectiveOverride
+        // Any non-iPad device without a simulated override, without an active `.division` fold crease,
+        // and whose physical screen aspect ratio is tall slab (`short/long < 0.62`, covering ALL straight
+        // iPhones from iPhone SE 0.562 / Display Zoom 0.563 through iPhone 17 Pro Max 0.460) is definitively
+        // a straight iPhone — never probe side-edge occlusion as a Duo vertical bar, never latch foldable
+        // hardware session, and keep even near-square `.medium` sheets strictly `.compactPhone`.
+        let isDefinitiveStraightPhoneHardware = activeOverride == nil
+            && !isPadIdiom
+            && !hasFoldDivision
+            && !screenIsNaturallyFoldableGeometry
+
+        let detectedVerticalBarEdge: DuoVerticalBarEdge? = isDefinitiveStraightPhoneHardware
+            ? nil
+            : probeVerticalBarEdge(
+                from: traitCollection,
+                windowScene: resolvedWindowScene,
+                safeAreaInsets: safeAreaInsets,
+                detectedRegions: detectedRegions,
+                bounds: size
+            )
+
+        if activeOverride == nil && !isPadIdiom {
+            let hasHardwareBarEdge = (detectedVerticalBarEdge != nil && detectedVerticalBarEdge != .none)
+            if hasFoldDivision || (hasHardwareBarEdge && screenIsNaturallyFoldableGeometry && matchesFullWindowBounds) {
+                hasConfirmedFoldableHardwareSession = true
+            }
+        }
+
+        let effectiveConfirmedDuoSession = (activeOverride == nil && !isDefinitiveStraightPhoneHardware)
+            ? hasConfirmedFoldableHardwareSession
+            : false
+        let effectiveOverrideForMath: MarcoSimulatedPostureOverride? = activeOverride
+            ?? (isDefinitiveStraightPhoneHardware ? .compactPhone : nil)
 
         let metrics = DuoPostureLayoutMath.resolvePosture(
             boundsWidth: Double(size.width),
@@ -94,17 +255,23 @@ public final class MarcoFormFactorPostureCoordinator {
             verticalCompact: traitCollection.verticalSizeClass == .compact,
             safeAreaTop: Double(safeAreaInsets.top),
             safeAreaBottom: Double(safeAreaInsets.bottom),
+            safeAreaLeft: Double(safeAreaInsets.left),
             safeAreaRight: Double(safeAreaInsets.right),
             hingeWidth: DuoPostureLayoutMath.defaultVerticalHingeWidth,
-            detectedVerticalBarEdge: detectedBarEdge,
+            detectedVerticalBarEdge: detectedVerticalBarEdge,
             detectedReservedRegions: detectedRegions,
-            simulatedOverride: effectiveOverride
+            simulatedOverride: effectiveOverrideForMath,
+            confirmedDuoHardwareSession: effectiveConfirmedDuoSession,
+            interfaceOrientation: orientationHint
         )
+        if activeOverride == nil && !isPadIdiom && metrics.isAnyDuoPosture && matchesFullWindowBounds && screenIsNaturallyFoldableGeometry {
+            hasConfirmedFoldableHardwareSession = true
+        }
         return MarcoPostureSnapshot(metrics: metrics)
     }
 
-    /// Resolves a `MarcoPostureSnapshot` for a `UIViewController`, automatically extracting its
-    /// owning `UIWindow`, `UIWindowScene`, and `safeAreaInsets`, with clean fallbacks before layout.
+    /// Resolves a live `MarcoPostureSnapshot` for a `UIViewController`, automatically extracting its
+    /// owning `UIWindow`, `UIWindowScene`, root `UIView`, and physical `safeAreaInsets`.
     public func snapshot(
         for viewController: UIViewController,
         overrideSize: CGSize? = nil
@@ -141,9 +308,8 @@ public final class MarcoFormFactorPostureCoordinator {
             return UIScreen.main.bounds.size
         }()
 
-        // Always read the physical window safeAreaInsets (excluding any app-injected
-        // `additionalSafeAreaInsets.right` from RootNavigationCoordinator) so vertical dock
-        // clearance never feeds back into itself across nested view controllers.
+        // Always read physical window safeAreaInsets (excluding app-injected additionalSafeAreaInsets)
+        // so vertical dock and top/bottom clearances never feed back into themselves.
         let resolvedSafeAreaInsets: UIEdgeInsets = {
             if let windowInsets = resolvedWindow?.safeAreaInsets {
                 return windowInsets
@@ -161,178 +327,174 @@ public final class MarcoFormFactorPostureCoordinator {
             return .zero
         }()
 
+        let resolvedRootView: UIView? = {
+            if let root = resolvedWindow?.rootViewController?.view {
+                return root
+            }
+            return viewController.isViewLoaded ? viewController.view : nil
+        }()
+
         return snapshot(
             for: resolvedSize,
             traitCollection: viewController.traitCollection,
             safeAreaInsets: resolvedSafeAreaInsets,
             windowScene: resolvedWindowScene,
-            window: resolvedWindow
+            window: resolvedWindow,
+            rootView: resolvedRootView
         )
     }
 
-    // MARK: - Runtime-Safe ObjC Reflection Helpers (Zero Private Header Dependencies)
+    // MARK: - Crash-Proof Foldable Bridge Queries (iOS 27.1+ via MMFoldableDisplayBridge)
 
-    /// Safely inspects `traitCollection` and `windowScene` via `responds(to:)` + `value(forKey:)`
-    /// for a foldable SDK `verticalBarEdge` hint without referencing any private headers.
+    /// Safely resolves the hardware vertical status/dock bar edge (`.leading` / `.trailing` / `nil`)
+    /// by combining authoritative physical asymmetric `safeAreaInsets` (`>= asymmetricSafeEdgeThreshold`)
+    /// with the Objective-C++ bridged `UITraitCollection.verticalBarEdge` (`UIVerticalBarEdge`) and
+    /// active side-edge occlusion regions.
     public func probeVerticalBarEdge(
         from traitCollection: UITraitCollection,
-        windowScene: UIWindowScene?
+        windowScene: UIWindowScene?,
+        safeAreaInsets: UIEdgeInsets = .zero,
+        detectedRegions: [DuoReservedRegion] = [],
+        bounds: CGSize = .zero
     ) -> DuoVerticalBarEdge? {
-        let candidateTargets: [NSObject] = [traitCollection] + (windowScene.map { [$0] } ?? [])
-        let candidateKeys = ["verticalBarEdge", "preferredVerticalBarEdge"]
-
-        for target in candidateTargets {
-            for key in candidateKeys {
-                let selector = NSSelectorFromString(key)
-                guard target.responds(to: selector) else { continue }
-                guard let raw = target.value(forKey: key) else { continue }
-                if let edge = parseVerticalBarEdge(raw) {
-                    return edge
-                }
+        // 1. Authoritative physical asymmetric safe-area check (`safeLeft >= 56 -> .leading`, `safeRight >= 56 -> .trailing`;
+        //    distinguishes outer landscape left vs right rotation and rejects symmetric 59/59 standard iPhone Dynamic Island).
+        let threshold = DuoPostureLayoutMath.asymmetricSafeEdgeThreshold
+        if Double(safeAreaInsets.left) >= threshold || Double(safeAreaInsets.right) >= threshold {
+            if let physicalEdge = DuoPostureLayoutMath.inferAsymmetricVerticalBarEdge(
+                safeAreaLeft: Double(safeAreaInsets.left),
+                safeAreaRight: Double(safeAreaInsets.right)
+            ) {
+                return physicalEdge
             }
         }
-        return nil
-    }
 
-    /// Safely inspects `windowScene` and `window` via `responds(to:)` + `value(forKey:)` for
-    /// foldable display `reservedRegions` / `foldingReservedRegions` and classifies each rect by geometry.
-    public func probeReservedRegions(
-        from windowScene: UIWindowScene?,
-        window: UIWindow?,
-        bounds: CGSize
-    ) -> [DuoReservedRegion] {
-        guard bounds.width > 0, bounds.height > 0 else { return [] }
-
-        var targets: [NSObject] = []
-        if let windowScene {
-            targets.append(windowScene)
+        // 2. Crash-proof iOS 27.1+ `UITraitCollection.verticalBarEdge` (`UIVerticalBarEdge`: 0=Unspecified, 1=Leading, 2=Trailing).
+        #if canImport(MarcoNativeBridges)
+        let rawVerticalBarEdge = MMFoldableQueryVerticalBarEdge(traitCollection, windowScene)
+        if rawVerticalBarEdge == 0 {
+            return nil
         }
-        if let window {
-            targets.append(window)
+        let isRTL = (traitCollection.layoutDirection == .rightToLeft)
+        if rawVerticalBarEdge == 1 {
+            return isRTL ? .trailing : .leading
         }
-        guard !targets.isEmpty else { return [] }
+        if rawVerticalBarEdge == 2 {
+            return isRTL ? .leading : .trailing
+        }
+        #else
+        _ = windowScene
+        #endif
 
-        let candidateKeys = [
-            "reservedRegions",
-            "foldingReservedRegions",
-            "displayReservedRegions",
-        ]
-
-        var collected: [DuoReservedRegion] = []
-        var seen = Set<DuoReservedRegion>()
-
-        for target in targets {
-            for key in candidateKeys {
-                let selector = NSSelectorFromString(key)
-                guard target.responds(to: selector) else { continue }
-                guard let raw = target.value(forKey: key) else { continue }
-                let elements = extractSequenceElements(from: raw)
-                for element in elements {
-                    guard let rect = extractCGRect(from: element) else { continue }
-                    guard let region = classifyReservedRegion(
-                        rect: rect,
-                        sourceObject: element as? NSObject,
-                        bounds: bounds
-                    ) else { continue }
-                    if seen.insert(region).inserted {
-                        collected.append(region)
+        // 3. Active occlusion region side-edge hint (ONLY valid on wide Duo screen geometry >= 0.62;
+        //    on straight slab iPhones in landscape `h/w <= 0.5634`, Dynamic Island / notch sits on
+        //    the left or right edge with height ~125pt and must NEVER be mistaken for a Duo bar!).
+        if bounds.width > 0.0, bounds.height > 0.0 {
+            let w = Double(bounds.width)
+            let h = Double(bounds.height)
+            let shortToLong = min(w, h) / max(w, h)
+            if shortToLong >= DuoPostureLayoutMath.duoOuterMinPortraitAspectRatio {
+                for region in detectedRegions where region.kind == .topRightCameraOrDynamicIsland {
+                    let r = region.rect
+                    if r.minX <= 8.0 && r.maxX <= min(124.0, w * 0.35) && r.height >= 40.0 {
+                        return .leading
+                    }
+                    if r.maxX >= w - 8.0 && r.minX >= max(w - 124.0, w * 0.65) && r.height >= 40.0 {
+                        return .trailing
                     }
                 }
             }
         }
+
+        return nil
+    }
+
+    /// Computes the bounding union `CGRect` across all active top-edge `.occlusion` reserved regions
+    /// (instead of collapsing to `.first`), matching `DuoPostureLayoutMath.topEdgeOcclusionUnion`.
+    public func topEdgeOcclusionUnionRect(
+        from regions: [DuoReservedRegion],
+        bounds: CGSize
+    ) -> CGRect {
+        let unionRect = DuoPostureLayoutMath.topEdgeOcclusionUnion(
+            from: regions,
+            boundsHeight: Double(bounds.height)
+        )
+        return CGRect(x: unionRect.x, y: unionRect.y, width: unionRect.width, height: unionRect.height)
+    }
+
+    /// Computes the bounding union `CGRect` across all active lower-half (`.bottomEdgeCameraOcclusion`)
+    /// reserved regions, matching `DuoPostureLayoutMath.bottomEdgeOcclusionUnion`.
+    public func bottomEdgeOcclusionUnionRect(
+        from regions: [DuoReservedRegion],
+        bounds: CGSize
+    ) -> CGRect {
+        let unionRect = DuoPostureLayoutMath.bottomEdgeOcclusionUnion(
+            from: regions,
+            boundsHeight: Double(bounds.height)
+        )
+        return CGRect(x: unionRect.x, y: unionRect.y, width: unionRect.width, height: unionRect.height)
+    }
+
+    /// Live-probes ALL active iOS 27.1+ `UIView.reservedRegionsOfKind:` on BOTH `window` and `rootView`
+    /// via `MMFoldableQueryActiveReservedRegions`, preserving every active `.occlusion` rect (for bounding
+    /// union in `DuoPostureLayoutMath.topEdgeOcclusionUnion` & `bottomEdgeOcclusionUnion`) and `.division` 40pt fold creases.
+    /// NEVER caches empty probe results.
+    public func probeReservedRegions(
+        from windowScene: UIWindowScene?,
+        window: UIWindow?,
+        rootView: UIView? = nil,
+        bounds: CGSize
+    ) -> [DuoReservedRegion] {
+        _ = windowScene
+        guard bounds.width > 0, bounds.height > 0 else { return [] }
+
+        #if canImport(MarcoNativeBridges)
+        var collected: [DuoReservedRegion] = []
+        var seen = Set<DuoReservedRegion>()
+
+        var candidateViews: [UIView] = []
+        if let window {
+            candidateViews.append(window)
+        }
+        if let root = rootView ?? window?.rootViewController?.view,
+           !candidateViews.contains(where: { $0 === root }) {
+            candidateViews.append(root)
+        }
+
+        for view in candidateViews {
+            let bridgeRegions = MMFoldableQueryActiveReservedRegions(view)
+            for info in bridgeRegions {
+                guard info.active else { continue }
+                let rawRect = info.frame
+                let windowRect: CGRect
+                if let window, view !== window {
+                    windowRect = view.convert(rawRect, to: window)
+                } else {
+                    windowRect = rawRect
+                }
+                guard let region = classifyBridgeReservedRegion(
+                    rect: windowRect,
+                    kindCode: info.kindCode,
+                    identifierText: info.identifierText,
+                    bounds: bounds
+                ) else { continue }
+                if seen.insert(region).inserted {
+                    collected.append(region)
+                }
+            }
+        }
+
         return collected
-    }
-
-    // MARK: - Private Reflection Parsing
-
-    private func parseVerticalBarEdge(_ raw: Any) -> DuoVerticalBarEdge? {
-        if let text = raw as? String {
-            switch text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-            case "trailing", "right":
-                return .trailing
-            case "none":
-                return .none
-            default:
-                return nil
-            }
-        }
-        if let number = raw as? NSNumber {
-            let value = number.intValue
-            if value == 0 {
-                return .none
-            }
-            if value > 0 {
-                return .trailing
-            }
-        }
-        return nil
-    }
-
-    private func extractSequenceElements(from raw: Any) -> [Any] {
-        if let array = raw as? [Any] {
-            return array
-        }
-        if let nsArray = raw as? NSArray {
-            return nsArray.map { $0 }
-        }
-        if let nsSet = raw as? NSSet {
-            return nsSet.allObjects
-        }
+        #else
         return []
+        #endif
     }
 
-    private func extractCGRect(from element: Any) -> CGRect? {
-        if let value = element as? NSValue, let rect = cgRect(from: value) {
-            return rect
-        }
-        if let obj = element as? NSObject {
-            for rectKey in ["rect", "frame", "bounds", "cgRect"] {
-                let sel = NSSelectorFromString(rectKey)
-                guard obj.responds(to: sel), let rawVal = obj.value(forKey: rectKey) else {
-                    continue
-                }
-                if let value = rawVal as? NSValue, let rect = cgRect(from: value) {
-                    return rect
-                }
-            }
-        }
-        if let dict = element as? [String: Any],
-           let x = numericDouble(dict["x"]),
-           let y = numericDouble(dict["y"]),
-           let width = numericDouble(dict["width"]),
-           let height = numericDouble(dict["height"]) {
-            return CGRect(x: x, y: y, width: width, height: height)
-        }
-        return nil
-    }
-
-    private func cgRect(from value: NSValue) -> CGRect? {
-        let encoding = String(cString: value.objCType)
-        guard encoding.hasPrefix("{CGRect=") else { return nil }
-        let rect = value.cgRectValue
-        guard rect.origin.x.isFinite,
-              rect.origin.y.isFinite,
-              rect.size.width.isFinite,
-              rect.size.height.isFinite,
-              rect.size.width > 0,
-              rect.size.height > 0
-        else {
-            return nil
-        }
-        return rect
-    }
-
-    private func numericDouble(_ raw: Any?) -> Double? {
-        if let num = raw as? NSNumber {
-            let d = num.doubleValue
-            return d.isFinite ? d : nil
-        }
-        return nil
-    }
-
-    private func classifyReservedRegion(
+    #if canImport(MarcoNativeBridges)
+    private func classifyBridgeReservedRegion(
         rect: CGRect,
-        sourceObject: NSObject?,
+        kindCode: MMFoldableReservedRegionKindCode,
+        identifierText: String?,
         bounds: CGSize
     ) -> DuoReservedRegion? {
         let w = Double(bounds.width)
@@ -347,49 +509,50 @@ public final class MarcoFormFactorPostureCoordinator {
         )
         guard !layoutRect.isEmpty else { return nil }
 
-        // Optional semantic hint if the reflected object exposes a kind/type string.
-        if let obj = sourceObject {
-            for kindKey in ["kind", "type", "regionKind", "identifier"] {
-                let sel = NSSelectorFromString(kindKey)
-                guard obj.responds(to: sel), let rawKind = obj.value(forKey: kindKey) as? String else {
-                    continue
-                }
-                let lowered = rawKind.lowercased()
-                if lowered.contains("camera") || lowered.contains("island") || lowered.contains("cutout") {
-                    return DuoReservedRegion(kind: .topRightCameraOrDynamicIsland, rect: layoutRect)
-                }
-                if lowered.contains("horizontal") || lowered.contains("tabletop") || lowered.contains("crease") {
+        switch kindCode {
+        case .occlusion:
+            if layoutRect.minY >= h * DuoPostureLayoutMath.duoBottomEdgeOcclusionMinYFraction {
+                return DuoReservedRegion(kind: .bottomEdgeCameraOcclusion, rect: layoutRect)
+            }
+            if layoutRect.minY <= max(180.0, h * 0.28)
+                || layoutRect.minX <= 8.0
+                || layoutRect.maxX >= w - 8.0 {
+                return DuoReservedRegion(kind: .topRightCameraOrDynamicIsland, rect: layoutRect)
+            }
+            return nil
+
+        case .division:
+            // Active horizontal fold crease splitting height (e.g. Tabletop 40pt at y=455..495pt)
+            if layoutRect.width >= layoutRect.height
+                && layoutRect.width >= w * 0.35
+                && layoutRect.height >= 12.0
+                && layoutRect.height < h * 0.25
+                && layoutRect.minY > h * 0.15
+                && layoutRect.maxY < h * 0.85 {
+                return DuoReservedRegion(kind: .horizontalFoldCrease, rect: layoutRect)
+            }
+            // Active vertical fold hinge splitting width (e.g. Book 40pt at x=455..495pt)
+            if layoutRect.height > layoutRect.width
+                && layoutRect.height >= h * 0.35
+                && layoutRect.width >= 12.0
+                && layoutRect.width < w * 0.25
+                && layoutRect.minX > w * 0.15
+                && layoutRect.maxX < w * 0.85 {
+                return DuoReservedRegion(kind: .verticalFoldHinge, rect: layoutRect)
+            }
+            if let lowered = identifierText?.lowercased() {
+                if lowered.contains("horizontal") || lowered.contains("tabletop") {
                     return DuoReservedRegion(kind: .horizontalFoldCrease, rect: layoutRect)
                 }
-                if lowered.contains("vertical") || lowered.contains("hinge") || lowered.contains("book") {
+                if lowered.contains("vertical") || lowered.contains("book") {
                     return DuoReservedRegion(kind: .verticalFoldHinge, rect: layoutRect)
                 }
             }
-        }
+            return nil
 
-        // Geometry-based classification:
-        // 1. Horizontal mid-band crease splitting height
-        if layoutRect.width >= w * 0.50
-            && layoutRect.height < h * 0.25
-            && layoutRect.minY > h * 0.15
-            && layoutRect.maxY < h * 0.85 {
-            return DuoReservedRegion(kind: .horizontalFoldCrease, rect: layoutRect)
+        @unknown default:
+            return nil
         }
-
-        // 2. Vertical mid-band hinge splitting width
-        if layoutRect.height >= h * 0.50
-            && layoutRect.width < w * 0.25
-            && layoutRect.minX > w * 0.15
-            && layoutRect.maxX < w * 0.85 {
-            return DuoReservedRegion(kind: .verticalFoldHinge, rect: layoutRect)
-        }
-
-        // 3. Top-right camera cutout / Dynamic Island reserved area
-        if layoutRect.minY <= max(64.0, h * 0.15)
-            && layoutRect.maxX >= w * 0.65 {
-            return DuoReservedRegion(kind: .topRightCameraOrDynamicIsland, rect: layoutRect)
-        }
-
-        return nil
     }
+    #endif
 }

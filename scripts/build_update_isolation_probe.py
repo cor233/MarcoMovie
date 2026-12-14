@@ -8,6 +8,7 @@ import re
 import xml.etree.ElementTree as ET
 import zipfile
 
+from prepare_android_tv_platform import prepare as tv_compile_sdk
 from android_build_common import ANDROID, JDK, ROOT, SDK, exe, resolve_signing_key, run
 from sync_movie_mirror import apk_identity
 
@@ -118,6 +119,7 @@ def build_for_single_edition(edition: str, root: Path = ROOT) -> Path:
         builder = 'scripts/build_android_mobile.py' if edition == 'mobile' else 'scripts/build_android_tv.py'
         raise RuntimeError(f'Missing {edition} build artifacts; run {builder} first')
 
+    android_jar = tv_compile_sdk() if edition == "tv" else ANDROID
     out = meta['module'] / 'build/update-isolation'
     (out / 'assets').mkdir(parents=True, exist_ok=True)
     for sub in ('classes', 'dex', 'classes-' + edition, 'dex-' + edition):
@@ -153,7 +155,7 @@ def build_for_single_edition(edition: str, root: Path = ROOT) -> Path:
                 encoding='utf-8',
             )
             unsigned = out / (name + '-unsigned.apk')
-            run(exe(SDK, 'aapt2'), 'link', '-o', unsigned, '--manifest', manifest, '-I', ANDROID)
+            run(exe(SDK, 'aapt2'), 'link', '-o', unsigned, '--manifest', manifest, '-I', android_jar)
             sign(out, meta['module'], unsigned, out / 'assets' / (name + '.apk'), wrong=wrong)
 
     # Verify the mirror's binary manifest reader against real aapt2 output too.
@@ -183,7 +185,7 @@ def build_for_single_edition(edition: str, root: Path = ROOT) -> Path:
         '--manifest',
         manifest,
         '-I',
-        ANDROID,
+        android_jar,
         '-A',
         out / 'assets',
     )
@@ -200,7 +202,7 @@ def build_for_single_edition(edition: str, root: Path = ROOT) -> Path:
         '8',
         '-Xlint:-options',
         '-classpath',
-        str(ANDROID) + os.pathsep + str(meta['classes_jar']),
+        str(android_jar) + os.pathsep + str(meta['classes_jar']),
         '-d',
         ed_classes,
         meta['probe_java'],
@@ -217,7 +219,7 @@ def build_for_single_edition(edition: str, root: Path = ROOT) -> Path:
         '--min-api',
         '23',
         '--lib',
-        ANDROID,
+        android_jar,
         '--classpath',
         meta['classes_jar'],
         '--output',

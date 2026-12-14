@@ -32,6 +32,8 @@ public final class PlaybackStreamPrewarmer: @unchecked Sendable {
     private var cache: [String: CachedEntry] = [:]
     private var lruOrder: [String] = []
     private var inFlight: [String: InFlightEntry] = [:]
+    private var swallowedFailureCountStorage: Int = 0
+    private var lastSwallowedFailureDescriptionStorage: String?
 
     public init(
         ttlSeconds: TimeInterval = PlaybackStreamPrewarmer.defaultTTLSeconds,
@@ -56,6 +58,41 @@ public final class PlaybackStreamPrewarmer: @unchecked Sendable {
         Self.makeKey(siteKey: siteKey, lineId: lineId, episodeUrl: episodeUrl)
     }
 
+    /// Returns `true` when the episode points to a netdisk share / transfer stream that must not be
+    /// speculatively prewarmed in the background (avoids unnecessary cloud transfers, temp quota usage,
+    /// and rate-limit burn before the user actually plays the episode).
+    public static func isNetdiskTransferStream(url: String, lineName: String = "") -> Bool {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if CmsClient.isMarcoNativeNetdiskUri(trimmed) {
+            return true
+        }
+        if NetdiskShareResolver.isSharePageOrCustomScheme(trimmed) {
+            return true
+        }
+        if CloudShareUrlNormalizer.extendedCloudProviderForUrl(trimmed) != nil {
+            return true
+        }
+        if NetdiskShareResolver.detectDriveKey(for: trimmed, lineName: "") != nil {
+            return true
+        }
+        // Opaque spider play tokens (non-HTTP/HTTPS or spider /proxy URLs) on a netdisk-named line
+        // trigger server-side cloud transfers when resolved and must not be speculatively prewarmed,
+        // whereas already-resolved direct HTTP(S) CDN media URLs require no cloud transfer.
+        let lower = trimmed.lowercased()
+        let isHttpUrl = lower.hasPrefix("http://") || lower.hasPrefix("https://")
+        let isProxyOrSpiderToken = !isHttpUrl
+            || lower.contains("/proxy?")
+            || lower.contains("/spider/")
+        if isProxyOrSpiderToken,
+           !lineName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           NetdiskShareResolver.detectDriveKey(for: "", lineName: lineName) != nil
+        {
+            return true
+        }
+        return false
+    }
+
     /// Launches a deduplicated background task to pre-resolve `episode` via `cmsClient`, caches the
     /// resulting `ResolvedPlayback`, and warms `headerProxy` RAM when a proxy session is registered.
     public func prewarm(
@@ -70,6 +107,7 @@ public final class PlaybackStreamPrewarmer: @unchecked Sendable {
     ) {
         let trimmedUrl = episode.url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedUrl.isEmpty else { return }
+        guard !Self.isNetdiskTransferStream(url: trimmedUrl, lineName: line.name) else { return }
 
         let key = Self.makeKey(siteKey: site.key, lineId: line.id, episodeUrl: episode.url)
         let now = Date()
@@ -164,7 +202,7 @@ public final class PlaybackStreamPrewarmer: @unchecked Sendable {
                 }
                 return resolved
             } catch {
-                self?.clearInFlight(key: key, token: token)
+                self?.recordSwallowedFailure(error, key: key, token: token)
                 return nil
             }
         }
@@ -388,7 +426,50 @@ public final class PlaybackStreamPrewarmer: @unchecked Sendable {
         return count
     }
 
+    /// Number of non-cancellation background prewarm errors silently swallowed since init or last reset.
+    public func swallowedFailureCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return swallowedFailureCountStorage
+    }
+
+    /// Diagnostic description of the most recent silently swallowed background prewarm error.
+    public func lastSwallowedFailureDescription() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastSwallowedFailureDescriptionStorage
+    }
+
+    /// Resets background failure diagnostics without disturbing active cache entries or leases.
+    public func resetDiagnostics() {
+        lock.lock()
+        swallowedFailureCountStorage = 0
+        lastSwallowedFailureDescriptionStorage = nil
+        lock.unlock()
+    }
+
     // MARK: - Private Cache, Lease Liveness & In-Flight State Helpers
+
+    private func recordSwallowedFailure(_ error: Error, key: String, token: UUID) {
+        let isCancellation: Bool
+        if error is CancellationError {
+            isCancellation = true
+        } else if let marcoErr = error as? MarcoError, case .cancelled = marcoErr {
+            isCancellation = true
+        } else {
+            isCancellation = false
+        }
+
+        lock.lock()
+        if let current = inFlight[key], current.token == token {
+            inFlight.removeValue(forKey: key)
+        }
+        if !isCancellation {
+            swallowedFailureCountStorage += 1
+            lastSwallowedFailureDescriptionStorage = error.localizedDescription
+        }
+        lock.unlock()
+    }
 
     private enum CacheTakeOutcome {
         case hit(ResolvedPlayback)

@@ -252,10 +252,7 @@ final class TvSeriesScrapeDialog {
                             rec.sortPreferenceExplicit = true;
                             rec.sortByScrapedEpisode = !curSort;
                             SeriesScrapeStore.save(a, siteKey, videoId, rawTitle, rec);
-                            a.toast(
-                                    rec.sortByScrapedEpisode
-                                            ? "已开启按刮削集数智能排序"
-                                            : "已切换为片源原始顺序");
+                            a.toast(rec.sortByScrapedEpisode ? "已开启按刮削集数智能排序" : "已切换为片源原始顺序");
                             refreshRows.run();
                             row.requestFocus();
                             if (onUpdated != null) onUpdated.run();
@@ -373,16 +370,13 @@ final class TvSeriesScrapeDialog {
         }
         if (badgeTv != null) {
             if (focused) {
-                badgeTv.setBackground(
-                        TvV17Surface.rounded(0x1f000000, a.dp(999), 0x33000000, 1));
+                badgeTv.setBackground(TvV17Surface.rounded(0x1f000000, a.dp(999), 0x33000000, 1));
                 badgeTv.setTextColor(MainActivity.DARK);
             } else if (positive) {
-                badgeTv.setBackground(
-                        TvV17Surface.rounded(0x3330d158, a.dp(999), 0x7330d158, 1));
+                badgeTv.setBackground(TvV17Surface.rounded(0x3330d158, a.dp(999), 0x7330d158, 1));
                 badgeTv.setTextColor(0xff4ade80);
             } else {
-                badgeTv.setBackground(
-                        TvV17Surface.rounded(0x1effffff, a.dp(999), 0x26ffffff, 1));
+                badgeTv.setBackground(TvV17Surface.rounded(0x1effffff, a.dp(999), 0x26ffffff, 1));
                 badgeTv.setTextColor(0xffd0d6e2);
             }
         }
@@ -502,8 +496,7 @@ final class TvSeriesScrapeDialog {
         box.setClipToPadding(false);
         box.setPadding(a.dp(4), a.dp(4), a.dp(4), a.dp(4));
         box.addView(
-                TvQrInputHelper.wrap(a, input, "单集真实集号"),
-                new LinearLayout.LayoutParams(-1, -2));
+                TvQrInputHelper.wrap(a, input, "单集真实集号"), new LinearLayout.LayoutParams(-1, -2));
 
         new AppDialog.Builder(a)
                 .setTitle("校正单集集号")
@@ -558,8 +551,7 @@ final class TvSeriesScrapeDialog {
         box.setClipToPadding(false);
         box.setPadding(a.dp(4), a.dp(4), a.dp(4), a.dp(4));
         box.addView(
-                TvQrInputHelper.wrap(a, input, "剧集刮削关键词"),
-                new LinearLayout.LayoutParams(-1, -2));
+                TvQrInputHelper.wrap(a, input, "剧集刮削关键词"), new LinearLayout.LayoutParams(-1, -2));
 
         new AppDialog.Builder(a)
                 .setTitle("搜索并刮削剧集元数据")
@@ -667,6 +659,9 @@ final class TvSeriesScrapeDialog {
                         }
                     }
 
+                    boolean sameWork =
+                            cand.subjectId.equals(record.subjectId)
+                                    && cand.source.equals(record.metadataSource);
                     record.matchedTitle = cand.title;
                     record.metadataSource = cand.source;
                     record.subjectId = cand.subjectId;
@@ -681,7 +676,7 @@ final class TvSeriesScrapeDialog {
                         record.officialEpisodeTitles.putAll(epTitles);
                     }
                     String backdropUrl = record.backdropUrl;
-                    String logoUrl = record.logoUrl;
+                    String logoUrl = "";
                     if (TvTmdbArtworkClient.hasValidApiKey(a)) {
                         TvTmdbArtworkClient.ArtworkResult tmdb =
                                 TvTmdbArtworkClient.resolveArtwork(
@@ -691,8 +686,15 @@ final class TvSeriesScrapeDialog {
                             if (tmdb.hasLogo()) logoUrl = tmdb.logoUrl;
                         }
                     }
+                    if (logoUrl.isEmpty()) {
+                        String galleryUrl =
+                                TvClearLogoResolver.findPreferredGalleryLogo(
+                                        cand.title, year, !"movie".equals(cand.kind));
+                        if (galleryUrl != null && !galleryUrl.isEmpty()) logoUrl = galleryUrl;
+                        else if (sameWork) logoUrl = record.logoUrl;
+                    }
                     record.backdropUrl = backdropUrl == null ? "" : backdropUrl;
-                    record.logoUrl = logoUrl == null ? "" : logoUrl;
+                    record.logoUrl = logoUrl;
                     SeriesScrapeStore.save(a, siteKey, videoId, rawTitle, record);
                     if (!record.backdropUrl.isEmpty() || !record.logoUrl.isEmpty()) {
                         SeriesScrapeStore.saveArtworkOverride(
@@ -762,8 +764,7 @@ final class TvSeriesScrapeDialog {
         box.setClipToPadding(false);
         box.setPadding(a.dp(4), a.dp(4), a.dp(4), a.dp(4));
         box.addView(
-                TvQrInputHelper.wrap(a, input, "弹幕番剧名称"),
-                new LinearLayout.LayoutParams(-1, -2));
+                TvQrInputHelper.wrap(a, input, "弹幕番剧名称"), new LinearLayout.LayoutParams(-1, -2));
 
         new AppDialog.Builder(a)
                 .setTitle("绑定精准弹幕番剧")

@@ -64,6 +64,115 @@ final class LocalSourcePackage {
         }
     }
 
+    private LocalSourcePackage(Cms.Config config, String origin, int liveChannels) {
+        this.config = config;
+        this.origin = origin;
+        this.liveChannels = liveChannels;
+    }
+
+    static final int MAX_DOCUMENT_BYTES = 28 * 1024 * 1024;
+
+    interface ImportGuard {
+        void check() throws IOException;
+    }
+
+    private static final ImportGuard ALWAYS = () -> {};
+
+    /** Parses a local picker document or a file explicitly selected on the paired phone. */
+    static LocalSourcePackage fromDocument(
+            File filesDir, String displayName, byte[] bytes, String origin, boolean preferLive)
+            throws Exception {
+        return fromDocument(filesDir, displayName, bytes, origin, preferLive, ALWAYS);
+    }
+
+    static LocalSourcePackage fromDocument(
+            File filesDir,
+            String displayName,
+            byte[] bytes,
+            String origin,
+            boolean preferLive,
+            ImportGuard guard)
+            throws Exception {
+        if (bytes.length == 0 || bytes.length > MAX_DOCUMENT_BYTES)
+            throw new IOException("文件为空或超过 28 MB");
+        String name = new File(displayName.replace('\\', '/')).getName();
+        String lower = name.toLowerCase(Locale.ROOT);
+        boolean zip =
+                bytes.length >= 4
+                        && bytes[0] == 'P'
+                        && bytes[1] == 'K'
+                        && bytes[2] == 3
+                        && bytes[3] == 4;
+        if (lower.endsWith(".zip") || (zip && !lower.endsWith(".jar")))
+            return open(filesDir, bytes, guard);
+        String text = Cms.document(bytes);
+        if (preferLive || playlist(new File(name))) {
+            try {
+                return savePlaylist(filesDir, text, guard);
+            } catch (Exception error) {
+                if (preferLive) throw error;
+            }
+        }
+        boolean python = Cms.looksLikePySpider(text, name);
+        if (python || Cms.looksLikeJsSpider(text, name)) {
+            String suffix = python ? ".py" : ".js";
+            if (!script(new File(name))) name += suffix;
+            String safe = name.replaceAll("[^\\p{L}\\p{N}._-]", "_");
+            if (safe.getBytes(StandardCharsets.UTF_8).length > 210) safe = "spider" + suffix;
+            byte[] source = text.getBytes(StandardCharsets.UTF_8);
+            File dir = new File(new File(filesDir, "local_spiders"), digest(source));
+            File entry = new File(dir, safe);
+            String scriptOrigin = Cms.fileUri(entry);
+            Cms.Config config = Cms.parseConfig(text, scriptOrigin);
+            installFile(entry, source, guard);
+            return new LocalSourcePackage(config, scriptOrigin, 0);
+        }
+        try {
+            return new LocalSourcePackage(Cms.parseConfig(text, origin), origin, 0);
+        } catch (Exception parseError) {
+            try {
+                return savePlaylist(filesDir, text, guard);
+            } catch (Exception ignored) {
+                throw parseError;
+            }
+        }
+    }
+
+    private static LocalSourcePackage savePlaylist(File filesDir, String text, ImportGuard guard)
+            throws Exception {
+        int channels = LiveCatalog.parse(text, "", null).channelCount();
+        if (channels <= 0) throw new IOException("播放列表为空");
+        byte[] data = text.getBytes(StandardCharsets.UTF_8);
+        File entry = new File(filesDir, "custom_live_" + digest(data) + ".txt");
+        installFile(entry, data, guard);
+        return new LocalSourcePackage(null, Cms.fileUri(entry), channels);
+    }
+
+    private static synchronized void installFile(File file, byte[] bytes, ImportGuard guard)
+            throws IOException {
+        guard.check();
+        if (file.isFile()) return;
+        File parent = file.getParentFile();
+        if (!parent.isDirectory() && !parent.mkdirs()) throw new IOException("无法创建导入目录");
+        File stage = File.createTempFile("import-", ".tmp", parent);
+        try {
+            try (OutputStream out = new FileOutputStream(stage)) {
+                out.write(bytes);
+            }
+            guard.check();
+            if (!stage.renameTo(file)) throw new IOException("无法保存导入文件");
+        } finally {
+            stage.delete();
+        }
+    }
+
+    private static String digest(byte[] bytes) throws Exception {
+        StringBuilder digest = new StringBuilder();
+        for (byte b : MessageDigest.getInstance("SHA-256").digest(bytes))
+            digest.append(String.format(Locale.ROOT, "%02x", b & 255));
+        return digest.toString();
+    }
+
     /** An immutable snapshot of this imported package, never the application files directory. */
     static final class PythonPackage {
         final String entry, source;
@@ -200,6 +309,9 @@ final class LocalSourcePackage {
         return rank < 0 ? 3 : rank;
     }
 
+    private static final java.util.regex.Pattern PYTHON_SPIDER =
+            java.util.regex.Pattern.compile("(?m)^class[ \t]+Spider[ \t]*[(:]");
+
     private static File chooseEntry(List<File> files) throws IOException {
         List<File> json = new ArrayList<>(),
                 configs = new ArrayList<>(),
@@ -224,8 +336,21 @@ final class LocalSourcePackage {
         // A named script may include JSON data beside it without making that data
         // the subscription entry. Ambiguous script entries are never guessed.
         if (!scripts.isEmpty()) {
-            if (scripts.size() > 1 && scriptRank(scripts.get(0)) == scriptRank(scripts.get(1)))
+            if (scripts.size() > 1 && scriptRank(scripts.get(0)) == scriptRank(scripts.get(1))) {
+                File spider = null;
+                for (File candidate : scripts) {
+                    if (!candidate.getName().toLowerCase(Locale.ROOT).endsWith(".py")) continue;
+                    try (InputStream in = new FileInputStream(candidate)) {
+                        String source = Cms.read(in, Cms.MAX_JSON);
+                        if (!PYTHON_SPIDER.matcher(source).find()) continue;
+                    }
+                    if (spider != null)
+                        throw new IOException("本地包含多个 Python Spider，请用 config.json 指定片源");
+                    spider = candidate;
+                }
+                if (spider != null && scriptRank(scripts.get(0)) == 3) return spider;
                 throw new IOException("本地包需要唯一的脚本入口，例如 main.py 或 index.js");
+            }
             return scripts.get(0);
         }
         if (json.size() == 1) return json.get(0);
@@ -251,14 +376,16 @@ final class LocalSourcePackage {
         }
     }
 
-    static synchronized LocalSourcePackage open(File filesDir, byte[] bytes) throws Exception {
-        if (bytes.length > 28 * 1024 * 1024) throw new IOException("本地包超过 28 MB");
+    static LocalSourcePackage open(File filesDir, byte[] bytes) throws Exception {
+        return open(filesDir, bytes, ALWAYS);
+    }
+
+    private static synchronized LocalSourcePackage open(
+            File filesDir, byte[] bytes, ImportGuard guard) throws Exception {
+        if (bytes.length > MAX_DOCUMENT_BYTES) throw new IOException("本地包超过 28 MB");
         File store = new File(filesDir, "source-packages");
         if (!store.isDirectory() && !store.mkdir()) throw new IOException("无法创建本地包目录");
-        StringBuilder digest = new StringBuilder();
-        for (byte b : MessageDigest.getInstance("SHA-256").digest(bytes))
-            digest.append(String.format(Locale.ROOT, "%02x", b & 255));
-        File installed = new File(store, digest.toString());
+        File installed = new File(store, digest(bytes));
         File stage = new File(store, "import-" + UUID.randomUUID());
         if (!stage.mkdir()) throw new IOException("无法准备本地包");
         List<File> entries = new ArrayList<>();
@@ -269,6 +396,7 @@ final class LocalSourcePackage {
             try (ZipInputStream in = new ZipInputStream(new ByteArrayInputStream(bytes))) {
                 byte[] buffer = new byte[8192];
                 for (ZipEntry entry; (entry = in.getNextEntry()) != null; ) {
+                    guard.check();
                     String name = entry.getName().replace('\\', '/');
                     if (++count > 2048
                             || name.startsWith("/")
@@ -276,6 +404,7 @@ final class LocalSourcePackage {
                             || Arrays.asList(name.split("/")).contains(".."))
                         throw new IOException("本地包目录或文件数量无效");
                     File dest = new File(stage, name).getCanonicalFile();
+                    if (entry.isDirectory() && dest.equals(stage.getCanonicalFile())) continue;
                     if (!dest.getPath().startsWith(prefix)) throw new IOException("本地包路径无效");
                     if (entry.isDirectory()) continue;
                     File parent = dest.getParentFile();
@@ -288,12 +417,17 @@ final class LocalSourcePackage {
                             out.write(buffer, 0, n);
                         }
                     }
-                    entries.add(dest);
+                    if (!Arrays.asList(name.split("/")).contains("__MACOSX")
+                            && !dest.getName().startsWith("._")) entries.add(dest);
                 }
             }
             File entry = chooseEntry(entries);
-            String relative = stage.toURI().relativize(entry.toURI()).getPath();
+            // Entries were canonicalized and checked against this exact prefix during extraction.
+            // Keep the public origin spelling stable even on TVs where /data/user/0 aliases
+            // /data/data.
+            String relative = entry.getPath().substring(prefix.length());
             new LocalSourcePackage(stage, entry);
+            guard.check();
             if (!installed.isDirectory() && !stage.renameTo(installed))
                 throw new IOException("无法保存本地包");
             return new LocalSourcePackage(installed, new File(installed, relative));

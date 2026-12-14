@@ -45,21 +45,25 @@ public final class PhoneticPrivacyChecks {
     public static void main(String[] args) throws Exception {
         PhoneticHost.assets = Paths.get(args[0], "android-tv/src/main/assets");
         PhoneticHost secret = host(true);
-        MatchSlice match = new MatchSlice(secret);
-        List<String> terms = SearchVariants.mergeTerms("dldl", secret.phonetic.searchTerms("dldl"));
+        List<String> queries = new ArrayList<>();
         TvSearchPages result =
-                TvSearchPages.first(
+                TvSearchPages.firstVideos(
                         "dldl",
-                        terms,
-                        title -> match.matchesTitle(title, "dldl"),
+                        Collections.singletonList("dldl"),
+                        TvSearchMatcher.SOURCE_VIDEOS,
                         (term, page) -> {
-                            Cms.Listing l = new Cms.Listing();
-                            l.page = 1;
-                            l.pageCount = 1;
-                            if (term.equals("斗罗大陆")) l.videos.addAll(videos(SECRET));
-                            return l;
-                        });
-        check(result.videos.size() == 1, "private expanded real paging still finds matching title");
+                            queries.add(term);
+                            Cms.Listing reply = new Cms.Listing();
+                            reply.page = page;
+                            reply.pageCount = 1;
+                            reply.videos.addAll(videos(SECRET));
+                            return reply;
+                        },
+                        24,
+                        0);
+        check(
+                result.videos.size() == 1 && queries.equals(Collections.singletonList("dldl")),
+                "private search sends only the submitted keyword and accepts the site result");
         check(
                 absent(secret.phonetic, SECRET, "dldl"),
                 "matching has no learning/suggestion/expansion side effect");

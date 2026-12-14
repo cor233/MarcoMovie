@@ -1170,6 +1170,146 @@ public class VideoOutput: NSObject {
         mdk_stop = mdk_swift.split("func stop()", 1)[1].split("func shutdown()", 1)[0]
         self.assertIn("lastPaused = true", mdk_stop)
 
+    def test_mdk_shutdown_crash_safety_contracts(self):
+        native_dir = prepare_platform.MACOS_NATIVE_DIR
+        mdk_swift = (native_dir / "MarcoMdkBridge.swift").read_text(encoding="utf-8")
+
+        # 1. libmdk 0.40 dereferences api->type unconditionally in Player::setRenderAPI;
+        #    passing nil causes an immediate SIGSEGV at 0x0. Enforce non-optional type & forbid setRenderAPI(nil).
+        self.assertIn(
+            "typealias SetRenderAPIFn = @convention(c) (OpaquePointer?, UnsafeRawPointer, UnsafeMutableRawPointer?) -> Void",
+            mdk_swift,
+        )
+        self.assertIn(
+            "func setRenderAPI(_ rawApi: UnsafeRawPointer, voOpaque: UnsafeMutableRawPointer? = nil)",
+            mdk_swift,
+        )
+        code_without_line_comments = "\n".join(
+            line.split("//", 1)[0] for line in mdk_swift.splitlines()
+        )
+        self.assertNotIn("setRenderAPI(nil)", code_without_line_comments)
+
+        # 2. shutdown() must not block caller on renderQueue.sync; it must serialize
+        #    controlQueue.async -> clear callbacks -> stop/waitFor -> rQueue.sync(setVideoSurfaceSize(-1, -1))
+        #    -> mdkPlayerAPI_delete -> release retained Metal/CALayer objects on main queue.
+        shutdown_section = mdk_swift.split("func shutdown()", 1)[1].split(
+            "// MARK: - Internal Event & Telemetry Handling", 1
+        )[0]
+        self.assertNotIn("renderQueue.sync", shutdown_section)
+        self.assertIn("controlQueue.async {", shutdown_section)
+        self.assertIn("retainingForTeardown:", shutdown_section)
+        self.assertIn("metalDevice as AnyObject", shutdown_section)
+        self.assertIn("commandQueue as AnyObject", shutdown_section)
+        self.assertIn("metalLayer", shutdown_section)
+
+        idx_control = shutdown_section.index("controlQueue.async {")
+        idx_clear_cb = shutdown_section.index("validHandle.setRenderCallback(cb: nil, opaque: nil)")
+        idx_stop = shutdown_section.index("validHandle.waitFor(MDK_STATE_STOPPED, timeoutMs: 1500)")
+        idx_render_drain = shutdown_section.index("rQueue.sync {")
+        idx_release_vo = shutdown_section.index("validHandle.setVideoSurfaceSize(width: -1, height: -1)")
+        idx_delete = shutdown_section.index("lib.mdkPlayerAPI_delete(&mutablePtr)")
+        idx_main_release = shutdown_section.index("DispatchQueue.main.async {")
+        self.assertLess(idx_control, idx_clear_cb)
+        self.assertLess(idx_clear_cb, idx_stop)
+        self.assertLess(idx_stop, idx_render_drain)
+        self.assertLess(idx_render_drain, idx_release_vo)
+        self.assertLess(idx_release_vo, idx_delete)
+        self.assertLess(idx_delete, idx_main_release)
+
+        # 3. load() re-checks staleness/shutdown before calling setMedia()
+        mdk_load = mdk_swift.split("func load(", 1)[1].split("func setPaused(", 1)[0]
+        self.assertIn("staleBeforeMedia", mdk_load)
+
+    def test_cvdisplaylink_fullscreen_deadlock_safety_contracts(self):
+        native_dir = prepare_platform.MACOS_NATIVE_DIR
+        libmpv_swift = (native_dir / "MarcoLibmpvBridge.swift").read_text(encoding="utf-8")
+        menu_swift = (native_dir / "MarcoMenuBarAndWindow.swift").read_text(encoding="utf-8")
+        prepare_py = Path(prepare_platform.__file__).read_text(encoding="utf-8")
+
+        # 1. #203: MarcoMpvOpenGLLayer must keep all CVDisplayLink stop/start/retarget calls off Main Thread
+        self.assertIn("private final class MarcoMpvDisplayLinkBox", libmpv_swift)
+        self.assertIn('label: "com.pilipala.marcomovie.mpv.displaylink"', libmpv_swift)
+        self.assertIn("retireDisplayLinkOffMainThread", libmpv_swift)
+        self.assertIn("CVDisplayLinkGetCurrentCGDisplay(link) == displayID", libmpv_swift)
+
+        update_display_body = libmpv_swift.split("func updateDisplay(", 1)[1].split(
+            "// MARK: - CGL Pixel Format", 1
+        )[0]
+        self.assertIn("lastDisplayID == displayID", update_display_body)
+        self.assertIn("displayLinkQueue.async {", update_display_body)
+        self.assertLess(
+            update_display_body.index("displayLinkQueue.async {"),
+            update_display_body.index("CVDisplayLinkSetCurrentCGDisplay(link, displayID)"),
+        )
+
+        detach_body = libmpv_swift.split("func detach()", 1)[1].split("func updateDisplay(", 1)[0]
+        self.assertIn("retireDisplayLinkOffMainThread(link, box: box)", detach_body)
+        self.assertNotIn("CVDisplayLinkStop(", detach_body)
+
+        tick_body = libmpv_swift.split("func handleDisplayLinkTick()", 1)[1].split(
+            "private func stopDisplayLinkIfIdleOrDetached()", 1
+        )[0]
+        self.assertNotIn("CVDisplayLinkStop(", tick_body)
+        self.assertIn("displayLinkQueue.async {", tick_body)
+
+        setup_body = libmpv_swift.split("private func setupDisplayLinkIfNeeded(", 1)[1].split(
+            "private func recoverDisplayLinkAndRedraw(", 1
+        )[0]
+        self.assertNotIn("queue: .main", setup_body)
+
+        # 2. MarcoMenuBarAndWindow.marcoNotifyDisplayChanged must post asynchronously
+        notify_body = menu_swift.split("func marcoNotifyDisplayChanged()", 1)[1].split(
+            "func marcoRestoreInitialFrame()", 1
+        )[0]
+        self.assertIn("DispatchQueue.main.async {", notify_body)
+
+        # 3. #168: TextureHW patch template must also isolate CVDisplayLink operations off Main & callback threads
+        self.assertIn("private final class TextureHWDisplayLinkBox", prepare_py)
+        self.assertIn('label: "com.pilipala.marcomovie.texturehw.displaylink"', prepare_py)
+        tex_tick_body = prepare_py.split("fileprivate func handleDisplayLinkTick()", 1)[1].split(
+            "public func endVsyncTick()", 1
+        )[0]
+        self.assertNotIn("CVDisplayLinkStop(", tex_tick_body)
+        self.assertIn("displayLinkQueue.async {", tex_tick_body)
+
+    def test_macos_issues_213_233_270_ui_contracts(self):
+        native_dir = prepare_platform.MACOS_NATIVE_DIR
+        sheets_swift = (native_dir / "MarcoAuxiliarySheets.swift").read_text(encoding="utf-8")
+        prefs_swift = (native_dir / "MarcoPreferencesWindow.swift").read_text(encoding="utf-8")
+        bridge_swift = (native_dir / "MarcoCoreBridge.swift").read_text(encoding="utf-8")
+        auth_swift = (native_dir / "MarcoWebAuthAndSniffer.swift").read_text(encoding="utf-8")
+
+        # #233: Emby connect sheet must not default port to HTTP 8096 when useHttps is true
+        emby_sheet = sheets_swift.split("struct MarcoEmbyConnectSheet: View", 1)[1].split(
+            "// MARK: - 3. Subscription Manager Sheet", 1
+        )[0]
+        self.assertIn("@State private var useHttps = true", emby_sheet)
+        self.assertIn('@State private var port = ""', emby_sheet)
+        self.assertNotIn('@State private var port = "8096"', emby_sheet)
+
+        # #270 & #198: Subscription editing (name + URL) and batch deletion wired in both sheets & preferences
+        self.assertIn("struct MarcoEditSubscriptionSheet: View", sheets_swift)
+        self.assertIn("url: urlParam", sheets_swift)
+        self.assertIn("store.deleteSubscriptions(ids:", sheets_swift)
+        self.assertIn("MarcoEditSubscriptionSheet(store: store, subscription: sub)", prefs_swift)
+        self.assertIn("func deleteSubscriptions(ids: [String]) async -> Bool", bridge_swift)
+
+        # #213: Netdisk QR polling must require non-empty verified credential & generation guard
+        netdisk_sheet = sheets_swift.split("struct MarcoNetdiskCenterSheet: View", 1)[1].split(
+            "// MARK: - 4b. Netdisk Cookie Sync Verification Summary View", 1
+        )[0]
+        self.assertIn("qrGeneration", netdisk_sheet)
+        self.assertNotIn("if saved || result.credential.isEmpty", netdisk_sheet)
+        self.assertIn("guard !trimmedCred.isEmpty else", netdisk_sheet)
+        self.assertIn("guard saved else", netdisk_sheet)
+
+        # #213: UC WebView cookie observer must require both __pus and __puus
+        uc_eval = auth_swift.split("private func evaluateUcCookies(", 1)[1].split(
+            "// MARK: - Cleanup & Finish", 1
+        )[0]
+        self.assertIn('guard let pus = map["__pus"], !pus.isEmpty,', uc_eval)
+        self.assertIn('let puus = map["__puus"], !puus.isEmpty else', uc_eval)
+
 
 if __name__ == "__main__":
     unittest.main()

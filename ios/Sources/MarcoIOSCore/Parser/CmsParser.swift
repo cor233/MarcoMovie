@@ -139,8 +139,23 @@ public enum CmsParser {
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
             return normalizeUrl(trimmed)
         }
-        if lower.hasPrefix("csp_") {
+        if lower.hasPrefix("csp_") || lower.hasPrefix("data:") {
             return trimmed
+        }
+        // Preserve any non-HTTP absolute URI scheme (e.g. catpaw://, mmpaw://, mmjs://, mmquark://, push://, clan://, file://, rtmp://)
+        if let schemeSep = trimmed.range(of: "://"), schemeSep.lowerBound > trimmed.startIndex {
+            let candidateScheme = trimmed[..<schemeSep.lowerBound]
+            if let first = candidateScheme.unicodeScalars.first,
+               (first >= "A" && first <= "Z") || (first >= "a" && first <= "z"),
+               candidateScheme.unicodeScalars.allSatisfy({
+                   ($0 >= "A" && $0 <= "Z")
+                       || ($0 >= "a" && $0 <= "z")
+                       || ($0 >= "0" && $0 <= "9")
+                       || $0 == "+" || $0 == "-" || $0 == "."
+               })
+            {
+                return trimmed
+            }
         }
         let cleanBase = base.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanBase.isEmpty else { return trimmed }
@@ -534,15 +549,17 @@ public enum CmsParser {
             throw MarcoError.emptyConfiguration
         }
 
+        if CatpawSourceHost.isBundle(trimmedUnpacked) || ConfigDecoder.isCatPawBundle(trimmedUnpacked) {
+            throw MarcoError.invalidFormat("检测到 CatPaw 服务包脚本，请通过在线订阅或自动安装通道展开本机线路后再导入")
+        }
+
         if ConfigDecoder.looksLikeScript(trimmedUnpacked) {
-            let isPython = trimmedUnpacked.contains("class Spider")
+            let syntax = JsSourceSyntax.inspect(trimmedUnpacked)
+            let isPython = syntax.hasPythonSpider
             let apiName: String
             if isPython {
                 apiName = "csp_LocalScript.py"
-            } else if trimmedUnpacked.contains("export default")
-                || trimmedUnpacked.contains("module.exports")
-                || trimmedUnpacked.contains("__jsEvalReturn")
-            {
+            } else if syntax.hasSpiderExports {
                 apiName = "csp_LocalScript.js"
             } else {
                 apiName = "csp_LocalRule.js"
@@ -721,6 +738,27 @@ public enum CmsParser {
         var parses: [CmsParse] = []
         var defaultJsonParseUrl = ""
         if let rawParses = decoded["parses"] as? [Any] {
+            func appendFlagTokens(_ raw: Any?, into out: inout [String], seen: inout Set<String>) {
+                if let arr = raw as? [Any] {
+                    for elem in arr {
+                        let token = nonNullString(elem).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !token.isEmpty && seen.insert(token.lowercased()).inserted {
+                            out.append(token)
+                        }
+                    }
+                } else if let str = raw as? String {
+                    let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    let parts = trimmed.components(separatedBy: CharacterSet(charactersIn: ",;|"))
+                    for part in parts {
+                        let token = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !token.isEmpty && seen.insert(token.lowercased()).inserted {
+                            out.append(token)
+                        }
+                    }
+                }
+            }
+
             for entry in rawParses {
                 guard let p = entry as? [String: Any] else { continue }
                 let pUrl = nonNullString(p["url"]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -728,12 +766,42 @@ public enum CmsParser {
                 let lowerPUrl = pUrl.lowercased()
                 if lowerPUrl.hasPrefix("http://") || lowerPUrl.hasPrefix("https://") {
                     let pName = nonNullString(p["name"]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let pExtStr = stringifyExt(p["ext"])
+                    var extDict: [String: Any]?
+                    if let d = p["ext"] as? [String: Any] {
+                        extDict = d
+                    } else if let s = p["ext"] as? String {
+                        let trimmedExt = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmedExt.hasPrefix("{"),
+                           let data = trimmedExt.data(using: .utf8),
+                           let parsedObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                        {
+                            extDict = parsedObj
+                        }
+                    }
+                    var pFlags: [String] = []
+                    var seenFlags = Set<String>()
+                    appendFlagTokens(extDict?["flag"], into: &pFlags, seen: &seenFlags)
+                    appendFlagTokens(extDict?["flags"], into: &pFlags, seen: &seenFlags)
+                    appendFlagTokens(p["flag"], into: &pFlags, seen: &seenFlags)
+                    appendFlagTokens(p["flags"], into: &pFlags, seen: &seenFlags)
+                    var pHeaders = extractSiteHeaders(p)
+                    if let extDict = extDict {
+                        let extHeaders = extractSiteHeaders(extDict)
+                        for (hk, hv) in extHeaders {
+                            if !pHeaders.keys.contains(where: { $0.lowercased() == hk.lowercased() }) {
+                                pHeaders[hk] = hv
+                            }
+                        }
+                    }
                     parses.append(
                         CmsParse(
                             name: pName.isEmpty ? "解析" : pName,
                             url: pUrl,
                             type: pType,
-                            headers: extractSiteHeaders(p)
+                            headers: pHeaders,
+                            flags: pFlags,
+                            ext: pExtStr
                         )
                     )
                     if defaultJsonParseUrl.isEmpty && (pType == 1 || pType == 2 || pType == 3) {
@@ -815,7 +883,10 @@ public enum CmsParser {
                 let itemParse = asInt(item["parse"], fallback: 0)
                 let itemJx = asInt(item["jx"], fallback: 0)
                 let requiresParser = !itemPlayUrl.isEmpty || itemParse == 1 || itemJx == 1
-                let extTooLarge = extStr.utf16.count > CmsSite.maxExtSize
+                let isInlineLocalScriptApi = lowerApi == "csp_localscript.js"
+                    || lowerApi == "csp_localrule.js"
+                    || lowerApi == "csp_localscript.py"
+                let extTooLarge = !isInlineLocalScriptApi && extStr.utf16.count > CmsSite.maxExtSize
                 let itemHeaders = extractSiteHeaders(item)
                 let itemUa = itemHeaders["User-Agent"] ?? nonNullString(item["ua"]).trimmingCharacters(in: .whitespacesAndNewlines)
                 let itemCategories: [String] = {
@@ -1017,51 +1088,115 @@ public enum CmsParser {
         }()
         guard let rawClass = rawClassAny as? [Any] else { return [] }
         var categories: [CmsCategory] = []
-        for entry in rawClass {
-            guard let item = entry as? [String: Any] else { continue }
-            let id = nonNullString(item["type_id"]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let name = nonNullString(item["type_name"]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let pid = nonNullString(item["type_pid"]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !id.isEmpty && !name.isEmpty {
-                categories.append(CmsCategory(id: id, name: name, parentId: pid))
+        var seenIds = Set<String>()
+
+        func appendCategoryEntries(_ entries: [Any], inheritedParentId: String) {
+            for entry in entries {
+                guard let item = entry as? [String: Any] else { continue }
+                let id = firstNonEmpty(item["type_id"], item["id"], item["tid"])
+                let name = firstNonEmpty(item["type_name"], item["name"], item["title"])
+                let explicitPid = firstNonEmpty(item["type_pid"], item["pid"], item["parent_id"], item["parentId"])
+                let pid = explicitPid.isEmpty ? inheritedParentId : explicitPid
+                if !id.isEmpty && !name.isEmpty && seenIds.insert(id).inserted {
+                    categories.append(CmsCategory(id: id, name: name, parentId: pid))
+                }
+                let nestedAny = item["children"] ?? item["sub"] ?? item["subclasses"] ?? item["child"] ?? item["sub_class"]
+                if let nested = nestedAny as? [Any], !nested.isEmpty, !id.isEmpty {
+                    appendCategoryEntries(nested, inheritedParentId: id)
+                }
             }
         }
+
+        appendCategoryEntries(rawClass, inheritedParentId: "")
         return categories
     }
 
     public static func parseFilters(_ rawText: String) -> [String: [CmsFilterGroup]] {
         let cleaned = ConfigDecoder.stripJsonComments(rawText)
-        guard let obj = (try? JSONSerialization.jsonObject(with: Data(cleaned.utf8))) as? [String: Any],
-              let rawFilters = obj["filters"] as? [String: Any]
-        else {
+        guard let obj = (try? JSONSerialization.jsonObject(with: Data(cleaned.utf8))) as? [String: Any] else {
             return [:]
         }
-        var out: [String: [CmsFilterGroup]] = [:]
-        for (typeId, rawGroupList) in rawFilters {
-            guard let arr = rawGroupList as? [Any] else { continue }
-            var groups: [CmsFilterGroup] = []
-            for gAny in arr {
-                guard let gMap = gAny as? [String: Any] else { continue }
-                let key = nonNullString(gMap["key"]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let name = nonNullString(gMap["name"]).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !key.isEmpty else { continue }
-                var opts: [CmsFilterOption] = []
-                if let vals = gMap["value"] as? [Any] {
-                    for vAny in vals {
-                        guard let vMap = vAny as? [String: Any] else { continue }
-                        let optName = firstNonEmpty(vMap["n"], vMap["name"])
-                        let optVal = firstNonEmpty(vMap["v"], vMap["value"])
+
+        func decodeJsonObject(_ value: Any?) -> Any? {
+            guard let value = value else { return nil }
+            if let str = value as? String {
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") {
+                    let unwrapped = ConfigDecoder.stripJsonComments(trimmed)
+                    if let parsed = try? JSONSerialization.jsonObject(with: Data(unwrapped.utf8)) {
+                        return parsed
+                    }
+                }
+            }
+            return value
+        }
+
+        let dataMap = obj["data"] as? [String: Any]
+        let rawFiltersCandidate = decodeJsonObject(
+            obj["filters"] ?? obj["filter"] ?? dataMap?["filters"] ?? dataMap?["filter"]
+        )
+        guard let rawFilters = rawFiltersCandidate as? [String: Any] else {
+            return [:]
+        }
+
+        func parseGroupDictionary(_ gMap: [String: Any]) -> CmsFilterGroup? {
+            let key = firstNonEmpty(gMap["key"], gMap["id"], gMap["field"], gMap["type"])
+            let name = firstNonEmpty(gMap["name"], gMap["title"], gMap["label"])
+            guard !key.isEmpty else { return nil }
+            let rawValsAny = decodeJsonObject(
+                gMap["value"] ?? gMap["values"] ?? gMap["options"] ?? gMap["list"] ?? gMap["items"]
+            )
+            var opts: [CmsFilterOption] = []
+            if let vals = rawValsAny as? [Any] {
+                for vAny in vals {
+                    if let vMap = vAny as? [String: Any] {
+                        let optName = firstNonEmpty(vMap["n"], vMap["name"], vMap["title"], vMap["label"])
+                        let rawVal = firstNonEmpty(vMap["v"], vMap["value"], vMap["id"], vMap["val"])
+                        let optVal = rawVal.isEmpty && (vMap["v"] == nil && vMap["value"] == nil && vMap["id"] == nil && vMap["val"] == nil)
+                            ? optName
+                            : rawVal
                         if !optName.isEmpty {
                             opts.append(CmsFilterOption(name: optName, value: optVal))
                         }
+                    } else if let str = vAny as? String {
+                        let clean = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !clean.isEmpty {
+                            opts.append(CmsFilterOption(name: clean, value: clean == "全部" ? "" : clean))
+                        }
                     }
                 }
-                if !opts.isEmpty {
-                    groups.append(CmsFilterGroup(key: key, name: name.isEmpty ? key : name, options: opts))
+            } else if let valStr = rawValsAny as? String, !valStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                for token in valStr.split(separator: ",") {
+                    let clean = String(token).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty {
+                        opts.append(CmsFilterOption(name: clean, value: clean == "全部" ? "" : clean))
+                    }
+                }
+            }
+            guard !opts.isEmpty else { return nil }
+            return CmsFilterGroup(key: key, name: name.isEmpty ? key : name, options: opts)
+        }
+
+        var out: [String: [CmsFilterGroup]] = [:]
+        for (typeId, rawGroupEntry) in rawFilters {
+            let normalizedKey = typeId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let decodedEntry = decodeJsonObject(rawGroupEntry)
+            var groups: [CmsFilterGroup] = []
+            if let arr = decodedEntry as? [Any] {
+                for gAny in arr {
+                    if let gMap = decodeJsonObject(gAny) as? [String: Any],
+                       let group = parseGroupDictionary(gMap)
+                    {
+                        groups.append(group)
+                    }
+                }
+            } else if let singleMap = decodedEntry as? [String: Any] {
+                if let group = parseGroupDictionary(singleMap) {
+                    groups.append(group)
                 }
             }
             if !groups.isEmpty {
-                out[typeId] = groups
+                out[normalizedKey] = groups
             }
         }
         return out
@@ -1554,7 +1689,15 @@ public enum CmsParser {
     private static func parseXmlCategories(_ rawXml: String) -> [CmsCategory] {
         let xml = stripXmlComments(rawXml)
         guard let regex = try? NSRegularExpression(
-            pattern: #"<ty\b[^>]*\bid\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)</ty>"#,
+            pattern: #"<ty\b([^>]*)>([\s\S]*?)</ty>"#,
+            options: [.caseInsensitive]
+        ),
+        let idRegex = try? NSRegularExpression(
+            pattern: #"\bid\s*=\s*["']([^"']+)["']"#,
+            options: [.caseInsensitive]
+        ),
+        let pidRegex = try? NSRegularExpression(
+            pattern: #"\b(?:type_pid|pid)\s*=\s*["']([^"']+)["']"#,
             options: [.caseInsensitive]
         ) else {
             return []
@@ -1562,13 +1705,24 @@ public enum CmsParser {
         let nsRange = NSRange(xml.startIndex..., in: xml)
         var out: [CmsCategory] = []
         for match in regex.matches(in: xml, range: nsRange) {
-            guard let r1 = Range(match.range(at: 1), in: xml),
-                  let r2 = Range(match.range(at: 2), in: xml)
+            guard let attrRange = Range(match.range(at: 1), in: xml),
+                  let bodyRange = Range(match.range(at: 2), in: xml)
             else { continue }
-            let id = String(xml[r1]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let name = cleanXmlText(String(xml[r2]))
+            let attrs = String(xml[attrRange])
+            let attrsNsRange = NSRange(attrs.startIndex..., in: attrs)
+            guard let idMatch = idRegex.firstMatch(in: attrs, range: attrsNsRange),
+                  let idValRange = Range(idMatch.range(at: 1), in: attrs)
+            else { continue }
+            let id = String(attrs[idValRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            var pid = ""
+            if let pidMatch = pidRegex.firstMatch(in: attrs, range: attrsNsRange),
+               let pidValRange = Range(pidMatch.range(at: 1), in: attrs)
+            {
+                pid = String(attrs[pidValRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let name = cleanXmlText(String(xml[bodyRange]))
             if !id.isEmpty && !name.isEmpty {
-                out.append(CmsCategory(id: id, name: name))
+                out.append(CmsCategory(id: id, name: name, parentId: pid))
             }
         }
         return out
@@ -2090,5 +2244,173 @@ public enum CmsParser {
             }
             return a.localizedStandardCompare(b) == .orderedAscending
         }
+    }
+}
+
+// MARK: - Two-Level Category Hierarchy & Dynamic Secondary Filter Resolution
+
+public enum CatalogCategoryHierarchy {
+    private static let primarySubFilterPriorityKeys: [String] = [
+        "class", "cate", "cateid", "type", "sub", "subtype", "genre", "plot", "tag", "channel",
+    ]
+    private static let primarySubFilterPriorityNames: [String] = [
+        "剧情", "类型", "分类", "二级分类", "子类", "题材", "风格", "频道",
+    ]
+
+    /// Returns true when at least one category references an existing category in `categories` as its parent.
+    public static func hasHierarchy(in categories: [CmsCategory]) -> Bool {
+        let validIds = Set(
+            categories.map { $0.id.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        )
+        return categories.contains { cat in
+            let id = cat.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            let pid = cat.parentId.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !pid.isEmpty && pid != "0" && pid != id && validIds.contains(pid)
+        }
+    }
+
+    /// Returns top-level categories (`大分类`). Any orphan category whose `parentId` does not exist in
+    /// `categories` is kept at top level so no playable category is ever hidden.
+    public static func topLevelCategories(from categories: [CmsCategory]) -> [CmsCategory] {
+        let validIds = Set(
+            categories.map { $0.id.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        )
+        var seen = Set<String>()
+        var out: [CmsCategory] = []
+        for cat in categories {
+            let id = cat.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, seen.insert(id).inserted else { continue }
+            let pid = cat.parentId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isChildOfExisting = !pid.isEmpty && pid != "0" && pid != id && validIds.contains(pid)
+            if !isChildOfExisting {
+                out.append(cat)
+            }
+        }
+        return out
+    }
+
+    /// Returns direct secondary child categories (`二级分类`) for a given top-level category ID.
+    public static func childCategories(of parentId: String, in categories: [CmsCategory]) -> [CmsCategory] {
+        let target = parentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty, target != "0", target != "all" else { return [] }
+        var seen = Set<String>()
+        var out: [CmsCategory] = []
+        for cat in categories {
+            let id = cat.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            let pid = cat.parentId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, id != target, pid == target, seen.insert(id).inserted else { continue }
+            out.append(cat)
+        }
+        return out
+    }
+
+    /// Resolves the owning top-level category ID for `categoryId` (returns itself if already top-level,
+    /// or walks `parentId` up to the owning top-level category if it is a secondary category).
+    public static func activeTopLevelCategoryId(
+        for categoryId: String,
+        in categories: [CmsCategory]
+    ) -> String {
+        let trimmed = categoryId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "all" else { return "" }
+        let byId = Dictionary(
+            categories.map { ($0.id.trimmingCharacters(in: .whitespacesAndNewlines), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var cursor = trimmed
+        var visited = Set<String>()
+        while visited.insert(cursor).inserted, let cat = byId[cursor] {
+            let pid = cat.parentId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if pid.isEmpty || pid == "0" || pid == cursor || byId[pid] == nil {
+                return cursor
+            }
+            cursor = pid
+        }
+        return trimmed
+    }
+
+    /// Resolves dynamic filter groups for a category ID, supporting exact ID, trimmed/case-insensitive ID,
+    /// category display name, parent category ID/name inheritance, and `"all"` / `"*"` / `""` global keys.
+    public static func resolveFilterGroups(
+        forCategoryId categoryId: String,
+        categories: [CmsCategory],
+        filtersByCategory: [String: [CmsFilterGroup]],
+        allowFirstCategoryFallback: Bool = false
+    ) -> [CmsFilterGroup] {
+        guard !filtersByCategory.isEmpty else { return [] }
+        let trimmed = categoryId.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func lookup(_ rawKey: String) -> [CmsFilterGroup]? {
+            let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let exact = filtersByCategory[key], !exact.isEmpty {
+                return exact
+            }
+            let lower = key.lowercased()
+            for (k, v) in filtersByCategory where !v.isEmpty {
+                if k.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == lower {
+                    return v
+                }
+            }
+            return nil
+        }
+
+        if !trimmed.isEmpty && trimmed != "all" {
+            if let direct = lookup(trimmed) { return direct }
+            if let cat = categories.first(where: { $0.id.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed }) {
+                if !cat.name.isEmpty, let byName = lookup(cat.name) {
+                    return byName
+                }
+                let parentId = activeTopLevelCategoryId(for: trimmed, in: categories)
+                if !parentId.isEmpty && parentId != trimmed {
+                    if let byParent = lookup(parentId) { return byParent }
+                    if let parentCat = categories.first(where: { $0.id.trimmingCharacters(in: .whitespacesAndNewlines) == parentId }),
+                       !parentCat.name.isEmpty,
+                       let byParentName = lookup(parentCat.name)
+                    {
+                        return byParentName
+                    }
+                }
+            }
+        }
+
+        for globalKey in ["", "all", "*"] {
+            if let global = lookup(globalKey) {
+                return global
+            }
+        }
+
+        if allowFirstCategoryFallback {
+            for cat in topLevelCategories(from: categories) where cat.id != "all" {
+                if let fallback = lookup(cat.id) { return fallback }
+                if !cat.name.isEmpty, let fallbackByName = lookup(cat.name) { return fallbackByName }
+            }
+        }
+        return []
+    }
+
+    /// Picks the primary inline secondary-classification filter group (e.g. `class` / `剧情` / `类型`)
+    /// from a category's resolved filter groups so Home can surface 2nd-level classification pills inline.
+    public static func primaryInlineSubFilterGroup(from groups: [CmsFilterGroup]) -> CmsFilterGroup? {
+        let usable = groups.filter { group in
+            let nonAllCount = group.options.filter { opt in
+                let val = opt.value.trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = opt.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                return !val.isEmpty && name != "全部"
+            }.count
+            return !group.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && nonAllCount > 0
+        }
+        guard !usable.isEmpty else { return nil }
+        for key in primarySubFilterPriorityKeys {
+            if let matched = usable.first(where: {
+                $0.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key
+            }) {
+                return matched
+            }
+        }
+        for name in primarySubFilterPriorityNames {
+            if let matched = usable.first(where: { $0.name.contains(name) }) {
+                return matched
+            }
+        }
+        return usable.first
     }
 }

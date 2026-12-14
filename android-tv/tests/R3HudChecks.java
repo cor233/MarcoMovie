@@ -1,11 +1,14 @@
 package com.pilipala.marcomovie;
 
+import android.content.SharedPreferences;
 import com.pilipala.marcomovie.hud.StartSpecBanner;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -27,15 +30,131 @@ public final class R3HudChecks {
     }
 
     public static void main(String[] args) throws Exception {
+        check(
+                "http_416".equals(TvSeekPerf.failure(new TvSeekStoryboard.HttpFailure(416))),
+                "Seek diagnostics carry only the numeric rejected HTTP status");
+        check(
+                "unavailable"
+                        .equals(
+                                TvSeekPerf.failure(
+                                        new java.io.IOException(
+                                                "https://example.test/private?secret=fixture"))),
+                "Seek diagnostics redact external error messages");
+        check(
+                "network_timeout".equals(TvSeekPerf.failure(new java.net.SocketTimeoutException()))
+                        && "decoder_frame"
+                                .equals(
+                                        TvSeekPerf.failure(
+                                                new java.io.IOException("Preview decoder frame"))),
+                "Seek diagnostics distinguish network and Android decoder failures");
+        testSeekPreviewPreference();
+        String preview = readJava("TvSeekFramePreview.java");
+        String anchor = readJava("TvSeekPreviewAnchor.java");
+        String playback = readJava("PlaybackController.java");
+        String activity = readJava("MainActivity.java");
+        check(
+                playback.indexOf(
+                                        "a.player.seekTo(target);",
+                                        playback.indexOf("boolean releasedRemoteKey"))
+                                < playback.indexOf(
+                                        "a.playbackControls.settleSeekPreview(target",
+                                        playback.indexOf("boolean releasedRemoteKey"))
+                        && playback.contains("finishSeek(a, !event.isCanceled(), true)"),
+                "Only completed remote key release can hold the thumbnail, after the real seek");
+        check(
+                activity.contains("playbackControls.cancelCommittedSeekPreview()")
+                        && preview.contains("commit.clear()")
+                        && preview.contains("ui.removeCallbacks(expireCommit)"),
+                "Fresh input and lifecycle teardown invalidate the committed preview");
+        check(
+                preview.contains("anchor.preparePicture(panel)")
+                        && anchor.contains("pictureReady ? View.VISIBLE : View.INVISIBLE")
+                        && anchor.contains("active ? View.INVISIBLE : View.GONE"),
+                "Seek panel participates in layout during extraction but cannot draw until a matching frame is bound");
         testDualStyleFramelessContracts();
+        testPersistentTitleLogoSettings();
         testClassicPillLabelsAndHeaderTitle();
         testHudBadgeFusionAndResolutionGate();
         testHdrRedrawSuppression();
+        testRemovedDanmuToolbarAction();
         testStartSpecBannerMiniModeAndStagger();
         testHeadingBottomResolutionAndRelayoutOrder();
         testMiniDetailsScaleClearancesAndPinning();
         testProtectedBoundariesAndTvBackGuard();
         System.out.println("ALL PASS (" + passed + " M2-R3 HUD & overlap checks)");
+    }
+
+    private static void testPersistentTitleLogoSettings() {
+        check(
+                PlayerChrome.logoGravity(0)
+                                == (android.view.Gravity.TOP | android.view.Gravity.LEFT)
+                        && PlayerChrome.logoGravity(1)
+                                == (android.view.Gravity.BOTTOM | android.view.Gravity.LEFT)
+                        && PlayerChrome.logoGravity(2)
+                                == (android.view.Gravity.BOTTOM | android.view.Gravity.RIGHT),
+                "Remote position choices place art at the three advertised physical corners");
+        for (int choice = 0; choice < 3; choice++) {
+            check(
+                    PlayerChrome.logoOption(choice, 0) == choice
+                            && PlayerChrome.logoOption(choice, 1) == choice,
+                    "Retains saved title logo size and position " + choice);
+        }
+        check(
+                PlayerChrome.logoOption(99, 0) == 0 && PlayerChrome.logoOption(-1, 1) == 1,
+                "Invalid saved options fall back to top-left and medium");
+    }
+
+    private static void testSeekPreviewPreference() {
+        Boolean[] stored = {null};
+        SharedPreferences.OnSharedPreferenceChangeListener[] listener = {null};
+        SharedPreferences prefs =
+                (SharedPreferences)
+                        Proxy.newProxyInstance(
+                                R3HudChecks.class.getClassLoader(),
+                                new Class<?>[] {SharedPreferences.class},
+                                (proxy, method, args) -> {
+                                    switch (method.getName()) {
+                                        case "getBoolean":
+                                            return stored[0] == null ? args[1] : stored[0];
+                                        case "registerOnSharedPreferenceChangeListener":
+                                            listener[0] =
+                                                    (SharedPreferences
+                                                                    .OnSharedPreferenceChangeListener)
+                                                            args[0];
+                                            return null;
+                                        case "unregisterOnSharedPreferenceChangeListener":
+                                            if (listener[0] == args[0]) listener[0] = null;
+                                            return null;
+                                        default:
+                                            throw new AssertionError(method.getName());
+                                    }
+                                });
+        List<Boolean> changes = new ArrayList<>();
+        TvSeekPreviewPreference first = new TvSeekPreviewPreference(prefs, changes::add);
+        check(
+                changes.equals(Arrays.asList(true)),
+                "Preview starts enabled for an existing unconfigured TV");
+        stored[0] = false;
+        listener[0].onSharedPreferenceChanged(prefs, "unrelated");
+        listener[0].onSharedPreferenceChanged(prefs, Prefs.TV_SEEK_PREVIEW);
+        listener[0].onSharedPreferenceChanged(prefs, Prefs.TV_SEEK_PREVIEW);
+        check(
+                changes.equals(Arrays.asList(true, false)),
+                "Disabling tears down one live preview and ignores unrelated notifications");
+        first.close();
+        changes.clear();
+        TvSeekPreviewPreference next = new TvSeekPreviewPreference(prefs, changes::add);
+        check(
+                changes.isEmpty(),
+                "Reopening a disabled player creates neither preview rail nor decoder");
+        stored[0] = null;
+        listener[0].onSharedPreferenceChanged(prefs, null);
+        next.close();
+        next.close();
+        next.onSharedPreferenceChanged(prefs, Prefs.TV_SEEK_PREVIEW);
+        check(
+                listener[0] == null && changes.equals(Arrays.asList(true, false)),
+                "Clearing the setting restores it and a retired session cannot restart");
     }
 
     private static void testDualStyleFramelessContracts() throws Exception {
@@ -44,7 +163,8 @@ public final class R3HudChecks {
 
         // Neither TV style wraps dock in TvGlassTier.createLiquidCapsule
         int style0Start = chromeSrc.indexOf("if (modernTv) {\n            fsBtn = null;");
-        int style1Start = chromeSrc.indexOf("} else {\n            modernHeaderRow = null;", style0Start);
+        int style1Start =
+                chromeSrc.indexOf("} else {\n            modernHeaderRow = null;", style0Start);
         int stateStart = chromeSrc.indexOf("state = new StateGlyph();", style1Start);
         check(
                 style0Start > 0 && style1Start > style0Start && stateStart > style1Start,
@@ -79,12 +199,14 @@ public final class R3HudChecks {
                                 < style0Block.indexOf("dock.addView(actionHost"),
                 "Style 0 builds 3 floating bottom rows in order: header -> progress -> actionHost");
         check(
-                chromeSrc.contains("if (modernTv) {\n                titleView.setVisibility(View.GONE);")
+                chromeSrc.contains(
+                                "if (modernTv) {\n                titleView.setVisibility(View.GONE);")
                         || chromeSrc.contains("titleView.setVisibility(View.GONE);"),
                 "Style 0 hides top-left titleView so title is not duplicated");
         check(
                 chromeSrc.contains("if (modernHeaderRow != null)")
-                        && chromeSrc.contains("modernHeaderRow.setVisibility(resolved ? View.GONE : View.VISIBLE)")
+                        && chromeSrc.contains(
+                                "modernHeaderRow.setVisibility(resolved ? View.GONE : View.VISIBLE)")
                         && chromeSrc.contains("dock.setVisibility(View.VISIBLE);"),
                 "Style 0 setProgressOnlyMode hides headerRow/actionHost while keeping progress row visible");
 
@@ -99,15 +221,20 @@ public final class R3HudChecks {
                         && controlsSrc.contains("classicPillLabel("),
                 "PlaybackControls styles Style 0 frameless icons (1.12f) and Style 1 translucent Chinese pills (0x26ffffff -> 0xfff5f7fb, 1.07f)");
         check(
-                controlsSrc.contains("if (!modernTv\n                && a.playerChrome.dock != null")
-                        && controlsSrc.contains("if (classicPillTextChanged && a.isTvDevice() && !modernTv && a.playerChrome != null) {\n            a.playerChrome.scheduleLayout();\n        }"),
+                controlsSrc.contains(
+                                "if (!modernTv\n                && a.playerChrome.dock != null")
+                        && controlsSrc.contains(
+                                "if (classicPillTextChanged && a.isTvDevice() && !modernTv && a.playerChrome != null) {\n            a.playerChrome.scheduleLayout();\n        }"),
                 "PlaybackControls anchors Style 0 tooltip above focused button and re-layouts Style 1 dock when pill text changes");
         check(
-                controlsSrc.contains("if (!modernTv) {\n            hideButtonTooltip(true);\n            return;\n        }")
-                        && controlsSrc.contains("if (!modernTv\n                || !a.controlsVisible"),
+                controlsSrc.contains(
+                                "if (!modernTv) {\n            hideButtonTooltip(true);\n            return;\n        }")
+                        && controlsSrc.contains(
+                                "if (!modernTv\n                || !a.controlsVisible"),
                 "PlaybackControls shows tooltips in Style 0 and suppresses redundant tooltips in Style 1");
         check(
-                controlsSrc.contains("timeline.setNextFocusDownId(lastFocusedModernButton.getId());")
+                controlsSrc.contains(
+                                "timeline.setNextFocusDownId(lastFocusedModernButton.getId());")
                         && controlsSrc.contains("cur.setNextFocusUpId(")
                         && controlsSrc.contains("cur.setNextFocusDownId(cur.getId());"),
                 "PlaybackControls wires timeline above action row for both Style 0 and Style 1");
@@ -125,44 +252,69 @@ public final class R3HudChecks {
                         : "";
         check(
                 sleepLinkBody.contains("boolean live = a.isLive();")
-                        && sleepLinkBody.contains("a.playerChrome.progress.getVisibility() == View.VISIBLE")
+                        && sleepLinkBody.contains(
+                                "a.playerChrome.progress.getVisibility() == View.VISIBLE")
                         && sleepLinkBody.contains("isSeekTimelineFocusable(")
-                        && sleepLinkBody.contains("warningVisible, warningExtendId, timeline.getId()"),
+                        && sleepLinkBody.contains(
+                                "warningVisible, warningExtendId, timeline.getId()"),
                 "PlaybackControls.syncSleepWarningTvFocusLinks excludes Live TV from hasTimeline and aligns timeline.getId() fallback");
     }
 
     private static void testClassicPillLabelsAndHeaderTitle() throws Exception {
         check(
                 "播放".equals(TvPlayerToolbarOrder.classicPillLabel("play-pause", false, 1f, false))
-                        && "暂停".equals(
-                                TvPlayerToolbarOrder.classicPillLabel("play-pause", false, 1f, true))
-                        && "选集".equals(
-                                TvPlayerToolbarOrder.classicPillLabel("episodes", false, 1f, true))
-                        && "频道".equals(
-                                TvPlayerToolbarOrder.classicPillLabel("episodes", true, 1f, true))
-                        && "下集".equals(
-                                TvPlayerToolbarOrder.classicPillLabel(
-                                        "next-episode", false, 1f, true))
-                        && "下台".equals(
-                                TvPlayerToolbarOrder.classicPillLabel(
-                                        "next-episode", true, 1f, true))
-                        && "线路".equals(
-                                TvPlayerToolbarOrder.classicPillLabel("lines", false, 1f, true))
-                        && "弹幕".equals(
-                                TvPlayerToolbarOrder.classicPillLabel("danmaku", false, 1f, true))
-                        && "音轨字幕".equals(
-                                TvPlayerToolbarOrder.classicPillLabel("tracks", false, 1f, true))
-                        && "倍速".equals(
-                                TvPlayerToolbarOrder.classicPillLabel("speed", false, 1f, true))
-                        && "1.5×".equals(
-                                TvPlayerToolbarOrder.classicPillLabel("speed", false, 1.5f, true))
-                        && "解码·MPV".equals(
-                                TvPlayerToolbarOrder.classicPillLabel(
-                                        "decoder", false, 1f, true, 3))
-                        && "节目单".equals(
-                                TvPlayerToolbarOrder.classicPillLabel("epg", true, 1f, true))
-                        && "更多".equals(
-                                TvPlayerToolbarOrder.classicPillLabel("more", false, 1f, true)),
+                        && "暂停"
+                                .equals(
+                                        TvPlayerToolbarOrder.classicPillLabel(
+                                                "play-pause", false, 1f, true))
+                        && "选集"
+                                .equals(
+                                        TvPlayerToolbarOrder.classicPillLabel(
+                                                "episodes", false, 1f, true))
+                        && "频道"
+                                .equals(
+                                        TvPlayerToolbarOrder.classicPillLabel(
+                                                "episodes", true, 1f, true))
+                        && "下集"
+                                .equals(
+                                        TvPlayerToolbarOrder.classicPillLabel(
+                                                "next-episode", false, 1f, true))
+                        && "下台"
+                                .equals(
+                                        TvPlayerToolbarOrder.classicPillLabel(
+                                                "next-episode", true, 1f, true))
+                        && "线路"
+                                .equals(
+                                        TvPlayerToolbarOrder.classicPillLabel(
+                                                "lines", false, 1f, true))
+                        && "弹幕"
+                                .equals(
+                                        TvPlayerToolbarOrder.classicPillLabel(
+                                                "danmaku", false, 1f, true))
+                        && "音轨字幕"
+                                .equals(
+                                        TvPlayerToolbarOrder.classicPillLabel(
+                                                "tracks", false, 1f, true))
+                        && "倍速"
+                                .equals(
+                                        TvPlayerToolbarOrder.classicPillLabel(
+                                                "speed", false, 1f, true))
+                        && "1.5×"
+                                .equals(
+                                        TvPlayerToolbarOrder.classicPillLabel(
+                                                "speed", false, 1.5f, true))
+                        && "解码·MPV"
+                                .equals(
+                                        TvPlayerToolbarOrder.classicPillLabel(
+                                                "decoder", false, 1f, true, 3))
+                        && "节目单"
+                                .equals(
+                                        TvPlayerToolbarOrder.classicPillLabel(
+                                                "epg", true, 1f, true))
+                        && "更多"
+                                .equals(
+                                        TvPlayerToolbarOrder.classicPillLabel(
+                                                "more", false, 1f, true)),
                 "TvPlayerToolbarOrder.classicPillLabel resolves concise Chinese labels for Style 1");
 
         String hdr1 = PlayerChrome.formatStyle1HeaderTitle("庆余年", "第08集", "极速4K源", "4K专线");
@@ -177,26 +329,37 @@ public final class R3HudChecks {
         // Skeuomorphic vector AV spec badge classification & display normalization
         check(
                 TvSpecBadgeView.classifyKind("4K") == TvSpecBadgeView.KIND_4K_8K
-                        && "4K UHD".equals(TvSpecBadgeView.formatDisplayText("4K", TvSpecBadgeView.KIND_4K_8K))
-                        && TvSpecBadgeView.classifyKind("DV · ATMOS") == TvSpecBadgeView.KIND_DOLBY_VISION
-                        && TvSpecBadgeView.shouldUseDoubleDEmblem("DV · ATMOS", TvSpecBadgeView.KIND_DOLBY_VISION)
+                        && "4K UHD"
+                                .equals(
+                                        TvSpecBadgeView.formatDisplayText(
+                                                "4K", TvSpecBadgeView.KIND_4K_8K))
+                        && TvSpecBadgeView.classifyKind("DV · ATMOS")
+                                == TvSpecBadgeView.KIND_DOLBY_VISION
+                        && TvSpecBadgeView.shouldUseDoubleDEmblem(
+                                "DV · ATMOS", TvSpecBadgeView.KIND_DOLBY_VISION)
                         && TvSpecBadgeView.classifyKind("HDR10+") == TvSpecBadgeView.KIND_HDR
-                        && TvSpecBadgeView.classifyKind("AAC 2.0") == TvSpecBadgeView.KIND_AUDIO_FORMAT
+                        && TvSpecBadgeView.classifyKind("AAC 2.0")
+                                == TvSpecBadgeView.KIND_AUDIO_FORMAT
                         && "2.0".equals(TvSpecBadgeView.extractChannelLayout("AAC 2.0"))
                         && "7.1".equals(TvSpecBadgeView.extractChannelLayout("TRUEHD 7.1"))
-                        && TvSpecBadgeView.classifyKind("1080P") == TvSpecBadgeView.KIND_RESOLUTION_HD
+                        && TvSpecBadgeView.classifyKind("1080P")
+                                == TvSpecBadgeView.KIND_RESOLUTION_HD
                         && TvSpecBadgeView.classifyKind("HEVC") == TvSpecBadgeView.KIND_CODEC
                         && TvSpecBadgeView.isFramelessCinemaStyle()
                         && "3840×2160 · 4K".equals(PlayerChrome.formatResolutionSubline(3840, 2160))
-                        && "1920×1080 · 1080P".equals(PlayerChrome.formatResolutionSubline(1920, 1080)),
+                        && "1920×1080 · 1080P"
+                                .equals(PlayerChrome.formatResolutionSubline(1920, 1080)),
                 "TvSpecBadgeView renders frameless cinema logotypes with channel constellations & resolution subline");
 
         String chromeSrc = readJava("PlayerChrome.java");
         check(
-                chromeSrc.contains("modernArtisticTitle = new TvArtisticTitleView(a)")
-                        && chromeSrc.contains("actionHost.setGravity(Gravity.START | Gravity.CENTER_VERTICAL)")
+                chromeSrc.contains("persistentTitleLogo = new TvArtisticTitleView(a)")
+                        && chromeSrc.contains("modernTitleSlot.addView(cardTitleView")
+                        && chromeSrc.contains("boolean eligible = !a.controlsVisible && a.prepared")
+                        && chromeSrc.contains(
+                                "actionHost.setGravity(Gravity.START | Gravity.CENTER_VERTICAL)")
                         && chromeSrc.contains("new TvSpecBadgeView(a, label, badgeUnit)"),
-                "PlayerChrome wires Style 0 artistic title, left-aligned actionHost, and skeuomorphic TvSpecBadgeView");
+                "PlayerChrome separates the corner artwork from the HUD title, left-aligned actionHost, and skeuomorphic TvSpecBadgeView");
         check(
                 chromeSrc.contains("modernHeaderRow = a.vertical();")
                         && chromeSrc.contains("modernHeaderRow.addView(modernTitleTopRow")
@@ -272,12 +435,7 @@ public final class R3HudChecks {
 
         List<String> vp9DdStream =
                 PlayerChrome.buildHudBadgeLabels(
-                        Arrays.asList("4K", "VP9", "DD 5.1", "MPV 播放"),
-                        3840,
-                        2160,
-                        "",
-                        "",
-                        false);
+                        Arrays.asList("4K", "VP9", "DD 5.1", "MPV 播放"), 3840, 2160, "", "", false);
         check(
                 vp9DdStream.contains("4K")
                         && vp9DdStream.contains("VP9")
@@ -313,12 +471,12 @@ public final class R3HudChecks {
                         && !PlayerChrome.shouldBringTopRightHudToFront(false, true, false, false),
                 "shouldBringTopRightHudToFront skips 1Hz bringToFront when HDR controls are hidden");
         check(
-                !PlayerChrome.shouldSkipHudProgressRedraw(true, "", false)
-                        && !PlayerChrome.shouldSkipHudProgressRedraw(true, "00:00/--:--", false)
-                        && PlayerChrome.shouldSkipHudProgressRedraw(true, "00:00/--:--", true)
-                        && PlayerChrome.shouldSkipHudProgressRedraw(true, "直播/", true)
-                        && !PlayerChrome.shouldSkipHudProgressRedraw(false, "00:00/--:--", true),
-                "shouldSkipHudProgressRedraw suppresses 1Hz redraws after initial populate even for /--:-- on HDR");
+                PlayerChrome.shouldRefreshHudText("00:00/--:--", "00:01/01:20", true)
+                        && PlayerChrome.shouldRefreshHudText("23:59", "00:00", true)
+                        && PlayerChrome.shouldRefreshHudText("12:10", "12:10", false)
+                        && !PlayerChrome.shouldRefreshHudText("12:10", "12:10", true)
+                        && !PlayerChrome.shouldRefreshHudText("LIVE/", "LIVE/", true),
+                "Top-right HUD advances elapsed time and wall minutes, and skips unchanged text");
 
         String chromeSrc = readJava("PlayerChrome.java");
         String controlsSrc = readJava("PlaybackControls.java");
@@ -328,18 +486,49 @@ public final class R3HudChecks {
                 syncClockStart > 0 && syncClockEnd > syncClockStart
                         ? chromeSrc.substring(syncClockStart, syncClockEnd)
                         : "";
+        String clockCalls = syncClockBody.replaceAll("\\s+", "");
         int suppressIdx =
-                syncClockBody.indexOf(
-                        "shouldSuppressLiveHudRedraws(true, hdrSurfaceActive, a.controlsVisible);");
-        int bringIdx = syncClockBody.indexOf("tvTopRightHud.bringToFront()");
+                clockCalls.indexOf(
+                        "shouldSuppressLiveHudRedraws(true,hdrSurfaceActive,a.controlsVisible);");
+        int bringIdx = clockCalls.indexOf("tvTopRightHud.bringToFront()");
         check(
-                chromeSrc.contains("if (shouldSkipHudProgressRedraw(")
+                chromeSrc.contains("shouldRefreshHudText(lastHudProgressKey, key,")
+                        && clockCalls.contains("shouldRefreshHudText(lastPersistentClockText,now,")
+                        && clockCalls.contains("wasHudHidden||(hudProgressView")
                         && suppressIdx > 0
                         && bringIdx > suppressIdx
                         && syncClockBody.contains("shouldBringTopRightHudToFront(")
                         && chromeSrc.contains("if (showHud && !suppressLiveHud) {")
                         && controlsSrc.contains("shouldSuppressLiveHudRedraws("),
-                "PlayerChrome.updatePlaybackHud/syncClockViews evaluate shouldSuppressLiveHudRedraws before bringToFront and gate 1Hz redraws");
+                "Both visible labels use value changes on HDR and SDR, while layer reordering remains suppressed on HDR");
+    }
+
+    private static void testRemovedDanmuToolbarAction() throws Exception {
+        for (boolean modern : new boolean[] {false, true}) {
+            java.util.List<String> order = TvPlayerToolbarOrder.resolveOrder("", modern, false);
+            order.remove(TvPlayerToolbarOrder.KEY_DANMAKU);
+            String saved = TvPlayerToolbarOrder.mergeEditedOrder("", order, modern);
+            for (boolean multi : new boolean[] {false, true}) {
+                java.util.List<String> mounted =
+                        TvPlayerToolbarOrder.visibleOrderForSession(saved, modern, false, multi);
+                check(
+                        !mounted.contains(TvPlayerToolbarOrder.KEY_DANMAKU)
+                                && mounted.contains(TvPlayerToolbarOrder.KEY_MORE),
+                        "Removed danmu stays out of saved TV toolbar for modern="
+                                + modern
+                                + ", multi="
+                                + multi);
+            }
+        }
+        String controls = readJava("PlaybackControls.java").replaceAll("\\s+", "");
+        check(
+                !controls.contains("registerHiddenAction(TvPlayerToolbarOrder.KEY_DANMAKU")
+                        && controls.contains(
+                                "!renderedTvToolbarOrder.equals(TvPlayerToolbarOrder.saved(")
+                        && controls.contains("buttons.get(key)!=anchor")
+                        && controls.contains(
+                                "actions.add(()->danmaku(()->more(danmuFallbackIdx)))"),
+                "Reopening the toolbar reconciles its saved arrangement and only current buttons own tooltips");
     }
 
     private static void testStartSpecBannerMiniModeAndStagger() throws Exception {
@@ -363,8 +552,10 @@ public final class R3HudChecks {
         check(
                 bannerSrc.contains("!controlsVisible && pendingReveal")
                         && bannerSrc.contains("setMiniModeSuppressed(")
-                        && bannerSrc.contains("if (scheduledReveal) {\n                pendingReveal = true;\n            }")
-                        && bannerSrc.contains("if (miniModeSuppressed) {\n            pendingReveal = true;\n            cancel();\n            return;\n        }"),
+                        && bannerSrc.contains(
+                                "if (scheduledReveal) {\n                pendingReveal = true;\n            }")
+                        && bannerSrc.contains(
+                                "if (miniModeSuppressed) {\n            pendingReveal = true;\n            cancel();\n            return;\n        }"),
                 "StartSpecBanner preserves !controlsVisible && pendingReveal, preserves scheduledReveal across miniMode suppression, and enforces miniModeSuppressed");
     }
 
@@ -386,14 +577,13 @@ public final class R3HudChecks {
         int lastHeadingRef = relayoutBody.lastIndexOf("heading,");
         int syncBannerCall = relayoutBody.indexOf("syncStartSpecBannerSafeLayout(safe);");
         check(
-                relayoutStart > 0
-                        && lastHeadingRef > 0
-                        && syncBannerCall > lastHeadingRef,
+                relayoutStart > 0 && lastHeadingRef > 0 && syncBannerCall > lastHeadingRef,
                 "PlayerChrome.relayout invokes syncStartSpecBannerSafeLayout(safe) AFTER all place(heading, ...) calls");
         check(
                 chromeSrc.contains("heading.addOnLayoutChangeListener(")
                         && chromeSrc.contains("startSpecBanner.setMiniModeSuppressed(a.miniMode);")
-                        && chromeSrc.contains("if (!a.miniMode) {\n                startSpecBanner.onControlsVisibilityChanged(a.controlsVisible);"),
+                        && chromeSrc.contains(
+                                "if (!a.miniMode) {\n                startSpecBanner.onControlsVisibilityChanged(a.controlsVisible);"),
                 "PlayerChrome attaches OnLayoutChangeListener to heading and guards StartSpecBanner on !a.miniMode");
         int minStart = ctrlSrc.indexOf("static void minimizePlayback(");
         int expStart = ctrlSrc.indexOf("static void expandPlayback(");
@@ -462,7 +652,8 @@ public final class R3HudChecks {
                         && secondBack < 0
                         && nonTvGuard > 0
                         && firstBack < elseBranch
-                        && chromeSrc.substring(elseBranch, elseBranch + 140)
+                        && chromeSrc
+                                .substring(elseBranch, elseBranch + 140)
                                 .contains("backBtn = null;"),
                 "PlayerChrome creates player-back strictly inside !a.isTvDevice() and nulls it on TV");
 

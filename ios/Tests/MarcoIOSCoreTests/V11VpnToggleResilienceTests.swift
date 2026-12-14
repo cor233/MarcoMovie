@@ -431,10 +431,10 @@ final class V11VpnToggleResilienceTests: XCTestCase {
         XCTAssertEqual(directFetchedIps.value, ["93.184.216.34"], "Must connect directly to real public IP resolved via DoH")
     }
 
-    // MARK: - 3. TMDB 0.9s VPN-Off Fast Probe, Non-Blocking Race Gate & Instant Circuit Breaker
+    // MARK: - 3. TMDB 3.2s VPN-Off Fast Probe, Non-Blocking Race Gate & V25 3-Strike Circuit Breaker
 
     func testTmdbVpnOffFastCircuitBreakerAndAutoResetOnTransition() async throws {
-        XCTAssertEqual(TmdbNetworkCoordinator.noVpnDirectProbeTimeoutSeconds, 0.9, accuracy: 0.001)
+        XCTAssertEqual(TmdbNetworkCoordinator.noVpnDirectProbeTimeoutSeconds, 3.2, accuracy: 0.001)
 
         let isolatedCoord = NetworkPathTransitionCoordinator(enableSystemMonitor: false)
         isolatedCoord.resetForTesting(
@@ -461,7 +461,7 @@ final class V11VpnToggleResilienceTests: XCTestCase {
             if host == "media.themoviedb.org" {
                 mediaBackupHits.withLock { $0 += 1 }
             }
-            // Simulate completely blackholed overseas image.tmdb.org after VPN turned off
+            // Simulate completely blackholed overseas image.tmdb.org / media.themoviedb.org after VPN turned off
             return .hang
         }
 
@@ -472,29 +472,54 @@ final class V11VpnToggleResilienceTests: XCTestCase {
         let firstResult = await tmdbCoord.fetchImageData(
             rawUrl: "https://image.tmdb.org/t/p/w500/v11_vpn_off_poster.jpg",
             preferredSize: .card,
-            session: session
+            session: session,
+            hasConfiguredApiKey: false
         )
         let firstElapsed = CFAbsoluteTimeGetCurrent() - probeStart
 
         XCTAssertNil(firstResult, "Hung image.tmdb.org must time out and return nil so PosterImageLoader falls back to Douban")
-        XCTAssertLessThan(firstElapsed, 1.7, "Unstructured 0.9s VPN-off probe must NOT block on hung sockets or serial retries")
-        XCTAssertEqual(mediaBackupHits.value, 0, "VPN-off image probe must skip slow serial media.themoviedb.org backup")
-        XCTAssertFalse(tmdbCoord.isImageLikelyReachable(), "First VPN-off timeout must immediately trip .image circuit breaker")
+        XCTAssertLessThan(firstElapsed, 8.5, "Unstructured 3.2s VPN-off primary + backup probes must NOT block on 15s hung sockets")
+        XCTAssertEqual(mediaBackupHits.value, 1, "V17 VPN-off image probe attempts media.themoviedb.org backup once within timeout budget before recording strike")
+        XCTAssertEqual(tmdbCoord.consecutiveFailureCount(for: .image), 1, "First VPN-off timeout must record strike 1 of 3")
+        XCTAssertTrue(tmdbCoord.isImageLikelyReachable(), "Single timeout must leave .image breaker closed under V25 3-strike policy")
 
-        // Second card requesting image.tmdb.org must short-circuit in 0ms without touching the network
+        // Strikes 2 & 3 under continuous VPN-off failures trip the .image circuit breaker
+        V11MockURLProtocol.reset { _ in .fail(.timedOut) }
+        let strike2Result = await tmdbCoord.fetchImageData(
+            rawUrl: "https://image.tmdb.org/t/p/w500/v11_vpn_off_strike2.jpg",
+            preferredSize: .card,
+            session: session,
+            hasConfiguredApiKey: false
+        )
+        XCTAssertNil(strike2Result)
+        XCTAssertEqual(tmdbCoord.consecutiveFailureCount(for: .image), 2)
+        XCTAssertTrue(tmdbCoord.isImageLikelyReachable(), "2nd consecutive timeout must still keep .image breaker closed")
+
+        let strike3Result = await tmdbCoord.fetchImageData(
+            rawUrl: "https://image.tmdb.org/t/p/w500/v11_vpn_off_strike3.jpg",
+            preferredSize: .card,
+            session: session,
+            hasConfiguredApiKey: false
+        )
+        XCTAssertNil(strike3Result)
+        XCTAssertEqual(tmdbCoord.consecutiveFailureCount(for: .image), TmdbNetworkCoordinator.circuitBreakerFailureThreshold)
+        XCTAssertFalse(tmdbCoord.isImageLikelyReachable(), "3rd consecutive VPN-off timeout must trip .image circuit breaker")
+
+        // Subsequent card requesting image.tmdb.org must short-circuit in 0ms without touching the network
         let beforeSecondCount = V11MockURLProtocol.recordedRequestURLs().count
         let secondStart = CFAbsoluteTimeGetCurrent()
         let secondResult = await tmdbCoord.fetchImageData(
             rawUrl: "https://image.tmdb.org/t/p/w500/v11_second_card.jpg",
             preferredSize: .card,
-            session: session
+            session: session,
+            hasConfiguredApiKey: false
         )
         let secondElapsed = CFAbsoluteTimeGetCurrent() - secondStart
         XCTAssertNil(secondResult)
         XCTAssertLessThan(secondElapsed, 0.1, "Circuit-broken image.tmdb.org must short-circuit immediately (~0ms)")
         XCTAssertEqual(V11MockURLProtocol.recordedRequestURLs().count, beforeSecondCount, "Short-circuited request must not hit network")
 
-        // Re-enabling VPN must automatically reset the TMDB circuit breaker
+        // Re-enabling VPN must automatically reset both the consecutive failure counter and TMDB circuit breaker
         isolatedCoord.simulateTransitionForTesting(
             to: NetworkEnvironmentSnapshot(
                 isSatisfied: true,
@@ -505,6 +530,7 @@ final class V11VpnToggleResilienceTests: XCTestCase {
             ),
             trigger: "unit_vpn_restored"
         )
+        XCTAssertEqual(tmdbCoord.consecutiveFailureCount(for: .image), 0, "Network/VPN transition must reset consecutive .image failure counter")
         XCTAssertTrue(tmdbCoord.isImageLikelyReachable(), "Network/VPN transition must auto-reset TMDB circuit breaker")
     }
 

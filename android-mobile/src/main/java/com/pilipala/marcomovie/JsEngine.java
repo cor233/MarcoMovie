@@ -1392,7 +1392,12 @@ public final class JsEngine implements SourceEngine {
     }
 
     public String search(String keyword, int page) throws Exception {
-        return call("search", keyword, false, page);
+        return search(keyword, page, false);
+    }
+
+    @Override
+    public String search(String keyword, int page, boolean quick) throws Exception {
+        return call("search", keyword, quick, page);
     }
 
     public String player(String flag, String id) throws Exception {

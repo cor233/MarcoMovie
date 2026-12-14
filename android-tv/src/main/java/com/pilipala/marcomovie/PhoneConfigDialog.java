@@ -133,6 +133,7 @@ final class PhoneConfigDialog {
         }
         try {
             String ip = lanAddress();
+            TvLocalSourceImporter files = new TvLocalSourceImporter(a);
             server =
                     ConfigTransferServer.withBatchImporter(
                                     (address, appendMerge) -> {
@@ -223,7 +224,29 @@ final class PhoneConfigDialog {
                                         if (failure.get() != null) throw failure.get();
                                     },
                                     null)
-                            .withFileImporter(this::importPhoneFile);
+                            .withFileImporter(this::importPhoneFile)
+                            .withDocuments(
+                                    new ConfigTransferServer.DocumentImporter() {
+                                        public void add(String name, byte[] bytes)
+                                                throws Exception {
+                                            if (server.expired()
+                                                    || a.phoneConfig != PhoneConfigDialog.this)
+                                                throw new java.io.IOException("扫码导入已关闭");
+                                            files.add(name, bytes, "", false);
+                                        }
+
+                                        public void finish() throws Exception {
+                                            files.refresh();
+                                            a.ui.post(
+                                                    () -> {
+                                                        if (a.phoneConfig
+                                                                == PhoneConfigDialog.this) {
+                                                            finished = true;
+                                                            if (dialog != null) dialog.dismiss();
+                                                        }
+                                                    });
+                                        }
+                                    });
             String address = server.address(ip);
             String qrPayload = server.bindQrAddress(ip);
             int qrSize =
@@ -261,7 +284,7 @@ final class PhoneConfigDialog {
             rightCol.setClipToPadding(false);
             TextView note =
                     a.text(
-                            "手机与电视连接同一 Wi-Fi，扫码可粘贴 1 个或多个配置地址（每行一个，支持 分组名,网址），多源导入将自动按源分组。",
+                            "手机与电视连接同一 Wi-Fi，扫码可批量选择 ZIP 包、PY 脚本或 JSON 配置，也可粘贴配置地址（每行一个）。",
                             13.5f,
                             0xffdce3ed);
             note.setLineSpacing(a.dp(3), 1f);

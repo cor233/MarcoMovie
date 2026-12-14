@@ -12,6 +12,7 @@ import os
 import wave
 import zipfile
 
+from prepare_android_tv_platform import prepare as tv_compile_sdk
 from android_build_common import ANDROID, JDK, ROOT, SDK, exe, resolve_signing_key, run
 from build_quickjs_deadline import build as build_quickjs_deadline
 
@@ -35,7 +36,7 @@ def sign(source, name, module_dir=None):
     return output
 
 
-def build_live_plugin(app_classes, tests_dir):
+def build_live_plugin(app_classes, tests_dir, android_jar):
     # Deliberately separate DEX: exercise DexClassLoader, not a class on the app path.
     fixture = OUT / 'live-plugin'
     for name in ('classes', 'dex'):
@@ -45,19 +46,20 @@ def build_live_plugin(app_classes, tests_dir):
                 raise RuntimeError('Plugin fixture output leaves its build directory')
             old.unlink()
     run(exe(JDK/'bin', 'javac'), '-encoding', 'UTF-8', '-source', '8', '-target', '8', '-Xlint:-options',
-        '-classpath', str(ANDROID)+os.pathsep+str(app_classes), '-d', fixture/'classes',
+        '-classpath', str(android_jar)+os.pathsep+str(app_classes), '-d', fixture/'classes',
         *sorted((tests_dir / 'plugin').glob('*.java')))
     with zipfile.ZipFile(fixture/'classes.jar', 'w') as jar:
         for compiled in (fixture/'classes').rglob('*.class'):
             jar.write(compiled, compiled.relative_to(fixture/'classes').as_posix())
     run(exe(JDK/'bin', 'java'), '-cp', SDK/'lib/d8.jar', 'com.android.tools.r8.D8', '--min-api', '23',
-        '--lib', ANDROID, '--classpath', app_classes, '--output', fixture/'dex', fixture/'classes.jar')
+        '--lib', android_jar, '--classpath', app_classes, '--output', fixture/'dex', fixture/'classes.jar')
     with zipfile.ZipFile(OUT/'assets/live-fixture.jar', 'w') as jar:
         for dex in (fixture/'dex').glob('*.dex'):
             jar.write(dex, dex.name)
 
 
 def main(phone=False):
+    android_jar = ANDROID if phone else tv_compile_sdk()
     global MODULE, BUILD, OUT, PROBES
     MODULE = ROOT / ('android-mobile' if phone else 'android-tv')
     BUILD = MODULE / 'build'
@@ -90,11 +92,11 @@ def main(phone=False):
     with wave.open(str(OUT / "assets/timeline.wav"), "wb") as audio:
         audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
         audio.writeframes(b"\x00\x00" * 8000 * 60)
-    build_live_plugin(app_classes, tests_dir)
+    build_live_plugin(app_classes, tests_dir, android_jar)
     run(exe(SDK, "aapt2"), "link", "-o", OUT / "resources.apk", "--manifest", manifest,
-        "-I", ANDROID, "-A", OUT / "assets")
+        "-I", android_jar, "-A", OUT / "assets")
     run(exe(JDK / "bin", "javac"), "-encoding", "UTF-8", "-source", "8", "-target", "8", "-Xlint:-options",
-        "-classpath", str(ANDROID) + os.pathsep + str(app_classes), "-d", OUT / "classes",
+        "-classpath", str(android_jar) + os.pathsep + str(app_classes), "-d", OUT / "classes",
         *(tests_dir / (name + ".java") for name in PROBES),
         tests_dir / "HttpT4Checks.java",
         *([tests_dir / "HomeRenderDiagnostics.java"] if "HomeProbe" in PROBES else []))
@@ -102,7 +104,7 @@ def main(phone=False):
         for compiled in (OUT / "classes").rglob("*.class"):
             jar.write(compiled, compiled.relative_to(OUT / "classes").as_posix())
     run(exe(JDK / "bin", "java"), "-cp", SDK / "lib/d8.jar", "com.android.tools.r8.D8", "--min-api", "23",
-        "--lib", ANDROID, "--classpath", app_classes, "--output", OUT / "dex", OUT / "classes.jar")
+        "--lib", android_jar, "--classpath", app_classes, "--output", OUT / "dex", OUT / "classes.jar")
     with zipfile.ZipFile(OUT / "resources.apk") as resources, zipfile.ZipFile(OUT / "probe-unsigned.apk", "w") as apk:
         for entry in resources.infolist():
             apk.writestr(entry, resources.read(entry.filename))

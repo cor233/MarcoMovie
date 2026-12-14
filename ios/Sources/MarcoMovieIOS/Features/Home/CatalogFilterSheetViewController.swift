@@ -196,14 +196,21 @@ private final class FilterDimensionTabButton: UIControl {
 /// - Responsive 2–4 column equal-width option chip grid
 /// - Bottom fixed `重置` & `应用筛选` bar
 public final class CatalogFilterSheetViewController: UIViewController, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
+    private enum FilterDimensionKind {
+        case primaryCategory
+        case secondaryCategory
+        case dynamicFilter
+    }
+
     private struct FilterDimension {
         let key: String
         let title: String
-        let isCategoryDimension: Bool
+        let kind: FilterDimensionKind
         let options: [CmsFilterOption]
     }
 
     private static let categoryDimensionKey = "__marco_category__"
+    private static let secondaryCategoryDimensionKey = "__marco_secondary_category__"
 
     private let sanitizedCategories: [CmsCategory]
     private let filtersByCategory: [String: [CmsFilterGroup]]
@@ -309,11 +316,12 @@ public final class CatalogFilterSheetViewController: UIViewController, UICollect
 
     public override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
+        guard isViewLoaded else { return }
         if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle
             || previousTraitCollection?.preferredContentSizeCategory != traitCollection.preferredContentSizeCategory
         {
             refreshAllVisuals()
-            collectionView.reloadData()
+            collectionView?.reloadData()
         }
     }
 
@@ -500,32 +508,54 @@ public final class CatalogFilterSheetViewController: UIViewController, UICollect
 
     // MARK: - Dimensions & Data
 
+    private var activeDraftTopLevelCategoryId: String {
+        CatalogCategoryHierarchy.activeTopLevelCategoryId(for: draftCategoryId, in: sanitizedCategories)
+    }
+
     private func rebuildDimensions(resetActiveIndexIfNeeded: Bool) {
+        let previousActiveKey: String? = (activeDimensionIndex >= 0 && activeDimensionIndex < dimensions.count)
+            ? dimensions[activeDimensionIndex].key
+            : nil
         var next: [FilterDimension] = []
 
-        // 1. Category dimension ("类别")
+        // 1. Primary top-level category dimension ("类别")
+        let topLevelCats = CatalogCategoryHierarchy.topLevelCategories(from: sanitizedCategories)
         var catOptions: [CmsFilterOption] = [CmsFilterOption(name: "全部", value: "")]
-        for cat in sanitizedCategories where cat.id != "all" {
+        for cat in topLevelCats where cat.id != "all" {
             catOptions.append(CmsFilterOption(name: cat.name, value: cat.id))
         }
         next.append(FilterDimension(
             key: Self.categoryDimensionKey,
             title: "类别",
-            isCategoryDimension: true,
+            kind: .primaryCategory,
             options: catOptions
         ))
 
-        // 2. Dynamic site filter groups for selected category (or global fallback)
-        let dynamicGroups: [CmsFilterGroup]
-        if !draftCategoryId.isEmpty, let specific = filtersByCategory[draftCategoryId], !specific.isEmpty {
-            dynamicGroups = specific
-        } else if let global = filtersByCategory[""] ?? filtersByCategory["all"], !global.isEmpty {
-            dynamicGroups = global
-        } else if let firstKey = sanitizedCategories.first?.id, let fallback = filtersByCategory[firstKey], !fallback.isEmpty {
-            dynamicGroups = fallback
-        } else {
-            dynamicGroups = []
+        // 1.5. Secondary category dimension ("二级分类") when the chosen top-level category has children
+        let activeTopId = activeDraftTopLevelCategoryId
+        if !activeTopId.isEmpty {
+            let childCats = CatalogCategoryHierarchy.childCategories(of: activeTopId, in: sanitizedCategories)
+            if !childCats.isEmpty {
+                var subOptions: [CmsFilterOption] = [CmsFilterOption(name: "全部", value: activeTopId)]
+                for child in childCats where child.id != "all" {
+                    subOptions.append(CmsFilterOption(name: child.name, value: child.id))
+                }
+                next.append(FilterDimension(
+                    key: Self.secondaryCategoryDimensionKey,
+                    title: "二级分类",
+                    kind: .secondaryCategory,
+                    options: subOptions
+                ))
+            }
         }
+
+        // 2. Dynamic site filter groups for selected category (ID, name, parent inheritance, or global fallback)
+        let dynamicGroups = CatalogCategoryHierarchy.resolveFilterGroups(
+            forCategoryId: draftCategoryId,
+            categories: sanitizedCategories,
+            filtersByCategory: filtersByCategory,
+            allowFirstCategoryFallback: draftCategoryId.isEmpty
+        )
 
         var validFilterKeys = Set<String>()
         for group in dynamicGroups {
@@ -557,7 +587,7 @@ public final class CatalogFilterSheetViewController: UIViewController, UICollect
             next.append(FilterDimension(
                 key: group.key,
                 title: cleanName,
-                isCategoryDimension: false,
+                kind: .dynamicFilter,
                 options: opts
             ))
         }
@@ -566,7 +596,13 @@ public final class CatalogFilterSheetViewController: UIViewController, UICollect
         draftFilters = draftFilters.filter { validFilterKeys.contains($0.key) && !$0.value.isEmpty }
         dimensions = next
 
-        if resetActiveIndexIfNeeded || activeDimensionIndex >= dimensions.count {
+        if resetActiveIndexIfNeeded {
+            activeDimensionIndex = 0
+        } else if let prevKey = previousActiveKey,
+                  let matchedIndex = next.firstIndex(where: { $0.key == prevKey })
+        {
+            activeDimensionIndex = matchedIndex
+        } else if activeDimensionIndex >= dimensions.count {
             activeDimensionIndex = 0
         }
 
@@ -605,19 +641,29 @@ public final class CatalogFilterSheetViewController: UIViewController, UICollect
     }
 
     private func isDimensionSelected(_ dim: FilterDimension) -> Bool {
-        if dim.isCategoryDimension {
-            return !draftCategoryId.isEmpty
+        switch dim.kind {
+        case .primaryCategory:
+            return !activeDraftTopLevelCategoryId.isEmpty
+        case .secondaryCategory:
+            let topId = activeDraftTopLevelCategoryId
+            return !draftCategoryId.isEmpty && !topId.isEmpty && draftCategoryId != topId
+        case .dynamicFilter:
+            return !(draftFilters[dim.key] ?? "").isEmpty
         }
-        return !(draftFilters[dim.key] ?? "").isEmpty
     }
 
     private func formattedSummaryText() -> String {
         var parts: [String] = []
-        if !draftCategoryId.isEmpty {
-            let name = sanitizedCategories.first(where: { $0.id == draftCategoryId })?.name ?? draftCategoryId
-            parts.append(name)
+        let topId = activeDraftTopLevelCategoryId
+        if !topId.isEmpty {
+            let topName = sanitizedCategories.first(where: { $0.id == topId })?.name ?? topId
+            parts.append(topName)
+            if !draftCategoryId.isEmpty && draftCategoryId != topId {
+                let childName = sanitizedCategories.first(where: { $0.id == draftCategoryId })?.name ?? draftCategoryId
+                parts.append(childName)
+            }
         }
-        for dim in dimensions where !dim.isCategoryDimension {
+        for dim in dimensions where dim.kind == .dynamicFilter {
             if let val = draftFilters[dim.key], !val.isEmpty {
                 let label = dim.options.first(where: { $0.value == val })?.name ?? val
                 parts.append(label)
@@ -704,9 +750,12 @@ public final class CatalogFilterSheetViewController: UIViewController, UICollect
         guard let dim = activeDimension, indexPath.item < dim.options.count else { return cell }
         let option = dim.options[indexPath.item]
         let isSelected: Bool
-        if dim.isCategoryDimension {
+        switch dim.kind {
+        case .primaryCategory:
+            isSelected = (activeDraftTopLevelCategoryId == option.value)
+        case .secondaryCategory:
             isSelected = (draftCategoryId == option.value)
-        } else {
+        case .dynamicFilter:
             isSelected = ((draftFilters[dim.key] ?? "") == option.value)
         }
         cell.configure(title: option.name, selected: isSelected)
@@ -717,10 +766,19 @@ public final class CatalogFilterSheetViewController: UIViewController, UICollect
         guard let dim = activeDimension, indexPath.item < dim.options.count else { return }
         let option = dim.options[indexPath.item]
         MarcoHaptics.selection()
-        if dim.isCategoryDimension {
+        switch dim.kind {
+        case .primaryCategory:
+            if activeDraftTopLevelCategoryId != option.value {
+                draftCategoryId = option.value
+                rebuildDimensions(resetActiveIndexIfNeeded: false)
+            } else if draftCategoryId != option.value {
+                draftCategoryId = option.value
+                rebuildDimensions(resetActiveIndexIfNeeded: false)
+            }
+        case .secondaryCategory:
             draftCategoryId = option.value
             rebuildDimensions(resetActiveIndexIfNeeded: false)
-        } else {
+        case .dynamicFilter:
             if option.value.isEmpty {
                 draftFilters.removeValue(forKey: dim.key)
             } else {

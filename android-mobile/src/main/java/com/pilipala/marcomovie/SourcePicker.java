@@ -518,13 +518,34 @@ final class SourcePicker {
         EditText extInput =
                 addLabeledInput(a, form, "扩展参数 Ext（可选）", extInitial, "自定义扩展参数或规则地址", true);
 
-        CheckBox searchableCheck = new CheckBox(a);
-        searchableCheck.setText("允许参与全站聚合搜索");
-        searchableCheck.setTextColor(Color.WHITE);
-        searchableCheck.setChecked(site.searchable);
-        LinearLayout.LayoutParams chkLp = new LinearLayout.LayoutParams(-1, -2);
-        chkLp.topMargin = a.dp(8);
-        form.addView(searchableCheck, chkLp);
+        final boolean[] searchableVal = {site.searchable};
+        if (a.isTvDevice()) {
+            CheckBox searchableCheck = new CheckBox(a);
+            searchableCheck.setText("允许参与全站聚合搜索");
+            searchableCheck.setTextColor(Color.WHITE);
+            searchableCheck.setChecked(site.searchable);
+            searchableCheck.setOnCheckedChangeListener((b, c) -> searchableVal[0] = c);
+            LinearLayout.LayoutParams chkLp = new LinearLayout.LayoutParams(-1, -2);
+            chkLp.topMargin = a.dp(8);
+            form.addView(searchableCheck, chkLp);
+        } else {
+            LinearLayout swRow = a.row();
+            swRow.setGravity(Gravity.CENTER_VERTICAL);
+            swRow.setPadding(a.dp(4), a.dp(10), a.dp(4), a.dp(10));
+            TextView swLabel = a.text("允许参与全站聚合搜索", 14f, Color.WHITE);
+            swRow.addView(swLabel, new LinearLayout.LayoutParams(0, -2, 1f));
+            final UiWidgets.IosSwitchView iosSw = new UiWidgets.IosSwitchView(a, searchableVal[0]);
+            iosSw.setForceDarkSurface(true);
+            swRow.addView(iosSw, new LinearLayout.LayoutParams(a.dp(48), a.dp(28)));
+            swRow.setOnClickListener(
+                    v -> {
+                        searchableVal[0] = !searchableVal[0];
+                        iosSw.setChecked(searchableVal[0], !MobileMotion.isReduced(a));
+                    });
+            LinearLayout.LayoutParams chkLp = new LinearLayout.LayoutParams(-1, -2);
+            chkLp.topMargin = a.dp(8);
+            form.addView(swRow, chkLp);
+        }
 
         AppDialog.Builder builder =
                 new AppDialog.Builder(a)
@@ -545,7 +566,7 @@ final class SourcePicker {
                                     String newApi = apiInput.getText().toString().trim();
                                     String newPlayUrl = playUrlInput.getText().toString().trim();
                                     String newExt = extInput.getText().toString();
-                                    boolean newSearchable = searchableCheck.isChecked();
+                                    boolean newSearchable = searchableVal[0];
                                     if (newName.isEmpty() || newApi.isEmpty()) {
                                         a.notice("线路名称与接口地址不能为空");
                                         return;
@@ -2891,10 +2912,6 @@ final class SourcePicker {
      */
     static void showMobileDepotCardsSheet(final MainActivity a, int initialTab) {
         if (a == null || a.isFinishing()) return;
-        if (a.config == null) {
-            UiWidgets.showMobileImportDialog(a);
-            return;
-        }
         final Cms.Config previous = a.config;
         final String previousOrigin = a.configOrigin;
         final String previousSelection = a.prefs.getString(Prefs.SELECTED_SITE, "");
@@ -2902,18 +2919,22 @@ final class SourcePicker {
         final MobileTheme.Palette p = MobileTheme.of(a);
         final MobileBottomSheet.SheetHandle[] handleRef = new MobileBottomSheet.SheetHandle[1];
 
-        final org.json.JSONArray depots = previous.depots;
+        final org.json.JSONArray depots = previous != null ? previous.depots : null;
         final boolean hasDepots = depots != null && depots.length() > 0;
         final int[] activeTab = {hasDepots && initialTab == 0 ? 0 : 1};
         final boolean[] multiMode = {false};
         final java.util.Set<Integer> chosenDepots = new java.util.LinkedHashSet<>();
         final java.util.Set<String> chosenSubIds = new java.util.LinkedHashSet<>();
         final java.util.List<ConfigLibrary.Entry> loadedEntries = new java.util.ArrayList<>();
+        final boolean[] entriesLoaded = {false};
         final String[] activeEntryId = {""};
 
         LinearLayout content = a.vertical();
         content.setPadding(0, a.dp(2), 0, a.dp(6));
 
+        final LinearLayout batchBarHost = a.row();
+        batchBarHost.setGravity(Gravity.CENTER_VERTICAL);
+        batchBarHost.setVisibility(View.GONE);
         final LinearLayout bodyHost = a.vertical();
         final LinearLayout footerHost = a.row();
         footerHost.setPadding(0, a.dp(8), 0, 0);
@@ -2921,12 +2942,62 @@ final class SourcePicker {
         final Runnable[] renderAll = new Runnable[1];
         renderAll[0] =
                 () -> {
+                    batchBarHost.removeAllViews();
                     bodyHost.removeAllViews();
                     footerHost.removeAllViews();
                     int cols = 2;
                     int gap = a.dp(8);
                     LinearLayout row = null;
                     int colIdx = 0;
+
+                    if (multiMode[0]) {
+                        batchBarHost.setVisibility(View.VISIBLE);
+                        batchBarHost.setPadding(a.dp(2), 0, a.dp(2), a.dp(8));
+                        final int totalSelectable =
+                                (activeTab[0] == 0 && hasDepots)
+                                        ? depots.length()
+                                        : loadedEntries.size();
+                        final int curSelected =
+                                (activeTab[0] == 0 && hasDepots)
+                                        ? chosenDepots.size()
+                                        : chosenSubIds.size();
+                        final boolean allChecked =
+                                totalSelectable > 0 && curSelected >= totalSelectable;
+                        TextView selCount =
+                                a.text(
+                                        "已选 " + curSelected + " / " + totalSelectable + " 项",
+                                        12.5f,
+                                        p.textSecondary);
+                        selCount.setTypeface(null, Typeface.BOLD);
+                        batchBarHost.addView(selCount, new LinearLayout.LayoutParams(0, -2, 1f));
+
+                        TextView toggleAll =
+                                a.text(allChecked ? "取消全选" : "全选", 12.5f, p.accent);
+                        toggleAll.setTypeface(null, Typeface.BOLD);
+                        toggleAll.setPadding(a.dp(10), a.dp(5), a.dp(10), a.dp(5));
+                        toggleAll.setBackground(MobileTheme.pillBg(a, true, 999));
+                        MobileMotion.bindPress(toggleAll, 0.94f);
+                        toggleAll.setOnClickListener(
+                                v -> {
+                                    if (activeTab[0] == 0 && hasDepots) {
+                                        if (allChecked) chosenDepots.clear();
+                                        else {
+                                            for (int k = 0; k < depots.length(); k++)
+                                                chosenDepots.add(k);
+                                        }
+                                    } else {
+                                        if (allChecked) chosenSubIds.clear();
+                                        else {
+                                            for (ConfigLibrary.Entry en : loadedEntries)
+                                                chosenSubIds.add(en.id);
+                                        }
+                                    }
+                                    renderAll[0].run();
+                                });
+                        batchBarHost.addView(toggleAll);
+                    } else {
+                        batchBarHost.setVisibility(View.GONE);
+                    }
 
                     if (activeTab[0] == 0 && hasDepots) {
                         for (int i = 0; i < depots.length(); i++) {
@@ -2959,6 +3030,7 @@ final class SourcePicker {
                                             multiMode[0],
                                             checked,
                                             null,
+                                            null,
                                             () -> {
                                                 if (multiMode[0]) {
                                                     if (checked) chosenDepots.remove(depotIdx);
@@ -2975,23 +3047,62 @@ final class SourcePicker {
                             row.addView(card, clp);
                             colIdx++;
                         }
-                    } else if (loadedEntries.isEmpty()) {
+                    } else if (!entriesLoaded[0]) {
                         TextView loadingTv = a.text("正在读取已保存订阅…", 12.5f, p.textSecondary);
                         loadingTv.setPadding(a.dp(4), a.dp(14), a.dp(4), a.dp(14));
                         bodyHost.addView(loadingTv);
+                    } else if (loadedEntries.isEmpty()) {
+                        TextView emptyTv =
+                                a.text("暂无已保存的订阅，点击下方导入网址或批量导入本地文件", 12.5f, p.textSecondary);
+                        emptyTv.setPadding(a.dp(4), a.dp(16), a.dp(4), a.dp(16));
+                        bodyHost.addView(emptyTv);
                     } else {
                         for (int i = 0; i < loadedEntries.size(); i++) {
                             final ConfigLibrary.Entry entry = loadedEntries.get(i);
                             final boolean isCur = entry.id.equals(activeEntryId[0]);
-                            final boolean mergeable =
-                                    !SubscriptionManager.isMergedOrigin(entry.origin);
                             final boolean checked = chosenSubIds.contains(entry.id);
                             String stamp = SourceController.formatShortTimestamp(entry.updated);
+                            String kindTag =
+                                    ConfigLibrary.isLocalFileOrigin(entry.origin) ? "本地 · " : "";
                             String subText =
-                                    (isCur ? "当前 · " : "")
+                                    (isCur ? "当前 · " : kindTag)
                                             + (stamp.isEmpty()
                                                     ? compactHostOf(entry.origin)
                                                     : stamp);
+                            Runnable onRename =
+                                    !multiMode[0]
+                                            ? () ->
+                                                    showRenameSubscriptionSheet(
+                                                            a,
+                                                            library,
+                                                            entry,
+                                                            () ->
+                                                                    a.worker.execute(
+                                                                            () -> {
+                                                                                try {
+                                                                                    java.util.List<
+                                                                                                    ConfigLibrary
+                                                                                                            .Entry>
+                                                                                            next =
+                                                                                                    library
+                                                                                                            .entries();
+                                                                                    a.ui.post(
+                                                                                            () -> {
+                                                                                                loadedEntries
+                                                                                                        .clear();
+                                                                                                loadedEntries
+                                                                                                        .addAll(
+                                                                                                                next);
+                                                                                                renderAll[
+                                                                                                        0]
+                                                                                                        .run();
+                                                                                            });
+                                                                                } catch (
+                                                                                        Exception
+                                                                                                ignored) {
+                                                                                }
+                                                                            }))
+                                            : null;
                             Runnable onDelete =
                                     (!isCur && loadedEntries.size() > 1 && !multiMode[0])
                                             ? () ->
@@ -3007,22 +3118,34 @@ final class SourcePicker {
                                                                                 try {
                                                                                     library.remove(
                                                                                             entry.id);
-                                                                                    CloudSyncDialog
-                                                                                            .onSubscriptionDeleted(
-                                                                                                    a,
-                                                                                                    entry.id);
-                                                                                    loadedEntries
-                                                                                            .clear();
-                                                                                    loadedEntries
-                                                                                            .addAll(
+                                                                                    if (!ConfigLibrary
+                                                                                            .isLocalFileOrigin(
+                                                                                                    entry
+                                                                                                            .origin)) {
+                                                                                        CloudSyncDialog
+                                                                                                .onSubscriptionDeleted(
+                                                                                                        a,
+                                                                                                        entry
+                                                                                                                .id);
+                                                                                    }
+                                                                                    java.util.List<
+                                                                                                    ConfigLibrary
+                                                                                                            .Entry>
+                                                                                            next =
                                                                                                     library
-                                                                                                            .entries());
+                                                                                                            .entries();
                                                                                     a.ui.post(
                                                                                             () -> {
+                                                                                                loadedEntries
+                                                                                                        .clear();
+                                                                                                loadedEntries
+                                                                                                        .addAll(
+                                                                                                                next);
                                                                                                 a
                                                                                                         .toast(
                                                                                                                 "已移除订阅："
-                                                                                                                        + entry.name);
+                                                                                                                        + entry
+                                                                                                                                .name);
                                                                                                 renderAll[
                                                                                                         0]
                                                                                                         .run();
@@ -3057,15 +3180,12 @@ final class SourcePicker {
                                             entry.name,
                                             subText,
                                             isCur,
-                                            multiMode[0] && mergeable,
+                                            multiMode[0],
                                             checked,
+                                            onRename,
                                             onDelete,
                                             () -> {
                                                 if (multiMode[0]) {
-                                                    if (!mergeable) {
-                                                        a.toast("已合并订阅不参与二次合并");
-                                                        return;
-                                                    }
                                                     if (checked) chosenSubIds.remove(entry.id);
                                                     else chosenSubIds.add(entry.id);
                                                     renderAll[0].run();
@@ -3095,7 +3215,10 @@ final class SourcePicker {
                                                                                         .saveConfig(
                                                                                                 a,
                                                                                                 saved,
-                                                                                                entry.origin);
+                                                                                                entry.origin,
+                                                                                                null,
+                                                                                                entry.name,
+                                                                                                null);
                                                                             } catch (Exception e) {
                                                                                 a.notice(
                                                                                         "订阅切换失败，已保留当前片源");
@@ -3122,11 +3245,11 @@ final class SourcePicker {
                     }
 
                     // Footer bar
-                    boolean canMerge =
+                    boolean canBatch =
                             (activeTab[0] == 0 && hasDepots && depots.length() >= 2)
-                                    || (activeTab[0] == 1 && loadedEntries.size() >= 2);
+                                    || (activeTab[0] == 1 && !loadedEntries.isEmpty());
                     if (multiMode[0]) {
-                        TextView cancelBtn = a.text("取消多选", 12.5f, p.textPrimary);
+                        TextView cancelBtn = a.text("完成", 12.5f, p.textPrimary);
                         cancelBtn.setTypeface(null, Typeface.BOLD);
                         cancelBtn.setGravity(Gravity.CENTER);
                         cancelBtn.setBackground(MobileTheme.subtleBg(a, 999));
@@ -3134,14 +3257,199 @@ final class SourcePicker {
                         cancelBtn.setOnClickListener(
                                 v -> {
                                     multiMode[0] = false;
+                                    chosenSubIds.clear();
+                                    chosenDepots.clear();
                                     renderAll[0].run();
                                 });
                         LinearLayout.LayoutParams cLp =
-                                new LinearLayout.LayoutParams(0, a.dp(38), 1f);
-                        cLp.rightMargin = a.dp(8);
+                                new LinearLayout.LayoutParams(0, a.dp(38), 0.8f);
+                        cLp.rightMargin = a.dp(6);
                         footerHost.addView(cancelBtn, cLp);
 
-                        TextView mergeGo = a.text("合并所选并分组", 12.5f, p.accentOnFill);
+                        if (activeTab[0] == 1) {
+                            TextView batchDelBtn = a.text("批量删除", 12.5f, p.danger);
+                            batchDelBtn.setTypeface(null, Typeface.BOLD);
+                            batchDelBtn.setGravity(Gravity.CENTER);
+                            batchDelBtn.setBackground(
+                                    a.bg(
+                                            MobileTheme.withAlpha(
+                                                    p.danger, p.isDark ? 0x26 : 0x16),
+                                            999));
+                            MobileMotion.bindPress(batchDelBtn, 0.95f);
+                            batchDelBtn.setOnClickListener(
+                                    v -> {
+                                        if (chosenSubIds.isEmpty()) {
+                                            a.toast("请先勾选要删除的订阅");
+                                            return;
+                                        }
+                                        final java.util.List<ConfigLibrary.Entry> targets =
+                                                new java.util.ArrayList<>();
+                                        for (ConfigLibrary.Entry en : loadedEntries) {
+                                            if (chosenSubIds.contains(en.id)) targets.add(en);
+                                        }
+                                        if (targets.isEmpty()) return;
+                                        MobileBottomSheet.showConfirm(
+                                                a,
+                                                "批量删除 " + targets.size() + " 个订阅？",
+                                                "删除后不可恢复；如包含当前使用订阅将自动切换至其他已存订阅。",
+                                                "确认删除",
+                                                true,
+                                                () ->
+                                                        a.worker.execute(
+                                                                () -> {
+                                                                    try {
+                                                                        java.util.List<String> ids =
+                                                                                new java.util.ArrayList<>();
+                                                                        boolean removedActive =
+                                                                                false;
+                                                                        for (ConfigLibrary.Entry
+                                                                                en : targets) {
+                                                                            ids.add(en.id);
+                                                                            if (en.id.equals(
+                                                                                    activeEntryId[
+                                                                                            0])) {
+                                                                                removedActive =
+                                                                                        true;
+                                                                            }
+                                                                            if (!ConfigLibrary
+                                                                                    .isLocalFileOrigin(
+                                                                                            en
+                                                                                                    .origin)) {
+                                                                                CloudSyncDialog
+                                                                                        .onSubscriptionDeleted(
+                                                                                                a,
+                                                                                                en
+                                                                                                        .id);
+                                                                            }
+                                                                        }
+                                                                        int removedCount =
+                                                                                library.removeBatch(
+                                                                                        ids);
+                                                                        java.util.List<
+                                                                                        ConfigLibrary
+                                                                                                .Entry>
+                                                                                remaining =
+                                                                                        library
+                                                                                                .entries();
+                                                                        Cms.Config fallbackCfg =
+                                                                                null;
+                                                                        ConfigLibrary.Entry
+                                                                                fallbackEntry =
+                                                                                        null;
+                                                                        if (removedActive
+                                                                                && !remaining
+                                                                                        .isEmpty()) {
+                                                                            fallbackEntry =
+                                                                                    remaining.get(
+                                                                                            0);
+                                                                            fallbackCfg =
+                                                                                    Cms.parseConfig(
+                                                                                            library.raw(
+                                                                                                    fallbackEntry),
+                                                                                            fallbackEntry
+                                                                                                    .origin);
+                                                                        }
+                                                                        final boolean fRemActive =
+                                                                                removedActive;
+                                                                        final Cms.Config fFbCfg =
+                                                                                fallbackCfg;
+                                                                        final ConfigLibrary.Entry
+                                                                                fFbEntry =
+                                                                                        fallbackEntry;
+                                                                        a.ui.post(
+                                                                                () -> {
+                                                                                    chosenSubIds
+                                                                                            .clear();
+                                                                                    loadedEntries
+                                                                                            .clear();
+                                                                                    loadedEntries
+                                                                                            .addAll(
+                                                                                                    remaining);
+                                                                                    a.toast(
+                                                                                            "已删除 "
+                                                                                                    + removedCount
+                                                                                                    + " 个订阅");
+                                                                                    if (fRemActive) {
+                                                                                        if (handleRef[
+                                                                                                        0]
+                                                                                                != null)
+                                                                                            handleRef[
+                                                                                                            0]
+                                                                                                    .dismiss();
+                                                                                        if (fFbCfg
+                                                                                                        != null
+                                                                                                && fFbEntry
+                                                                                                        != null) {
+                                                                                            try {
+                                                                                                SourceController
+                                                                                                        .saveConfig(
+                                                                                                                a,
+                                                                                                                fFbCfg,
+                                                                                                                fFbEntry
+                                                                                                                        .origin,
+                                                                                                                null,
+                                                                                                                fFbEntry
+                                                                                                                        .name,
+                                                                                                                null);
+                                                                                            } catch (
+                                                                                                    Exception
+                                                                                                            ignored) {
+                                                                                            }
+                                                                                        } else {
+                                                                                            a
+                                                                                                    .closeEngines();
+                                                                                            a.config =
+                                                                                                    null;
+                                                                                            a
+                                                                                                            .configOrigin =
+                                                                                                    "";
+                                                                                            if (a.configStore
+                                                                                                    != null) {
+                                                                                                try {
+                                                                                                    a.configStore
+                                                                                                            .deleteSequenced();
+                                                                                                } catch (
+                                                                                                        Exception
+                                                                                                                ignored) {
+                                                                                                }
+                                                                                            }
+                                                                                            a.prefs
+                                                                                                    .edit()
+                                                                                                    .remove(
+                                                                                                            Prefs
+                                                                                                                    .ORIGIN)
+                                                                                                    .remove(
+                                                                                                            Prefs
+                                                                                                                    .SELECTED_SITE)
+                                                                                                    .remove(
+                                                                                                            Prefs
+                                                                                                                    .ACTIVE_SUBSCRIPTION_ID)
+                                                                                                    .apply();
+                                                                                            a
+                                                                                                    .refresh();
+                                                                                        }
+                                                                                        return;
+                                                                                    }
+                                                                                    renderAll[0]
+                                                                                            .run();
+                                                                                });
+                                                                    } catch (Exception err) {
+                                                                        a.ui.post(
+                                                                                () ->
+                                                                                        a.notice(
+                                                                                                "批量删除失败："
+                                                                                                        + err
+                                                                                                                .getMessage()));
+                                                                    }
+                                                                }));
+                                    });
+                            LinearLayout.LayoutParams delLp =
+                                    new LinearLayout.LayoutParams(0, a.dp(38), 1f);
+                            delLp.rightMargin = a.dp(6);
+                            footerHost.addView(batchDelBtn, delLp);
+                        }
+
+                        TextView mergeGo = a.text("合并分组", 12.5f, p.accentOnFill);
                         mergeGo.setTypeface(null, Typeface.BOLD);
                         mergeGo.setGravity(Gravity.CENTER);
                         mergeGo.setBackground(MobileTheme.accentPillBg(a, 999));
@@ -3185,10 +3493,10 @@ final class SourcePicker {
                                     }
                                 });
                         footerHost.addView(
-                                mergeGo, new LinearLayout.LayoutParams(0, a.dp(38), 1.4f));
+                                mergeGo, new LinearLayout.LayoutParams(0, a.dp(38), 1.1f));
                     } else {
-                        if (canMerge) {
-                            TextView mBtn = a.text("多选合并", 12.5f, p.textPrimary);
+                        if (canBatch) {
+                            TextView mBtn = a.text("批量管理", 12.5f, p.textPrimary);
                             mBtn.setTypeface(null, Typeface.BOLD);
                             mBtn.setGravity(Gravity.CENTER);
                             mBtn.setBackground(MobileTheme.subtleBg(a, 999));
@@ -3196,41 +3504,30 @@ final class SourcePicker {
                             mBtn.setOnClickListener(
                                     v -> {
                                         multiMode[0] = true;
-                                        if (chosenDepots.isEmpty() && hasDepots) {
-                                            for (int k = 0; k < Math.min(4, depots.length()); k++) {
-                                                chosenDepots.add(k);
-                                            }
-                                        }
-                                        if (chosenSubIds.isEmpty()) {
-                                            for (ConfigLibrary.Entry en : loadedEntries) {
-                                                if (!SubscriptionManager.isMergedOrigin(
-                                                        en.origin)) {
-                                                    chosenSubIds.add(en.id);
-                                                }
-                                            }
-                                        }
+                                        chosenSubIds.clear();
+                                        chosenDepots.clear();
                                         renderAll[0].run();
                                     });
                             LinearLayout.LayoutParams ml =
                                     new LinearLayout.LayoutParams(0, a.dp(38), 1f);
-                            ml.rightMargin = a.dp(8);
+                            ml.rightMargin = a.dp(6);
                             footerHost.addView(mBtn, ml);
                         }
 
-                        TextView refreshBtn = a.text("刷新订阅", 12.5f, p.textPrimary);
-                        refreshBtn.setTypeface(null, Typeface.BOLD);
-                        refreshBtn.setGravity(Gravity.CENTER);
-                        refreshBtn.setBackground(MobileTheme.subtleBg(a, 999));
-                        MobileMotion.bindPress(refreshBtn, 0.95f);
-                        refreshBtn.setOnClickListener(
+                        TextView fileBatchBtn = a.text("多选文件", 12.5f, p.textPrimary);
+                        fileBatchBtn.setTypeface(null, Typeface.BOLD);
+                        fileBatchBtn.setGravity(Gravity.CENTER);
+                        fileBatchBtn.setBackground(MobileTheme.subtleBg(a, 999));
+                        MobileMotion.bindPress(fileBatchBtn, 0.95f);
+                        fileBatchBtn.setOnClickListener(
                                 v -> {
-                                    a.toast("正在后台刷新订阅源…");
-                                    SourceController.runDailyAutoUpdateIfNeeded(a, true);
+                                    if (handleRef[0] != null) handleRef[0].dismiss();
+                                    a.pickConfig();
                                 });
-                        LinearLayout.LayoutParams rl =
+                        LinearLayout.LayoutParams fl =
                                 new LinearLayout.LayoutParams(0, a.dp(38), 1f);
-                        rl.rightMargin = a.dp(8);
-                        footerHost.addView(refreshBtn, rl);
+                        fl.rightMargin = a.dp(6);
+                        footerHost.addView(fileBatchBtn, fl);
 
                         TextView importBtn = a.text("导入新源", 12.5f, p.accentOnFill);
                         importBtn.setTypeface(null, Typeface.BOLD);
@@ -3262,29 +3559,41 @@ final class SourcePicker {
             slp.bottomMargin = a.dp(10);
             content.addView(seg, slp);
         }
+        content.addView(batchBarHost, new LinearLayout.LayoutParams(-1, -2));
         content.addView(bodyHost, new LinearLayout.LayoutParams(-1, -2));
         content.addView(footerHost, new LinearLayout.LayoutParams(-1, -2));
         renderAll[0].run();
 
         handleRef[0] =
                 MobileBottomSheet.showHandle(
-                        a, "多仓与订阅管理", "点选小卡片即可快速切换或合并分组", null, null, content, true);
+                        a,
+                        "多仓与订阅管理",
+                        "点选切换 · 长按或点编辑可重命名 · 支持多选文件与批量管理",
+                        null,
+                        null,
+                        content,
+                        true);
 
         a.worker.execute(
                 () -> {
                     try {
-                        library.rememberIfAbsent(
-                                previous.raw,
-                                previousOrigin,
-                                SourceController.configName(previous),
-                                previousSelection);
-                        final String resolvedActiveId =
-                                ConfigLibrary.identity(previousOrigin, previous.raw);
+                        String resolvedActiveId = "";
+                        if (previous != null && previous.raw != null && !previous.raw.isEmpty()) {
+                            library.rememberIfAbsent(
+                                    previous.raw,
+                                    previousOrigin,
+                                    SourceController.configName(previous),
+                                    previousSelection);
+                            resolvedActiveId =
+                                    ConfigLibrary.identity(previousOrigin, previous.raw);
+                        }
+                        final String finalActiveId = resolvedActiveId;
                         final java.util.List<ConfigLibrary.Entry> entries = library.entries();
                         a.ui.post(
                                 () -> {
                                     if (a.isFinishing() || a.config != previous) return;
-                                    activeEntryId[0] = resolvedActiveId;
+                                    entriesLoaded[0] = true;
+                                    activeEntryId[0] = finalActiveId;
                                     loadedEntries.clear();
                                     loadedEntries.addAll(entries);
                                     if (activeTab[0] == 1 || !hasDepots) {
@@ -3292,8 +3601,83 @@ final class SourcePicker {
                                     }
                                 });
                     } catch (Exception ignored) {
+                        a.ui.post(
+                                () -> {
+                                    entriesLoaded[0] = true;
+                                    renderAll[0].run();
+                                });
                     }
                 });
+    }
+
+    private static void showRenameSubscriptionSheet(
+            final MainActivity a,
+            final ConfigLibrary library,
+            final ConfigLibrary.Entry entry,
+            final Runnable onRenamed) {
+        if (a == null || a.isFinishing() || entry == null) return;
+        final MobileTheme.Palette p = MobileTheme.of(a);
+        final MobileBottomSheet.SheetHandle[] hRef = new MobileBottomSheet.SheetHandle[1];
+        LinearLayout panel = a.vertical();
+        panel.setPadding(0, a.dp(4), 0, a.dp(8));
+
+        final android.widget.EditText input = new android.widget.EditText(a);
+        input.setSingleLine(true);
+        input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+        input.setHint("输入新的订阅名称");
+        input.setHintTextColor(p.textTertiary);
+        input.setTextColor(p.textPrimary);
+        input.setTextSize(14.5f);
+        String cur = entry.name == null ? "" : entry.name;
+        input.setText(cur);
+        input.setSelection(cur.length());
+        input.setPadding(a.dp(14), a.dp(12), a.dp(14), a.dp(12));
+        input.setBackground(MobileTheme.subtleBg(a, 14));
+        panel.addView(input, new LinearLayout.LayoutParams(-1, -2));
+        a.gap(panel, 12);
+
+        TextView saveBtn = a.text("保存名称", 14.5f, p.accentOnFill);
+        saveBtn.setTypeface(null, Typeface.BOLD);
+        saveBtn.setGravity(Gravity.CENTER);
+        saveBtn.setBackground(a.bg(p.accent, 14));
+        MobileMotion.bindPress(saveBtn, 0.96f);
+        final Runnable submitRename =
+                () -> {
+                    String nextName = input.getText().toString().trim();
+                    if (nextName.isEmpty()) {
+                        MobileMotion.shakeInvalid(input);
+                        a.toast("订阅名称不能为空");
+                        return;
+                    }
+                    if (hRef[0] != null) hRef[0].dismiss();
+                    a.worker.execute(
+                            () -> {
+                                try {
+                                    library.rename(entry.id, nextName);
+                                    a.ui.post(
+                                            () -> {
+                                                a.toast("已重命名为：" + nextName);
+                                                if (onRenamed != null) onRenamed.run();
+                                            });
+                                } catch (Exception err) {
+                                    a.ui.post(() -> a.toast("重命名失败：" + err.getMessage()));
+                                }
+                            });
+                };
+        saveBtn.setOnClickListener(v -> submitRename.run());
+        input.setOnEditorActionListener(
+                (tv, actionId, ev) -> {
+                    if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+                            || actionId == android.view.inputmethod.EditorInfo.IME_ACTION_GO) {
+                        submitRename.run();
+                        return true;
+                    }
+                    return false;
+                });
+        panel.addView(saveBtn, new LinearLayout.LayoutParams(-1, a.dp(46)));
+        hRef[0] =
+                MobileBottomSheet.showHandle(
+                        a, "重命名订阅", "自定义订阅在列表中的显示名称", null, null, panel, false);
     }
 
     private static LinearLayout buildCompactDepotCard(
@@ -3304,6 +3688,7 @@ final class SourcePicker {
             boolean isCurrent,
             boolean multiMode,
             boolean checked,
+            Runnable onRename,
             Runnable onDelete,
             Runnable onTap) {
         LinearLayout card = a.vertical();
@@ -3342,17 +3727,33 @@ final class SourcePicker {
             LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(a.dp(14), a.dp(14));
             clp.leftMargin = a.dp(4);
             top.addView(chk, clp);
-        } else if (onDelete != null) {
-            FrameLayout delBtn = new FrameLayout(a);
-            delBtn.setContentDescription("移除订阅");
-            MobileIcons.IconView delIc =
-                    MobileIcons.create(a, MobileIcons.IC_TRASH, 13f, p.textTertiary);
-            delBtn.addView(delIc, new FrameLayout.LayoutParams(a.dp(13), a.dp(13), Gravity.CENTER));
-            MobileMotion.bindPress(delBtn, 0.88f);
-            delBtn.setOnClickListener(v -> onDelete.run());
-            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(a.dp(26), a.dp(26));
-            dlp.leftMargin = a.dp(4);
-            top.addView(delBtn, dlp);
+        } else {
+            if (onRename != null) {
+                FrameLayout editBtn = new FrameLayout(a);
+                editBtn.setContentDescription("重命名订阅");
+                MobileIcons.IconView editIc =
+                        MobileIcons.create(a, MobileIcons.IC_SLIDERS, 12.5f, p.textTertiary);
+                editBtn.addView(
+                        editIc, new FrameLayout.LayoutParams(a.dp(12.5f), a.dp(12.5f), Gravity.CENTER));
+                MobileMotion.bindPress(editBtn, 0.88f);
+                editBtn.setOnClickListener(v -> onRename.run());
+                LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(a.dp(24), a.dp(24));
+                elp.leftMargin = a.dp(2);
+                top.addView(editBtn, elp);
+            }
+            if (onDelete != null) {
+                FrameLayout delBtn = new FrameLayout(a);
+                delBtn.setContentDescription("移除订阅");
+                MobileIcons.IconView delIc =
+                        MobileIcons.create(a, MobileIcons.IC_TRASH, 13f, p.textTertiary);
+                delBtn.addView(
+                        delIc, new FrameLayout.LayoutParams(a.dp(13), a.dp(13), Gravity.CENTER));
+                MobileMotion.bindPress(delBtn, 0.88f);
+                delBtn.setOnClickListener(v -> onDelete.run());
+                LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(a.dp(24), a.dp(24));
+                dlp.leftMargin = a.dp(2);
+                top.addView(delBtn, dlp);
+            }
         }
         card.addView(top, new LinearLayout.LayoutParams(-1, -2));
 
@@ -3367,6 +3768,13 @@ final class SourcePicker {
                 v -> {
                     if (onTap != null) onTap.run();
                 });
+        if (onRename != null) {
+            card.setOnLongClickListener(
+                    v -> {
+                        onRename.run();
+                        return true;
+                    });
+        }
         return card;
     }
 

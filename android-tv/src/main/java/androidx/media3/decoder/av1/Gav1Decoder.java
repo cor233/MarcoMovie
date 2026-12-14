@@ -64,17 +64,17 @@ public final class Gav1Decoder
 
     if (threads == Libgav1VideoRenderer.THREAD_COUNT_AUTODETECT) {
       // Try to get the optimal number of threads from the AV1 heuristic.
-      threads = gav1GetThreads();
+      threads = gav1GetThreadsMedia3();
       if (threads <= 0) {
         // If that is not available, default to the number of available processors.
         threads = getRuntime().availableProcessors();
       }
     }
 
-    gav1DecoderContext = gav1Init(threads);
-    if (gav1DecoderContext == GAV1_ERROR || gav1CheckError(gav1DecoderContext) == GAV1_ERROR) {
+    gav1DecoderContext = gav1InitMedia3(threads);
+    if (gav1DecoderContext == GAV1_ERROR || gav1CheckErrorMedia3(gav1DecoderContext) == GAV1_ERROR) {
       throw new Gav1DecoderException(
-          "Failed to initialize decoder. Error: " + gav1GetErrorMessage(gav1DecoderContext));
+          "Failed to initialize decoder. Error: " + gav1GetErrorMessageMedia3(gav1DecoderContext));
     }
     setInitialInputBufferSize(initialInputBufferSize);
   }
@@ -100,9 +100,9 @@ public final class Gav1Decoder
       DecoderInputBuffer inputBuffer, VideoDecoderOutputBuffer outputBuffer, boolean reset) {
     ByteBuffer inputData = Util.castNonNull(inputBuffer.data);
     int inputSize = inputData.limit();
-    if (gav1Decode(gav1DecoderContext, inputData, inputSize) == GAV1_ERROR) {
+    if (gav1DecodeMedia3(gav1DecoderContext, inputData, inputSize) == GAV1_ERROR) {
       return new Gav1DecoderException(
-          "gav1Decode error: " + gav1GetErrorMessage(gav1DecoderContext));
+          "gav1DecodeMedia3 error: " + gav1GetErrorMessageMedia3(gav1DecoderContext));
     }
 
     boolean decodeOnly = !isAtLeastOutputStartTimeUs(inputBuffer.timeUs);
@@ -111,10 +111,10 @@ public final class Gav1Decoder
     }
     // We need to dequeue the decoded frame from the decoder even when the input data is
     // decode-only.
-    int getFrameResult = gav1GetFrame(gav1DecoderContext, outputBuffer, decodeOnly);
+    int getFrameResult = gav1GetFrameMedia3(gav1DecoderContext, outputBuffer, decodeOnly);
     if (getFrameResult == GAV1_ERROR) {
       return new Gav1DecoderException(
-          "gav1GetFrame error: " + gav1GetErrorMessage(gav1DecoderContext));
+          "gav1GetFrameMedia3 error: " + gav1GetErrorMessageMedia3(gav1DecoderContext));
     }
     if (getFrameResult == GAV1_DECODE_ONLY) {
       outputBuffer.shouldBeSkipped = true;
@@ -134,15 +134,15 @@ public final class Gav1Decoder
   @Override
   public void release() {
     super.release();
-    gav1Close(gav1DecoderContext);
+    gav1CloseMedia3(gav1DecoderContext);
   }
 
   @Override
   protected void releaseOutputBuffer(VideoDecoderOutputBuffer outputBuffer) {
     // Skipped frames do not acquire a reference on the internal decoder buffer and thus do not
-    // require a call to gav1ReleaseFrame.
+    // require a call to gav1ReleaseFrameMedia3.
     if (outputBuffer.mode == C.VIDEO_OUTPUT_MODE_SURFACE_YUV && !outputBuffer.shouldBeSkipped) {
-      gav1ReleaseFrame(gav1DecoderContext, outputBuffer);
+      gav1ReleaseFrameMedia3(gav1DecoderContext, outputBuffer);
     }
     super.releaseOutputBuffer(outputBuffer);
   }
@@ -170,9 +170,9 @@ public final class Gav1Decoder
     if (outputBuffer.mode != C.VIDEO_OUTPUT_MODE_SURFACE_YUV) {
       throw new Gav1DecoderException("Invalid output mode.");
     }
-    if (gav1RenderFrame(gav1DecoderContext, surface, outputBuffer) == GAV1_ERROR) {
+    if (gav1RenderFrameMedia3(gav1DecoderContext, surface, outputBuffer) == GAV1_ERROR) {
       throw new Gav1DecoderException(
-          "Buffer render error: " + gav1GetErrorMessage(gav1DecoderContext));
+          "Buffer render error: " + gav1GetErrorMessageMedia3(gav1DecoderContext));
     }
   }
 
@@ -182,14 +182,14 @@ public final class Gav1Decoder
    * @param threads Number of threads to be used by a libgav1 decoder.
    * @return The address of the decoder context or {@link #GAV1_ERROR} if there was an error.
    */
-  private native long gav1Init(int threads);
+  private native long gav1InitMedia3(int threads);
 
   /**
    * Deallocates the decoder context.
    *
    * @param context Decoder context.
    */
-  private native void gav1Close(long context);
+  private native void gav1CloseMedia3(long context);
 
   /**
    * Decodes the encoded data passed.
@@ -199,7 +199,7 @@ public final class Gav1Decoder
    * @param length Length of the data buffer.
    * @return {@link #GAV1_OK} if successful, {@link #GAV1_ERROR} if an error occurred.
    */
-  private native int gav1Decode(long context, ByteBuffer encodedData, int length);
+  private native int gav1DecodeMedia3(long context, ByteBuffer encodedData, int length);
 
   /**
    * Gets the decoded frame.
@@ -209,7 +209,7 @@ public final class Gav1Decoder
    * @return {@link #GAV1_OK} if successful, {@link #GAV1_DECODE_ONLY} if successful but the frame
    *     is decode-only, {@link #GAV1_ERROR} if an error occurred.
    */
-  private native int gav1GetFrame(
+  private native int gav1GetFrameMedia3(
       long context, VideoDecoderOutputBuffer outputBuffer, boolean decodeOnly);
 
   /**
@@ -220,7 +220,7 @@ public final class Gav1Decoder
    * @param outputBuffer Output buffer with the decoded frame.
    * @return {@link #GAV1_OK} if successful, {@link #GAV1_ERROR} if an error occurred.
    */
-  private native int gav1RenderFrame(
+  private native int gav1RenderFrameMedia3(
       long context, Surface surface, VideoDecoderOutputBuffer outputBuffer);
 
   /**
@@ -229,7 +229,7 @@ public final class Gav1Decoder
    * @param context Decoder context.
    * @param outputBuffer Output buffer.
    */
-  private native void gav1ReleaseFrame(long context, VideoDecoderOutputBuffer outputBuffer);
+  private native void gav1ReleaseFrameMedia3(long context, VideoDecoderOutputBuffer outputBuffer);
 
   /**
    * Returns a human-readable string describing the last error encountered in the given context.
@@ -237,7 +237,7 @@ public final class Gav1Decoder
    * @param context Decoder context.
    * @return A string describing the last encountered error.
    */
-  private native String gav1GetErrorMessage(long context);
+  private native String gav1GetErrorMessageMedia3(long context);
 
   /**
    * Returns whether an error occurred.
@@ -245,12 +245,12 @@ public final class Gav1Decoder
    * @param context Decoder context.
    * @return {@link #GAV1_OK} if there was no error, {@link #GAV1_ERROR} if an error occurred.
    */
-  private native int gav1CheckError(long context);
+  private native int gav1CheckErrorMedia3(long context);
 
   /**
    * Returns the optimal number of threads to be used for AV1 decoding.
    *
    * @return Optimal number of threads if there was no error, 0 if an error occurred.
    */
-  private native int gav1GetThreads();
+  private native int gav1GetThreadsMedia3();
 }

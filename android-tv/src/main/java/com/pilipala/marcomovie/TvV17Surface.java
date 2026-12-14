@@ -24,10 +24,7 @@ final class TvV17Surface {
     static GradientDrawable sectionContainer(TvV17Theme theme, float radiusPx) {
         boolean opaque = theme != null && theme.reducedTransparency;
         return rounded(
-                opaque ? TvV17Theme.OPAQUE_SURFACE : TvV17Theme.SURFACE_GROUP,
-                radiusPx,
-                0,
-                0);
+                opaque ? TvV17Theme.OPAQUE_SURFACE : TvV17Theme.SURFACE_GROUP, radiusPx, 0, 0);
     }
 
     /** L2 elevated card surface with optional subtle hairline edge. */

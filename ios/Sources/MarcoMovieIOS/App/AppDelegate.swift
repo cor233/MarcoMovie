@@ -61,11 +61,10 @@ public final class AppDelegate: UIResponder, UIApplicationDelegate {
             return .all
         }
 
-        if !(root is RootNavigationCoordinator) {
-            return root.supportedInterfaceOrientations
-        }
-
-        return .portrait
+        // V23: Delegate to `root.supportedInterfaceOrientations` (including `RootNavigationCoordinator`),
+        // unlocking folded iPhone Duo outer cover landscape rotation (`.allButUpsideDown`) while keeping
+        // standard single-screen straight iPhones strictly `.portrait`.
+        return root.supportedInterfaceOrientations
     }
 
     @MainActor

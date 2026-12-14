@@ -42,7 +42,7 @@ public final class NetdiskSearchSource: @unchecked Sendable {
         "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
     private static let supportedApiRegex = try! NSRegularExpression(
-        pattern: #"^csp_(?:pansou|pansearch|yiso|upyun|qkpanso|funletu|tgyunpan|tgsearch|dovx|gitcafe|alipansou|quarkpanso|pan666|msearch|yunpansou|sobaipan|aili)[a-z0-9_]*(?:guard)?$"#,
+        pattern: #"^csp_(?:pansou|pansearch|yiso|upyun|qkpanso|funletu|tgyunpan|tgsearch|dovx|gitcafe|alipansou|quarkpanso|pan666|msearch|yunpansou|sobaipan|aili|aipan1me|wexaiyueyue|soaipansoo)[a-z0-9_]*(?:guard)?$"#,
         options: [.caseInsensitive]
     )
 

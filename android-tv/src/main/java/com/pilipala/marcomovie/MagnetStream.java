@@ -557,11 +557,12 @@ public final class MagnetStream implements Closeable {
 
     static boolean videoName(String name) {
         return name.toLowerCase(Locale.ROOT)
-                .matches(".*\\.(mp4|mkv|webm|avi|mov|m4v|ts|m2ts|mpg|mpeg|flv)$");
+                .matches(".*\\.(mp4|mkv|webm|avi|mov|m4v|ts|m2ts|mpg|mpeg|flv|iso)$");
     }
 
     static String mime(String name) {
         String lower = name.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".iso")) return "application/octet-stream";
         if (lower.endsWith(".mkv")) return "video/x-matroska";
         if (lower.endsWith(".webm")) return "video/webm";
         if (lower.endsWith(".ts") || lower.endsWith(".m2ts")) return "video/mp2t";

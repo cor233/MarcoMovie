@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+import builtins
+import importlib.machinery
 import hashlib
 from functools import lru_cache
 from html.parser import HTMLParser
@@ -799,13 +801,61 @@ _SPIDERS: dict[str, _SpiderEntry] = {}
 _SPIDERS_LOCK = threading.Lock()
 
 
+class _LocalModuleLoader(importlib.machinery.SourceFileLoader):
+    """Keep absolute sibling imports inside this immutable package, including lazy imports."""
+
+    def exec_module(self, module):
+        namespace = module.__name__.partition(".")[0]
+        root = sys.modules[namespace].__path__[0]
+
+        def import_sibling(name, globals=None, locals=None, fromlist=(), level=0):
+            top = name.partition(".")[0]
+            if level or not top.isidentifier() or top == "base" or not (
+                os.path.isfile(os.path.join(root, top + ".py"))
+                or os.path.isdir(os.path.join(root, top))
+            ):
+                return builtins.__import__(name, globals, locals, fromlist, level)
+            qualified = namespace + "." + name
+            result = builtins.__import__(qualified, globals, locals, fromlist, 0)
+            return result if fromlist else sys.modules[namespace + "." + top]
+
+        module.__dict__["__builtins__"] = dict(vars(builtins), __import__=import_sibling)
+        super().exec_module(module)
+
+
+class _LocalModuleFinder:
+    @staticmethod
+    def find_spec(fullname, path, target=None):
+        if path is None or not fullname.startswith("_mm_package_"):
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(fullname, path)
+        if spec and isinstance(spec.loader, importlib.machinery.SourceFileLoader):
+            spec.loader = _LocalModuleLoader(fullname, spec.origin)
+        return spec
+
+
+sys.meta_path.insert(0, _LocalModuleFinder())
+
+
 def _load_spider_instance(site_key: str, script_path: str, ext_json: str, proxy_base: str):
     _ensure_shims()
     script_dir = os.path.dirname(os.path.abspath(script_path))
-    if script_dir and script_dir not in sys.path:
-        sys.path.insert(0, script_dir)
     mod_name = f"_mm_spider_{hashlib.sha256((site_key + ':' + script_path).encode('utf-8')).hexdigest()[:16]}"
-    spec = importlib.util.spec_from_file_location(mod_name, script_path)
+    if "source-packages" in script_dir.split(os.sep) or "local_spiders" in script_dir.split(os.sep):
+        namespace = "_mm_package_" + hashlib.sha256(script_dir.encode()).hexdigest()[:20]
+        with _SPIDERS_LOCK:
+            if namespace not in sys.modules:
+                package = types.ModuleType(namespace)
+                package.__path__ = [script_dir]
+                package.__package__ = namespace
+                sys.modules[namespace] = package
+        mod_name = namespace + "." + mod_name
+        spec = importlib.util.spec_from_file_location(mod_name, script_path,
+                                                       loader=_LocalModuleLoader(mod_name, script_path))
+    else:
+        if script_dir and script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        spec = importlib.util.spec_from_file_location(mod_name, script_path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Cannot load Python spider module: {script_path}")
     module = importlib.util.module_from_spec(spec)

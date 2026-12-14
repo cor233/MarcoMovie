@@ -111,10 +111,7 @@ final class FavoritesScreen {
             return;
         }
         TextView summary =
-                a.text(
-                        entries.size() + " 部收藏 · 确认打开详情，长按确认或按菜单键管理",
-                        13,
-                        TvV17Theme.MUTED);
+                a.text(entries.size() + " 部收藏 · 确认打开详情，长按确认或按菜单键管理", 13, TvV17Theme.MUTED);
         a.body.addView(summary, new LinearLayout.LayoutParams(-1, -2));
         a.gap(a.body, 14);
 

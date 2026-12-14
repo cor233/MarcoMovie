@@ -440,8 +440,126 @@ final class CatalogScreen {
         return !collectAlternativeHistorySites(a, failedSiteKey).isEmpty();
     }
 
+    static String stripSiteNamespace(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim();
+        int sep = s.lastIndexOf("::");
+        if (sep >= 0 && sep + 2 < s.length()) {
+            s = s.substring(sep + 2).trim();
+        }
+        int hash = s.lastIndexOf('#');
+        if (hash > 0 && hash + 1 < s.length()) {
+            String tail = s.substring(hash + 1);
+            if (tail.matches("\\d+")) {
+                s = s.substring(0, hash).trim();
+            }
+        }
+        return s;
+    }
+
+    static String normalizeSiteDisplayName(String raw) {
+        if (raw == null) return "";
+        String s = stripSiteNamespace(raw);
+        s = s.replaceAll("[\\p{So}\\p{Cs}\\p{Cf}]", " ");
+        s = s.replaceAll("[┃|丨｜·•\\[\\]()（）【】<>《》\\-_/\\\\]+", " ");
+        s =
+                s.replaceAll(
+                        "(?i)\\b(?:csp|drpy|js|py|t4|4k|hdr|uhd|fhd|hd|sd|vip|app|tv|pan|netdisk)\\b",
+                        " ");
+        s = s.replaceAll("(?:弹幕|资源|影视|网盘|线路|专区|高清|超清|原画|秒播|备用|推送|片单)+", " ");
+        return s.replaceAll("\\s+", "").trim().toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /**
+     * Resolves a synced watch-history {@code siteKey} against the currently available subscription
+     * sites across exact key, {@link Cms.Site#siteId()}, stripped merged-depot namespace, and
+     * normalized display-name matches so TV/iOS/desktop records seamlessly match equivalent phone
+     * sites without showing "原片源不在当前订阅中".
+     */
+    static Cms.Site findSiteForHistory(List<Cms.Site> availableSites, String rawSiteKey) {
+        if (availableSites == null || availableSites.isEmpty() || rawSiteKey == null) return null;
+        String target = rawSiteKey.trim();
+        if (target.isEmpty()) return null;
+        for (Cms.Site s : availableSites) {
+            if (s != null && s.key != null && s.key.equals(target)) {
+                return s;
+            }
+        }
+        String strippedTarget = stripSiteNamespace(target);
+        Cms.Site idMatch = null;
+        for (Cms.Site s : availableSites) {
+            if (s == null) continue;
+            String sid = s.siteId();
+            if (target.equals(sid)
+                    || target.equalsIgnoreCase(s.key)
+                    || (!strippedTarget.isEmpty()
+                            && (strippedTarget.equalsIgnoreCase(stripSiteNamespace(s.key))
+                                    || strippedTarget.equalsIgnoreCase(
+                                            stripSiteNamespace(sid))))) {
+                if (idMatch == null) idMatch = s;
+                else {
+                    // Prefer exact siteId match if multiple sites share stripped suffix.
+                    if (target.equals(sid) && !target.equals(idMatch.siteId())) {
+                        idMatch = s;
+                    }
+                }
+            }
+        }
+        if (idMatch != null) return idMatch;
+
+        // Pass 3: match unique spider api (e.g. TV saved key "csp_Wogg" while phone uses a
+        // localized key with api "csp_Wogg").
+        if (!strippedTarget.isEmpty()) {
+            Cms.Site apiMatch = null;
+            for (Cms.Site s : availableSites) {
+                if (s == null || s.api == null || s.api.trim().isEmpty()) continue;
+                if (strippedTarget.equalsIgnoreCase(s.api.trim())) {
+                    if (apiMatch != null) {
+                        apiMatch = null;
+                        break;
+                    }
+                    apiMatch = s;
+                }
+            }
+            if (apiMatch != null) return apiMatch;
+        }
+
+        String normTarget = normalizeSiteDisplayName(target);
+        Cms.Site nameMatch = null;
+        for (Cms.Site s : availableSites) {
+            if (s == null) continue;
+            if (target.equals(s.name)) return s;
+            if (normTarget.length() >= 2) {
+                String normName = normalizeSiteDisplayName(s.name);
+                if (normTarget.equals(normName)) {
+                    if (nameMatch != null) {
+                        nameMatch = null;
+                        break;
+                    }
+                    nameMatch = s;
+                }
+            }
+        }
+        return nameMatch;
+    }
+
     static void resumeHistory(MainActivity a, WatchHistory.Entry e) {
         if (a == null || e == null) return;
+        if (MobileDownloads.DOWNLOAD_SITE_KEY.equals(e.site)) {
+            DownloadManager.Task localTask =
+                    MobileDownloads.findTaskForHistoryEntry(DownloadManager.get(a).snapshot(), e);
+            if (localTask != null) {
+                MobileDownloads.play(a, localTask, e.resume());
+                return;
+            }
+            if (e.title != null && !e.title.trim().isEmpty() && a.config != null) {
+                a.toast("本机未找到该离线缓存文件，已自动为您搜索《" + e.title.trim() + "》");
+                a.openSearch(e.title.trim());
+            } else {
+                a.toast("该离线缓存文件不存在或已被删除");
+            }
+            return;
+        }
         if (PersonalNetdiskBrowser.tryOpenPersonalCloudEntry(a, e.site, e.id)) {
             return;
         }
@@ -454,46 +572,41 @@ final class CatalogScreen {
             }
             return;
         }
-        Cms.Site site = null;
-        for (Cms.Site s : a.config.sites) {
-            if (s != null && s.key != null && s.key.equals(e.site)) {
-                site = s;
-                break;
-            }
-        }
-        if ((site == null || !a.available(site)) && e.site != null && !e.site.trim().isEmpty()) {
-            Cms.Site fallbackSite = null;
+        List<Cms.Site> availableSites = new ArrayList<>();
+        if (a.config.sites != null) {
             for (Cms.Site s : a.config.sites) {
-                if (s == null || !a.available(s)) continue;
-                if (e.site.equals(s.siteId()) || e.site.equals(s.name)) {
-                    if (fallbackSite != null) {
-                        fallbackSite = null;
-                        break;
-                    }
-                    fallbackSite = s;
-                }
+                if (s != null && a.available(s)) availableSites.add(s);
             }
-            if (fallbackSite != null) site = fallbackSite;
         }
+        Cms.Site site = findSiteForHistory(availableSites, e.site);
         if (site == null || !a.available(site)) {
-            if (e.title != null
-                    && !e.title.trim().isEmpty()
-                    && hasAlternativeHistorySources(a, e.site)) {
+            String cleanTitle = e.title == null ? "" : e.title.trim();
+            if (!cleanTitle.isEmpty() && !a.isTvDevice()) {
+                // Mobile cross-device / cross-subscription seamless resume: open the detail page
+                // immediately with the synced bookmark and let MobileDetailScreen's parallel
+                // CuratedSourceRace resolve the best healthy site in the active subscription
+                // without popping up a blocking "原片源不在当前订阅中" dialog.
+                a.historyFallbackBookmark = WatchHistory.cloneEntry(e);
+                a.historyFallbackInFlight = false;
+                Cms.Video listing = new Cms.Video();
+                listing.id = e.id == null ? "" : e.id.trim();
+                listing.title = cleanTitle;
+                listing.poster = e.poster == null ? "" : e.poster;
+                Cms.Site curatedSentinel = MobileCuratedDiscovery.curatedSiteSentinel();
+                a.open(new MainActivity.Screen(() -> a.detail(curatedSentinel, listing)), true);
+                return;
+            }
+            if (!cleanTitle.isEmpty() && hasAlternativeHistorySources(a, e.site)) {
                 resumeHistoryFromAlternativeSources(a, e, e.site, "原片源不在当前订阅中", false);
                 return;
             }
-            if (e.title != null && !e.title.trim().isEmpty()) {
-                if (!a.isTvDevice()) {
-                    a.toast("原片源不在当前订阅中，已自动全网搜索该影片");
-                    a.openSearch(e.title);
-                } else {
-                    new AppDialog.Builder(a)
-                            .setTitle("原片源不在当前订阅中")
-                            .setMessage("这条观看记录来自其他设备或旧订阅源，是否在当前片库中全网搜索「" + e.title + "」？")
-                            .setPositiveButton("全网搜索", (d, w) -> a.openSearch(e.title))
-                            .setNegativeButton("保留记录", null)
-                            .show();
-                }
+            if (!cleanTitle.isEmpty()) {
+                new AppDialog.Builder(a)
+                        .setTitle("原片源不在当前订阅中")
+                        .setMessage("这条观看记录来自其他设备或旧订阅源，是否在当前片库中全网搜索「" + cleanTitle + "」？")
+                        .setPositiveButton("全网搜索", (d, w) -> a.openSearch(cleanTitle))
+                        .setNegativeButton("保留记录", null)
+                        .show();
                 return;
             }
             a.notice("这条记录的来源已不可用，记录仍保留在本机。");
@@ -757,8 +870,20 @@ final class CatalogScreen {
         SearchCoordinator coordinator =
                 new SearchCoordinator(
                         (site, q) -> {
-                            SourceEngine eng = SourceController.engine(a, site, ctx);
-                            return Cms.listing(eng.search(q, 1)).videos;
+                            String prevSite = MainActivity.ACTIVE_EXTENSION_SITE_KEY.get();
+                            MainActivity.ACTIVE_EXTENSION_SITE_KEY.set(site.key);
+                            a.beginBackgroundRace();
+                            try {
+                                SourceEngine eng = SourceController.engine(a, site, ctx);
+                                return Cms.listing(eng.search(q, 1, site.quickSearch)).videos;
+                            } finally {
+                                a.endBackgroundRace();
+                                if (prevSite == null) {
+                                    MainActivity.ACTIVE_EXTENSION_SITE_KEY.remove();
+                                } else {
+                                    MainActivity.ACTIVE_EXTENSION_SITE_KEY.set(prevSite);
+                                }
+                            }
                         },
                         (site, videos, outcome) ->
                                 a.ui.post(

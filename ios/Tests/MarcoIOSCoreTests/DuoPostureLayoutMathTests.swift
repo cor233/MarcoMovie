@@ -120,9 +120,9 @@ final class DuoPostureLayoutMathTests: XCTestCase {
 
     func testDuoBookDualVerticalPartiallyFoldedAndLegacyOverride() {
         let cases: [(Double, Double, MarcoSimulatedPostureOverride)] = [
-            (760.0, 820.0, .duoBookFolded),
-            (820.0, 800.0, .duoBookFolded),
-            (760.0, 820.0, .iphoneDuoBook),
+            (951.0, 678.0, .duoBookFolded),
+            (820.0, 678.0, .duoBookFolded),
+            (951.0, 678.0, .iphoneDuoBook),
             (393.0, 852.0, .iphoneDuoBook),
         ]
 
@@ -135,55 +135,53 @@ final class DuoPostureLayoutMathTests: XCTestCase {
                 verticalCompact: false,
                 safeAreaTop: 44.0,
                 safeAreaBottom: 20.0,
+                safeAreaRight: 84.0,
                 simulatedOverride: overrideMode
             )
 
             XCTAssertEqual(metrics.posture, .duoPartiallyFolded)
             XCTAssertEqual(metrics.partialFoldMode, .bookVertical)
-            XCTAssertEqual(metrics.verticalBarEdge, .none)
+            XCTAssertEqual(metrics.verticalBarEdge, .trailing)
             XCTAssertTrue(metrics.isDuoPartiallyFolded)
             XCTAssertTrue(metrics.isDuoBook)
             XCTAssertTrue(metrics.isDuoUnfoldedDualCabin)
             XCTAssertTrue(metrics.hasVerticalHinge)
             XCTAssertFalse(metrics.hasHorizontalCrease)
             XCTAssertFalse(metrics.isPad)
-            XCTAssertTrue(metrics.usesTopGlassCapsuleNav)
+            XCTAssertFalse(metrics.usesTopGlassCapsuleNav)
             XCTAssertFalse(metrics.usesBottomFloatingDock)
-            XCTAssertFalse(metrics.usesVerticalSideDock)
+            XCTAssertTrue(metrics.usesVerticalSideDock)
             XCTAssertEqual(metrics.horizontalContentMargin, 20.0, accuracy: 1e-6)
             XCTAssertEqual(metrics.duoGridColumnsPerPane, 2)
             XCTAssertEqual(metrics.evenGridColumns, 4)
 
-            // Wider center vertical hinge (>= 36pt) centered at bounds.midX
+            // 40pt center vertical hinge centered at bounds.midX
             XCTAssertGreaterThanOrEqual(metrics.hingeOcclusionRect.width, DuoPostureLayoutMath.defaultBookFoldedHingeWidth)
             XCTAssertEqual(metrics.hingeOcclusionRect.height, height, accuracy: 1e-6)
             XCTAssertEqual(metrics.hingeOcclusionRect.midX, metrics.bounds.midX, accuracy: 1e-6)
 
-            // Panes strictly flush against the hinge with zero overlap
+            // Panes strictly flush against the hinge with zero overlap; trailing pane clears right 84pt dock band
             XCTAssertEqual(metrics.leadingPaneRect.minX, 0.0, accuracy: 1e-6)
             XCTAssertEqual(metrics.leadingPaneRect.maxX, metrics.hingeOcclusionRect.minX, accuracy: 1e-6)
             XCTAssertEqual(metrics.trailingPaneRect.minX, metrics.hingeOcclusionRect.maxX, accuracy: 1e-6)
-            XCTAssertEqual(metrics.trailingPaneRect.maxX, width, accuracy: 1e-6)
-            XCTAssertEqual(metrics.leadingPaneRect.width, metrics.trailingPaneRect.width, accuracy: 1e-6)
+            XCTAssertEqual(metrics.trailingPaneRect.maxX, max(metrics.hingeOcclusionRect.maxX, width - 84.0), accuracy: 1e-6)
+            XCTAssertEqual(metrics.detailTrailingPaneRect.minX, metrics.hingeOcclusionRect.maxX, accuracy: 1e-6)
+            XCTAssertEqual(metrics.detailTrailingPaneRect.maxX, max(metrics.hingeOcclusionRect.maxX, width - 24.0), accuracy: 1e-6)
             XCTAssertFalse(metrics.leadingPaneRect.intersects(metrics.hingeOcclusionRect))
             XCTAssertFalse(metrics.trailingPaneRect.intersects(metrics.hingeOcclusionRect))
             XCTAssertFalse(metrics.leadingPaneRect.intersects(metrics.trailingPaneRect))
+            XCTAssertFalse(metrics.trailingPaneRect.intersects(metrics.verticalSideDockRect))
+            XCTAssertEqual(metrics.topNavAnchorRect, .zero)
 
-            // Top floating nav capsule strictly inside leadingPaneRect and NEVER crosses hinge or midX
-            XCTAssertGreaterThanOrEqual(metrics.topNavAnchorRect.minX, metrics.leadingPaneRect.minX)
-            XCTAssertLessThanOrEqual(metrics.topNavAnchorRect.maxX, metrics.hingeOcclusionRect.minX)
-            XCTAssertLessThan(metrics.topNavAnchorRect.maxX, metrics.bounds.midX)
-            XCTAssertFalse(metrics.topNavAnchorRect.intersects(metrics.hingeOcclusionRect))
-            XCTAssertEqual(metrics.topNavAnchorRect.height, 44.0, accuracy: 1e-6)
-
-            // Single-pane modal strictly inside trailingPaneRect and NEVER crosses hinge
+            // Single-pane modal strictly inside trailingPaneRect and NEVER crosses hinge or vertical dock
             XCTAssertGreaterThanOrEqual(metrics.singlePaneModalRect.minX, metrics.hingeOcclusionRect.maxX)
             XCTAssertLessThanOrEqual(metrics.singlePaneModalRect.maxX, metrics.trailingPaneRect.maxX)
             XCTAssertFalse(metrics.singlePaneModalRect.intersects(metrics.hingeOcclusionRect))
+            XCTAssertFalse(metrics.singlePaneModalRect.intersects(metrics.verticalSideDockRect))
             XCTAssertGreaterThan(metrics.singlePaneModalRect.width, 0.0)
             XCTAssertGreaterThan(metrics.singlePaneModalRect.height, 0.0)
 
-            // Symmetric dual-pane grid column math
+            // Dual-pane grid column math inside leading & trailing panes
             let spacing = 12.0
             let leadingColW = DuoPostureLayoutMath.splitDualGridColumnWidth(
                 paneWidth: metrics.leadingPaneRect.width,
@@ -198,7 +196,7 @@ final class DuoPostureLayoutMathTests: XCTestCase {
                 columnsPerPane: metrics.duoGridColumnsPerPane
             )
             XCTAssertGreaterThan(leadingColW, 0.0)
-            XCTAssertEqual(leadingColW, trailingColW, accuracy: 1e-6)
+            XCTAssertGreaterThan(trailingColW, 0.0)
             let reconstructedPaneW = leadingColW * 2.0 + spacing + metrics.horizontalContentMargin * 2.0
             XCTAssertEqual(reconstructedPaneW, metrics.leadingPaneRect.width, accuracy: 1e-6)
         }
@@ -209,8 +207,8 @@ final class DuoPostureLayoutMathTests: XCTestCase {
     func testDuoTabletopHorizontalPostureAndSubtitleSafeClearance() {
         let safeBottom = 20.0
         let metrics = DuoPostureLayoutMath.resolvePosture(
-            boundsWidth: 760.0,
-            boundsHeight: 820.0,
+            boundsWidth: 678.0,
+            boundsHeight: 950.0,
             isPadIdiom: false,
             horizontalRegular: true,
             verticalCompact: false,
@@ -228,28 +226,27 @@ final class DuoPostureLayoutMathTests: XCTestCase {
         XCTAssertFalse(metrics.hasVerticalHinge)
         XCTAssertFalse(metrics.isPad)
         XCTAssertFalse(metrics.usesTopGlassCapsuleNav)
-        XCTAssertFalse(metrics.usesBottomFloatingDock)
+        XCTAssertTrue(metrics.usesBottomFloatingDock, "V22 Tabletop uses centered bottom floating dock instead of top glass capsule")
         XCTAssertFalse(metrics.usesVerticalSideDock)
         XCTAssertEqual(metrics.horizontalContentMargin, 20.0, accuracy: 1e-6)
         XCTAssertEqual(metrics.duoGridColumnsPerPane, 0)
         XCTAssertEqual(metrics.evenGridColumns, 0)
 
-        // Horizontal crease centered at bounds.midY
-        XCTAssertEqual(metrics.hingeOcclusionRect.width, 760.0, accuracy: 1e-6)
-        XCTAssertGreaterThanOrEqual(metrics.hingeOcclusionRect.height, 12.0)
+        // 40pt horizontal crease centered at bounds.midY (y = 455..495)
+        XCTAssertEqual(metrics.hingeOcclusionRect.width, 678.0, accuracy: 1e-6)
+        XCTAssertEqual(metrics.hingeOcclusionRect.height, 40.0, accuracy: 1e-6)
         XCTAssertEqual(metrics.hingeOcclusionRect.midY, metrics.bounds.midY, accuracy: 1e-6)
 
         // Top cinema pane and bottom deck pane flush against crease with zero overlap
         XCTAssertEqual(metrics.topCinemaPaneRect.minY, 0.0, accuracy: 1e-6)
         XCTAssertEqual(metrics.topCinemaPaneRect.maxY, metrics.hingeOcclusionRect.minY, accuracy: 1e-6)
         XCTAssertEqual(metrics.bottomDeckPaneRect.minY, metrics.hingeOcclusionRect.maxY, accuracy: 1e-6)
-        XCTAssertEqual(metrics.bottomDeckPaneRect.maxY, 820.0, accuracy: 1e-6)
+        XCTAssertEqual(metrics.bottomDeckPaneRect.maxY, 950.0, accuracy: 1e-6)
         XCTAssertFalse(metrics.topCinemaPaneRect.intersects(metrics.hingeOcclusionRect))
         XCTAssertFalse(metrics.bottomDeckPaneRect.intersects(metrics.hingeOcclusionRect))
 
-        // Nav bar and modal anchored strictly inside bottomDeckPaneRect below crease
-        XCTAssertEqual(metrics.topNavAnchorRect.minY, metrics.bottomDeckPaneRect.minY + 10.0, accuracy: 1e-6)
-        XCTAssertEqual(metrics.topNavAnchorRect.height, 44.0, accuracy: 1e-6)
+        // No top nav capsule under crease; modal anchored strictly inside bottomDeckPaneRect below crease
+        XCTAssertEqual(metrics.topNavAnchorRect, .zero)
         XCTAssertGreaterThanOrEqual(metrics.singlePaneModalRect.minY, metrics.hingeOcclusionRect.maxY)
         XCTAssertLessThanOrEqual(metrics.singlePaneModalRect.maxY, metrics.bottomDeckPaneRect.maxY)
         XCTAssertFalse(metrics.singlePaneModalRect.intersects(metrics.hingeOcclusionRect))
@@ -353,6 +350,51 @@ final class DuoPostureLayoutMathTests: XCTestCase {
         XCTAssertEqual(padLandscape.singlePaneModalRect.width, 780.0, accuracy: 1e-6)
         XCTAssertEqual(padLandscape.singlePaneModalRect.height, 660.0, accuracy: 1e-6)
         XCTAssertEqual(padLandscape.singlePaneModalRect.midX, padLandscape.bounds.midX, accuracy: 1e-6)
+        XCTAssertEqual(padPortrait.contentRightInsetForVerticalDock, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(padLandscape.contentRightInsetForVerticalDock, 0.0, accuracy: 1e-6)
+
+        // V17 iPad status-bar clearance & responsive Home chrome / shelf math
+        let minVisibleClearance = DuoPostureLayoutMath.padStatusBarClearance(
+            physicalSafeAreaTop: 0.0,
+            statusBarFrameHeight: 20.0,
+            isStatusBarHidden: false
+        )
+        XCTAssertEqual(minVisibleClearance, 24.0, accuracy: 1e-6)
+        XCTAssertEqual(DuoPostureLayoutMath.padTopCapsuleMinY(statusBarClearance: minVisibleClearance), 32.0, accuracy: 1e-6)
+
+        let landscapeHeader = DuoPostureLayoutMath.homeHeaderLayout(
+            isPad: true,
+            effectiveWidth: 1180.0,
+            statusBarClearance: minVisibleClearance
+        )
+        XCTAssertTrue(landscapeHeader.isSingleRow)
+        XCTAssertGreaterThanOrEqual(landscapeHeader.topFromPhysicalEdge, 34.0)
+
+        let portraitHeader = DuoPostureLayoutMath.homeHeaderLayout(
+            isPad: true,
+            effectiveWidth: 820.0,
+            statusBarClearance: minVisibleClearance
+        )
+        XCTAssertTrue(portraitHeader.isSingleRow, "Full-screen iPad Portrait must keep Logo, Dock, and Right Pills on one top row")
+        XCTAssertGreaterThanOrEqual(portraitHeader.topFromPhysicalEdge, 34.0)
+
+        let narrowSplitHeader = DuoPostureLayoutMath.homeHeaderLayout(
+            isPad: true,
+            effectiveWidth: 600.0,
+            statusBarClearance: minVisibleClearance
+        )
+        XCTAssertFalse(narrowSplitHeader.isSingleRow, "Narrow iPad Split View must drop cleanly onto row 2")
+        XCTAssertGreaterThanOrEqual(narrowSplitHeader.topFromPhysicalEdge, 82.0)
+
+        XCTAssertEqual(DuoPostureLayoutMath.curatedTopicBentoColumns(usableWidth: 1100.0), 4)
+        XCTAssertEqual(DuoPostureLayoutMath.curatedTopicBentoColumns(usableWidth: 760.0), 3)
+        XCTAssertEqual(DuoPostureLayoutMath.curatedTopicBentoColumns(usableWidth: 500.0), 2)
+        let cwLandscape = DuoPostureLayoutMath.continueWatchingCardWidth(usableWidth: 1108.0, isLandscape: true)
+        XCTAssertGreaterThanOrEqual(cwLandscape, 236.0)
+        XCTAssertLessThanOrEqual(cwLandscape, 276.0)
+        let cwPortrait = DuoPostureLayoutMath.continueWatchingCardWidth(usableWidth: 764.0, isLandscape: false)
+        XCTAssertGreaterThanOrEqual(cwPortrait, 220.0)
+        XCTAssertLessThanOrEqual(cwPortrait, 260.0)
     }
 
     // MARK: - Launch Arguments & Environment Parsing (Canonical + Legacy Aliases)

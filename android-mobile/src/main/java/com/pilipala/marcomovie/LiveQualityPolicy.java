@@ -43,13 +43,13 @@ public final class LiveQualityPolicy {
             Pattern.compile(
                     "(?i)[\\[\\(（【]\\s*(?:8K|4K|2K|UHD|FHD|HD|SD|1080[PI]?|720P?|576P?|480P?|"
                             + "50FPS|60FPS|25FPS|HEVC|H\\.?265|H\\.?264|AVC|HDR|HLG|"
-                            + "超高清|超清|高清|标清|流畅|蓝光|原画|高码|低码|"
-                            + "IPV6|IPV4|V6|V4|组播|单播|备用|主线|专线|电信|联通|移动|广电|[0-9]+M)"
-                            + "[\\s/·\\-A-Z0-9]*[\\]\\)）】]");
+                            + "超高清|超清|高清|标清|流畅|蓝光|原画|高码率?|低码率?|"
+                            + "IPV6|IPV4|V6|V4|组播|单播|备用\\d*|备\\d*|主线|主\\d*|线路\\d*|源\\d*|专线|电信|联通|移动|广电|[0-9]+M)"
+                            + "[\\s/·\\-A-Z0-9\\u4e00-\\u9fa5]*[\\]\\)）】]");
     private static final Pattern TRAILING_QUALITY_TOKENS =
             Pattern.compile(
                     "(?i)(?:[\\s\\-_·]+(?:FHD|UHD|HD|SD|1080[PI]?|720P?|576P?|HEVC|H\\.?265|"
-                            + "50FPS|60FPS|IPV6|IPV4|高清|超清|标清|蓝光|原画|高码|备用))+$");
+                            + "50FPS|60FPS|IPV6|IPV4|超高清|高清|超清|标清|流畅|蓝光|原画|高码率?|备用\\d*|备\\d*|线路\\d*|源\\d*))+$");
     private static final Pattern VOLATILE_QUERY_KEY =
             Pattern.compile(
                     "(?i)^(token|sign|signature|auth|auth_key|wssecret|wstime|txsecret|txtime|"
@@ -139,6 +139,14 @@ public final class LiveQualityPolicy {
 
         String stripped = TRAILING_QUALITY_TOKENS.matcher(s).replaceAll("").trim();
         if (!stripped.isEmpty()) s = stripped;
+        // Also strip unspaced trailing quality tags (e.g. "凤凰中文HD", "凤凰中文高清", "星空卫视1080P")
+        // while keeping dedicated 4K/8K channel names intact.
+        String compactStripped =
+                s.replaceAll(
+                                "(?i)(?<=[\\u4e00-\\u9fa5])(?:超高清|高清|超清|标清|流畅|蓝光|原画|高码|备用|IPV6|IPV4|FHD|UHD|HD|SD|1080[PI]?|720P?|576P?|HEVC|H\\.?265)+$",
+                                "")
+                        .trim();
+        if (!compactStripped.isEmpty()) s = compactStripped;
 
         if (s.contains("卫视")) {
             boolean dedicated4k =
@@ -152,6 +160,16 @@ public final class LiveQualityPolicy {
         }
 
         return s.replaceAll("\\s{2,}", " ").trim();
+    }
+
+    /**
+     * Case- and punctuation-insensitive lookup key derived from {@link #canonicalChannelName} so
+     * variants such as {@code TVB翡翠台} / {@code tvb 翡翠台} or {@code HBO HD} / {@code hbo} always
+     * coalesce into a single channel entry.
+     */
+    static String canonicalMergeKey(String canonicalName) {
+        if (canonicalName == null) return "";
+        return canonicalName.trim().toLowerCase(Locale.ROOT).replaceAll("[\\s\\-_·•]+", "");
     }
 
     public static String standardGroupForChannel(String canonicalName, String originalGroup) {
@@ -679,16 +697,17 @@ public final class LiveQualityPolicy {
                     for (LiveCatalog.Channel srcCh : srcGroup.channels) {
                         if (srcCh.streams.isEmpty()) continue;
                         String canon = canonicalChannelName(srcCh.name);
+                        String mergeKey = canonicalMergeKey(canon);
                         String targetGroupName = standardGroupForChannel(canon, srcGroup.name);
-                        LiveCatalog.Channel target = channelByCanonical.get(canon);
+                        LiveCatalog.Channel target = channelByCanonical.get(mergeKey);
                         if (target == null) {
                             target = new LiveCatalog.Channel();
                             target.name = canon;
                             target.id = srcCh.id;
                             target.logo = srcCh.logo;
                             target.options.putAll(srcCh.options);
-                            channelByCanonical.put(canon, target);
-                            seenUrlsByCanonical.put(canon, new HashSet<>());
+                            channelByCanonical.put(mergeKey, target);
+                            seenUrlsByCanonical.put(mergeKey, new HashSet<>());
                             LiveCatalog.Group grp = groupMap.get(targetGroupName);
                             if (grp == null) {
                                 grp = new LiveCatalog.Group();
@@ -723,7 +742,7 @@ public final class LiveQualityPolicy {
                                 }
                             }
                         }
-                        Set<String> seenUrls = seenUrlsByCanonical.get(canon);
+                        Set<String> seenUrls = seenUrlsByCanonical.get(mergeKey);
                         String rawBadgeHint = extractStaticQualityTag(srcCh.name, "");
                         for (LiveCatalog.Stream s : srcCh.streams) {
                             if (s == null || s.url == null || s.url.trim().isEmpty()) continue;
@@ -790,6 +809,123 @@ public final class LiveQualityPolicy {
         }
         if (name.startsWith("CGTN")) return 100;
         return 500;
+    }
+
+    /**
+     * Merges same-name / canonical-equivalent channels within a single live catalog while
+     * preserving the source's own group order. Combines and deduplicates streams from variants
+     * such as {@code CCTV1} / {@code CCTV-1} / {@code CCTV-1 综合} / {@code CCTV1高清} into one
+     * channel entry with quality-ranked multi-line switching.
+     */
+    public static LiveCatalog.Catalog mergeChannelsInCatalog(
+            LiveCatalog.Catalog input,
+            String udpxyBase,
+            boolean hasIpv6,
+            Map<String, Metrics> metricsMap,
+            boolean preferHighQuality) {
+        if (input == null) return null;
+        LiveCatalog.Catalog merged = new LiveCatalog.Catalog();
+        merged.origin = input.origin;
+        merged.options.putAll(input.options);
+
+        Map<String, LiveCatalog.Group> groupMap = new LinkedHashMap<>();
+        Map<String, LiveCatalog.Channel> channelByCanonical = new LinkedHashMap<>();
+        Map<String, Set<String>> seenUrlsByCanonical = new LinkedHashMap<>();
+
+        for (LiveCatalog.Group srcGroup : input.groups) {
+            if (srcGroup == null) continue;
+            String grpName =
+                    (srcGroup.name == null || srcGroup.name.trim().isEmpty())
+                            ? "精选频道"
+                            : srcGroup.name.trim();
+            for (LiveCatalog.Channel srcCh : srcGroup.channels) {
+                if (srcCh == null || srcCh.streams.isEmpty()) continue;
+                String canon = canonicalChannelName(srcCh.name);
+                String mergeKey = canonicalMergeKey(canon);
+                LiveCatalog.Channel target = channelByCanonical.get(mergeKey);
+                if (target == null) {
+                    target = new LiveCatalog.Channel();
+                    target.name = canon;
+                    target.id = srcCh.id;
+                    target.logo = srcCh.logo;
+                    target.options.putAll(srcCh.options);
+                    channelByCanonical.put(mergeKey, target);
+                    seenUrlsByCanonical.put(mergeKey, new HashSet<>());
+                    LiveCatalog.Group grp = groupMap.get(grpName);
+                    if (grp == null) {
+                        grp = new LiveCatalog.Group();
+                        grp.name = grpName;
+                        groupMap.put(grpName, grp);
+                    }
+                    grp.channels.add(target);
+                } else {
+                    if ((target.logo == null || target.logo.isEmpty())
+                            && srcCh.logo != null
+                            && !srcCh.logo.isEmpty()) {
+                        target.logo = srcCh.logo;
+                    }
+                    if ((target.id == null || target.id.isEmpty())
+                            && srcCh.id != null
+                            && !srcCh.id.isEmpty()) {
+                        target.id = srcCh.id;
+                    }
+                    String incomingEpg = srcCh.options.get("epg");
+                    if (incomingEpg != null
+                            && !incomingEpg.trim().isEmpty()
+                            && (!target.options.containsKey("epg")
+                                    || target.options.get("epg").trim().isEmpty())) {
+                        target.options.put("epg", incomingEpg.trim());
+                    }
+                    for (String optKey :
+                            new String[] {"tvg-name", "catchup", "catchup-source", "catchup-days"}) {
+                        String incomingVal = srcCh.options.get(optKey);
+                        if (incomingVal != null
+                                && !incomingVal.trim().isEmpty()
+                                && (!target.options.containsKey(optKey)
+                                        || target.options.get(optKey).trim().isEmpty())) {
+                            target.options.put(optKey, incomingVal.trim());
+                        }
+                    }
+                }
+                Set<String> seenUrls = seenUrlsByCanonical.get(mergeKey);
+                String rawBadgeHint = extractStaticQualityTag(srcCh.name, "");
+                for (LiveCatalog.Stream s : srcCh.streams) {
+                    if (s == null || s.url == null || s.url.trim().isEmpty()) continue;
+                    String dedupKey = rewriteMulticastUrl(s.url.trim(), udpxyBase);
+                    if (!seenUrls.add(dedupKey)) continue;
+                    LiveCatalog.Stream copy = new LiveCatalog.Stream();
+                    copy.url = s.url;
+                    copy.headers.putAll(s.headers);
+                    copy.options.putAll(s.options);
+                    if (s.label != null && !s.label.trim().isEmpty()) {
+                        copy.label = s.label.trim();
+                    } else if (!rawBadgeHint.isEmpty()) {
+                        copy.label = rawBadgeHint;
+                    } else {
+                        copy.label = "";
+                    }
+                    target.streams.add(copy);
+                }
+            }
+        }
+
+        for (LiveCatalog.Group g : groupMap.values()) {
+            if (g.channels.isEmpty()) continue;
+            for (LiveCatalog.Channel ch : g.channels) {
+                List<LiveCatalog.Stream> ranked =
+                        rankStreams(
+                                ch.streams,
+                                ch.name,
+                                udpxyBase,
+                                hasIpv6,
+                                metricsMap,
+                                preferHighQuality);
+                ch.streams.clear();
+                ch.streams.addAll(ranked);
+            }
+            merged.groups.add(g);
+        }
+        return merged;
     }
 
     /** Ranks streams inside a single catalog in place. */

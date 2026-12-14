@@ -15,6 +15,13 @@ public enum MarcoGlassStyle: Equatable, Sendable {
 /// Reusable translucent surface that renders genuine hardware-refractive `UIGlassEffect` on iOS 26+
 /// and crisp system materials with a single subtle hairline edge on iOS 14–25.
 public final class MarcoGlassSurfaceView: UIView {
+    /// Deep obsidian smoked Liquid Glass tint (`rgba(0.05, 0.06, 0.09, 0.44)`) for iOS 26 `UIGlassEffect(style: .clear)`.
+    public static let smokedTintColor = UIColor(red: 0.05, green: 0.06, blue: 0.09, alpha: 0.44)
+    /// Low-opacity obsidian backing fill paired with `.systemUltraThinMaterialDark` on iOS 14–25.
+    public static let fallbackSmokedFillColor = UIColor(red: 0.05, green: 0.06, blue: 0.09, alpha: 0.34)
+    /// Subtle 0.11 white hairline border for iOS 14–25 smoked glass overlays.
+    public static let fallbackHairlineBorderColor = UIColor.white.withAlphaComponent(0.11)
+
     public private(set) var style: MarcoGlassStyle
     public let isInteractive: Bool
 
@@ -59,27 +66,26 @@ public final class MarcoGlassSurfaceView: UIView {
     }
 
     private static func makeEffect(for style: MarcoGlassStyle, isInteractive: Bool) -> UIVisualEffect {
+        _ = style
         #if compiler(>=6.2)
         if #available(iOS 26.0, *), !UIAccessibility.isReduceTransparencyEnabled {
-            let glass = UIGlassEffect(style: style == .ultraThin ? .clear : .regular)
+            let glass = UIGlassEffect(style: .clear)
+            glass.tintColor = smokedTintColor
             glass.isInteractive = isInteractive
             return glass
         }
         #endif
 
-        switch style {
-        case .chrome, .capsule:
-            return UIBlurEffect(style: .systemChromeMaterial)
-        case .ultraThin:
-            return UIBlurEffect(style: .systemUltraThinMaterial)
-        }
+        return UIBlurEffect(style: .systemUltraThinMaterialDark)
     }
 
     private func setup() {
+        overrideUserInterfaceStyle = .dark
         backgroundColor = .clear
         isOpaque = false
         clipsToBounds = false
 
+        effectView.overrideUserInterfaceStyle = .dark
         effectView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(effectView)
         NSLayoutConstraint.activate([
@@ -184,17 +190,17 @@ public final class MarcoGlassSurfaceView: UIView {
     private func applyBorder() {
         // Native iOS 26 UIGlassEffect renders its own optical specular edge; avoid double borders.
         if Self.usesNativeGlass26() {
+            effectView.backgroundColor = .clear
+            effectView.contentView.backgroundColor = .clear
             effectView.layer.borderWidth = 0
             effectView.layer.borderColor = nil
             return
         }
         let scale = window?.screen.scale ?? UIScreen.main.scale
-        let isDark = traitCollection.userInterfaceStyle == .dark
+        effectView.backgroundColor = Self.fallbackSmokedFillColor
+        effectView.contentView.backgroundColor = .clear
         effectView.layer.borderWidth = 1.0 / max(scale, 1.0)
-        effectView.layer.borderColor = (isDark
-            ? UIColor.white.withAlphaComponent(0.16)
-            : UIColor.black.withAlphaComponent(0.08)
-        ).cgColor
+        effectView.layer.borderColor = Self.fallbackHairlineBorderColor.cgColor
     }
 }
 

@@ -457,13 +457,21 @@ final class NetdiskStore {
         return setCredential(store, driveKey, rawValue, explicitOwnerId, "");
     }
 
-    static boolean setQrCredential(Context context, String driveKey, NetdiskAuthService.PollResult result) {
-        return setCredential(storeFor(context), driveKey, result.credential, result.ownerId,
+    static boolean setQrCredential(
+            Context context, String driveKey, NetdiskAuthService.PollResult result) {
+        return setCredential(
+                storeFor(context),
+                driveKey,
+                result.credential,
+                result.ownerId,
                 result.quarkServiceTicket);
     }
 
     private static synchronized boolean setCredential(
-            KeyValueStore store, String driveKey, String rawValue, String explicitOwnerId,
+            KeyValueStore store,
+            String driveKey,
+            String rawValue,
+            String explicitOwnerId,
             String quarkTicket) {
         String key = normalizeDriveKey(driveKey);
         if (store == null || key.isEmpty()) return false;
@@ -513,7 +521,8 @@ final class NetdiskStore {
         store.putString(KEY_VERIFIED_AT_PREFIX + key, String.valueOf(System.currentTimeMillis()));
         if (DRIVE_QUARK.equals(key)) {
             if (validQuarkServiceTicket(quarkTicket)) {
-                String protectedTicket = encryptBestEffort(sha256Hex(normalized) + "\n" + quarkTicket);
+                String protectedTicket =
+                        encryptBestEffort(sha256Hex(normalized) + "\n" + quarkTicket);
                 if (protectedTicket.isEmpty()) store.remove(KEY_QUARK_TICKET);
                 else store.putString(KEY_QUARK_TICKET, protectedTicket);
             } else if (!normalized.equals(prevCred)) {
@@ -528,7 +537,9 @@ final class NetdiskStore {
     }
 
     static boolean validQuarkServiceTicket(String ticket) {
-        return ticket != null && ticket.length() >= 8 && ticket.length() <= 4096
+        return ticket != null
+                && ticket.length() >= 8
+                && ticket.length() <= 4096
                 && ticket.matches("[A-Za-z0-9._~+/=%-]+");
     }
 
@@ -538,8 +549,11 @@ final class NetdiskStore {
         return boundQuarkServiceTicket(saved, authorizedCookie, getCredential(store, DRIVE_QUARK));
     }
 
-    static String boundQuarkServiceTicket(String saved, String authorizedCookie, String currentCookie) {
-        if (saved.isEmpty() || authorizedCookie.isEmpty() || !authorizedCookie.equals(currentCookie)) return "";
+    static String boundQuarkServiceTicket(
+            String saved, String authorizedCookie, String currentCookie) {
+        if (saved.isEmpty()
+                || authorizedCookie.isEmpty()
+                || !authorizedCookie.equals(currentCookie)) return "";
         String binding = sha256Hex(authorizedCookie) + "\n";
         if (!saved.startsWith(binding)) return "";
         String ticket = saved.substring(binding.length());

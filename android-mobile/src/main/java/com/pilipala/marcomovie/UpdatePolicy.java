@@ -29,11 +29,34 @@ final class UpdatePolicy {
     }
 
     static String[] feeds(String channel, boolean mobile) {
+        return feeds(channel, mobile, false);
+    }
+
+    static String[] feeds(String channel, boolean mobile, boolean preferGithub) {
         String[] legacy = feeds(channel);
         String name = platform(mobile) + ("preview".equals(channel) ? "-preview" : "");
+        if (preferGithub) {
+            return new String[] {
+                FEED + name + ".json", MIRROR + "updates/" + name + ".json", legacy[1], legacy[0]
+            };
+        }
         return new String[] {
             MIRROR + "updates/" + name + ".json", FEED + name + ".json", legacy[0], legacy[1]
         };
+    }
+
+    static String[] reorderDownloads(String[] downloads, boolean preferGithub) {
+        if (downloads == null || downloads.length < 2) return downloads;
+        if (!preferGithub) return downloads;
+        String first = downloads[0];
+        String second = downloads[1];
+        if (first != null
+                && first.startsWith(MIRROR)
+                && second != null
+                && second.startsWith("https://github.com/")) {
+            return new String[] {second, first};
+        }
+        return downloads;
     }
 
     static boolean editionUrl(String url, String version, boolean mobile) {

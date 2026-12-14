@@ -28,6 +28,12 @@ final class SeriesScrapeStore {
         String posterUrl = "";
         String backdropUrl = "";
         String logoUrl = "";
+        // 0.7.6 checked the language, but did not check the public regional gallery.
+        private String previousScreenedLogoUrl = "";
+        private OverrideRecord loadedBinding;
+        // Pre-0.7.6 bindings stored automatic picks without a language check.
+        private String legacyLogoUrl = "";
+        private String logoOwnerKey = "";
         String synopsis = "";
         String year = "";
         double doubanScore;
@@ -50,6 +56,8 @@ final class SeriesScrapeStore {
                     && posterUrl.isEmpty()
                     && backdropUrl.isEmpty()
                     && logoUrl.isEmpty()
+                    && previousScreenedLogoUrl.isEmpty()
+                    && legacyLogoUrl.isEmpty()
                     && synopsis.isEmpty()
                     && episodeOffset == 0
                     && !sortPreferenceExplicit
@@ -71,6 +79,10 @@ final class SeriesScrapeStore {
             c.posterUrl = posterUrl;
             c.backdropUrl = backdropUrl;
             c.logoUrl = logoUrl;
+            c.previousScreenedLogoUrl = previousScreenedLogoUrl;
+            c.loadedBinding = loadedBinding;
+            c.legacyLogoUrl = legacyLogoUrl;
+            c.logoOwnerKey = logoOwnerKey;
             c.synopsis = synopsis;
             c.year = year;
             c.doubanScore = doubanScore;
@@ -98,7 +110,11 @@ final class SeriesScrapeStore {
             if (!subjectId.isEmpty()) obj.put("subjectId", subjectId);
             if (!posterUrl.isEmpty()) obj.put("posterUrl", posterUrl);
             if (!backdropUrl.isEmpty()) obj.put("backdropUrl", backdropUrl);
-            if (!logoUrl.isEmpty()) obj.put("logoUrl", logoUrl);
+            if (!logoUrl.isEmpty()) obj.put("catalogTitleLogoUrl", logoUrl);
+            if (!previousScreenedLogoUrl.isEmpty())
+                obj.put("screenedTitleLogoUrl", previousScreenedLogoUrl);
+            if (!legacyLogoUrl.isEmpty()) obj.put("logoUrl", legacyLogoUrl);
+            if (!logoOwnerKey.isEmpty()) obj.put("logoOwnerKey", logoOwnerKey);
             if (!synopsis.isEmpty()) obj.put("synopsis", synopsis);
             if (!year.isEmpty()) obj.put("year", year);
             if (doubanScore > 0) obj.put("doubanScore", doubanScore);
@@ -147,7 +163,11 @@ final class SeriesScrapeStore {
             r.subjectId = safeStr(obj, "subjectId", "");
             r.posterUrl = safeStr(obj, "posterUrl", "");
             r.backdropUrl = safeStr(obj, "backdropUrl", "");
-            r.logoUrl = safeStr(obj, "logoUrl", "");
+            r.logoUrl = safeStr(obj, "catalogTitleLogoUrl", "");
+            r.previousScreenedLogoUrl =
+                    r.logoUrl.isEmpty() ? safeStr(obj, "screenedTitleLogoUrl", "") : "";
+            r.legacyLogoUrl = safeStr(obj, "logoUrl", "");
+            r.logoOwnerKey = safeStr(obj, "logoOwnerKey", "");
             r.synopsis = safeStr(obj, "synopsis", "");
             r.year = safeStr(obj, "year", "");
             r.doubanScore = obj.optDouble("doubanScore", 0.0);
@@ -226,31 +246,121 @@ final class SeriesScrapeStore {
     }
 
     static OverrideRecord load(Context context, String siteKey, String videoId, String title) {
+        return load(context, siteKey, videoId, title, "");
+    }
+
+    static OverrideRecord load(
+            Context context, String siteKey, String videoId, String title, String year) {
         if (context == null) return null;
         synchronized (LOCK) {
             ensureLoadedLocked(context);
             String pk = primaryKey(siteKey, videoId);
             OverrideRecord found = pk.isEmpty() ? null : cache.get(pk);
-            if (found != null) return found.copy();
+            if (found != null) {
+                OverrideRecord copy = found.copy();
+                copy.loadedBinding = found;
+                return copy;
+            }
             String cleanSite = siteKey == null ? "" : siteKey.trim();
             String cleanVid = videoId == null ? "" : videoId.trim();
             if (cleanSite.isEmpty() && !cleanVid.isEmpty()) {
                 String suffix = "::" + cleanVid;
                 OverrideRecord byId = null;
+                boolean ambiguous = false;
                 for (Map.Entry<String, OverrideRecord> e : cache.entrySet()) {
                     String k = e.getKey();
                     if (k != null
                             && k.startsWith("item:")
                             && k.endsWith(suffix)
                             && e.getValue() != null) {
+                        if (byId != null) ambiguous = true;
                         byId = e.getValue();
                     }
                 }
-                if (byId != null) return byId.copy();
+                if (byId != null) {
+                    OverrideRecord copy = byId.copy();
+                    copy.legacyLogoUrl = "";
+                    copy.previousScreenedLogoUrl = "";
+                    if (ambiguous) copy.logoUrl = "";
+                    return copy;
+                }
             }
             String tk = titleKey(title);
             found = tk.isEmpty() ? null : cache.get(tk);
-            return found != null ? found.copy() : null;
+            if (found == null) return null;
+            OverrideRecord copy = found.copy();
+            copy.legacyLogoUrl = "";
+            copy.previousScreenedLogoUrl = "";
+            OverrideRecord owner = cache.get(copy.logoOwnerKey);
+            String requestedYear = DoubanScoreRepository.extractYear(year);
+            if (owner == null
+                    || requestedYear.isEmpty()
+                    || !requestedYear.equals(DoubanScoreRepository.extractYear(owner.year))
+                    || !owner.logoUrl.equals(copy.logoUrl)) {
+                copy.logoUrl = "";
+            }
+            return copy;
+        }
+    }
+
+    static String previousScreenedLogo(
+            Context context, String siteKey, String videoId, String title, String year) {
+        String pk = primaryKey(siteKey, videoId);
+        if (context == null || pk.isEmpty()) return "";
+        synchronized (LOCK) {
+            ensureLoadedLocked(context);
+            OverrideRecord record = cache.get(pk);
+            if (record == null
+                    || record.previousScreenedLogoUrl.isEmpty()
+                    || !matchesLogoBindingLocked(record, title, year)) return "";
+            return record.previousScreenedLogoUrl;
+        }
+    }
+
+    private static boolean matchesLogoBindingLocked(
+            OverrideRecord record, String title, String year) {
+        String requested = titleKey(title);
+        String requestedYear = DoubanScoreRepository.extractYear(year);
+        String boundYear = DoubanScoreRepository.extractYear(record.year);
+        if (requested.isEmpty()
+                || (!requestedYear.isEmpty()
+                        && !boundYear.isEmpty()
+                        && !requestedYear.equals(boundYear))) return false;
+        if (requested.equals(titleKey(record.matchedTitle))) return true;
+        // 0.7.6 wrote a separate raw-title index for aliases and artwork-only bindings.
+        OverrideRecord alias = cache.get(requested);
+        return alias != null
+                && !record.previousScreenedLogoUrl.isEmpty()
+                && record.previousScreenedLogoUrl.equals(alias.previousScreenedLogoUrl)
+                && (alias.matchedTitle.isEmpty() || record.matchedTitle.equals(alias.matchedTitle));
+    }
+
+    // Only the resolver supplies screenedUrl after selecting an image for the work. An
+    // unlabelled pre-0.7.6 URL can graduate only if it is the exact independently selected URL.
+    static void confirmResolvedLogo(
+            Context context,
+            String siteKey,
+            String videoId,
+            String title,
+            String year,
+            String screenedUrl) {
+        String pk = primaryKey(siteKey, videoId);
+        if (context == null || pk.isEmpty() || screenedUrl == null || screenedUrl.isEmpty()) return;
+        synchronized (LOCK) {
+            ensureLoadedLocked(context);
+            OverrideRecord record = cache.get(pk);
+            if (record == null || !record.logoUrl.isEmpty()) return;
+            boolean legacyMatch = screenedUrl.equals(record.legacyLogoUrl);
+            boolean previousMatch =
+                    !record.previousScreenedLogoUrl.isEmpty()
+                            && matchesLogoBindingLocked(record, title, year);
+            if (!legacyMatch && !previousMatch) return;
+            record.logoUrl = screenedUrl;
+            record.legacyLogoUrl = "";
+            record.previousScreenedLogoUrl = "";
+            syncTitleArtworkLocked(titleKey(title), record);
+            syncTitleArtworkLocked(titleKey(record.matchedTitle), record);
+            persistLocked(context);
         }
     }
 
@@ -267,6 +377,9 @@ final class SeriesScrapeStore {
         synchronized (LOCK) {
             ensureLoadedLocked(context);
             OverrideRecord prev = cache.get(pk);
+            if (record.loadedBinding != null
+                    && pk.equals(record.loadedBinding.key)
+                    && !sameWork(prev, record.loadedBinding)) return;
             if (prev != null) {
                 prevMatchedTitle = prev.matchedTitle;
                 prevYear = prev.year;
@@ -279,6 +392,23 @@ final class SeriesScrapeStore {
                 if (!prevMtk.isEmpty() && !prevMtk.equals(pk)) cache.remove(prevMtk);
             } else {
                 OverrideRecord copy = record.copy();
+                copy.loadedBinding = null;
+                boolean sameBinding = pk.equals(record.key) && sameWork(prev, copy);
+                if (!sameBinding
+                        && prev != null
+                        && copy.logoUrl.equals(prev.logoUrl)
+                        && pk.equals(record.key)) copy.logoUrl = "";
+                if (sameBinding
+                        && !prev.logoUrl.isEmpty()
+                        && (!copy.previousScreenedLogoUrl.isEmpty()
+                                || copy.legacyLogoUrl.equals(prev.logoUrl))
+                        && copy.logoUrl.isEmpty()) {
+                    copy.logoUrl = prev.logoUrl;
+                }
+                if (!sameBinding || !copy.logoUrl.isEmpty()) {
+                    copy.legacyLogoUrl = "";
+                    copy.previousScreenedLogoUrl = "";
+                }
                 copy.key = pk;
                 copy.updatedAt = System.currentTimeMillis();
                 backdropChanged =
@@ -306,6 +436,15 @@ final class SeriesScrapeStore {
                     record.matchedTitle.isEmpty() ? prevMatchedTitle : record.matchedTitle;
             ImmersivePoster.evictWideArtworkCache(context, title, effectiveYear, effectiveMatched);
         }
+    }
+
+    private static boolean sameWork(OverrideRecord left, OverrideRecord right) {
+        return left != null
+                && right != null
+                && left.subjectId.equals(right.subjectId)
+                && left.metadataSource.equals(right.metadataSource)
+                && left.matchedTitle.equals(right.matchedTitle)
+                && left.year.equals(right.year);
     }
 
     static void saveArtworkOverride(
@@ -422,7 +561,11 @@ final class SeriesScrapeStore {
         OverrideRecord titleRec = existing != null ? existing.copy() : new OverrideRecord();
         titleRec.key = tk;
         if (!src.backdropUrl.isEmpty()) titleRec.backdropUrl = src.backdropUrl;
-        if (!src.logoUrl.isEmpty()) titleRec.logoUrl = src.logoUrl;
+        if (!src.logoUrl.isEmpty() || src.key.equals(titleRec.logoOwnerKey)) {
+            titleRec.logoUrl = src.logoUrl;
+            titleRec.previousScreenedLogoUrl = "";
+            titleRec.logoOwnerKey = src.logoUrl.isEmpty() ? "" : src.key;
+        }
         if (titleRec.matchedTitle.isEmpty() && !src.matchedTitle.isEmpty()) {
             titleRec.matchedTitle = src.matchedTitle;
         }
@@ -439,6 +582,9 @@ final class SeriesScrapeStore {
         if (existing == null) return;
         existing.backdropUrl = "";
         existing.logoUrl = "";
+        existing.previousScreenedLogoUrl = "";
+        existing.logoOwnerKey = "";
+        existing.legacyLogoUrl = "";
         if (existing.isEmpty()) {
             cache.remove(tk);
         } else {

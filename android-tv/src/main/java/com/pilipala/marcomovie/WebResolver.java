@@ -293,7 +293,8 @@ public final class WebResolver {
         if (EMBEDDED_URL_PARAM_PATTERN.matcher(url).find()) return false;
         if (STATIC_ASSET_PATTERN.matcher(url).matches()) return false;
 
-        if (MEDIA_EXT_PATTERN.matcher(url).matches()) return true;
+        if (MEDIA_EXT_PATTERN.matcher(url).matches()
+                || url.split("[?#]", 2)[0].toLowerCase(Locale.ROOT).endsWith(".iso")) return true;
         String lower = url.toLowerCase(Locale.ROOT);
         return lower.contains("/video/tos/")
                 || lower.contains("mime=video")

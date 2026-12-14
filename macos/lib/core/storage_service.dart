@@ -2078,6 +2078,90 @@ class StorageService {
     return loadSavedConfig();
   });
 
+  Future<CmsConfig?> deleteSubscriptions(Iterable<String> ids) =>
+      _editSubscriptions(() async {
+        final targetIds = ids
+            .map((e) => e.trim())
+            .where((e) => e.isNotEmpty)
+            .toSet();
+        if (targetIds.isEmpty) return loadSavedConfig();
+        CmsConfig? latest;
+        for (final id in targetIds) {
+          latest = await _removeSubscription(id);
+        }
+        return latest ?? loadSavedConfig();
+      });
+
+  Future<CmsConfig?> updateSubscriptionEntry(SubscriptionEntry updated) =>
+      _editSubscriptions(() async {
+        final now = DateTime.now().millisecondsSinceEpoch;
+        final current = getSubscriptions();
+        final idx = current.indexWhere((s) => s.id == updated.id);
+        if (idx < 0) return loadSavedConfig();
+        final old = current[idx];
+        final cleanGroup =
+            updated.group.trim().isEmpty ? '默认分组' : updated.group.trim();
+        final normalizedEntry = updated.copyWith(
+          group: cleanGroup,
+          updatedAt: updated.updatedAt > 0 ? updated.updatedAt : now,
+        );
+        final next = List<SubscriptionEntry>.of(current);
+        next[idx] = normalizedEntry;
+
+        final tombs = _readSyncTombstones();
+        var tombsChanged = false;
+        final wasPrivate = old.isEffectivelyPrivate;
+        final nowPrivate = normalizedEntry.isEffectivelyPrivate;
+        final oldPubRaw = _publicRawConfig(old.rawContent, old.url);
+        final oldSyncKey = old.rawContent.isEmpty
+            ? ''
+            : canonicalSubscriptionSyncKey(
+                old.url,
+                oldPubRaw.isNotEmpty ? oldPubRaw : old.rawContent,
+                warehouseUrl: old.warehouseUrl,
+              );
+        final newPubRaw =
+            _publicRawConfig(normalizedEntry.rawContent, normalizedEntry.url);
+        final newSyncKey = normalizedEntry.rawContent.isEmpty
+            ? ''
+            : canonicalSubscriptionSyncKey(
+                normalizedEntry.url,
+                newPubRaw.isNotEmpty ? newPubRaw : normalizedEntry.rawContent,
+                warehouseUrl: normalizedEntry.warehouseUrl,
+              );
+        if (!wasPrivate && oldSyncKey.isNotEmpty && (nowPrivate || oldSyncKey != newSyncKey)) {
+          tombs['sub:$oldSyncKey'] = now;
+          tombsChanged = true;
+        }
+        if (!nowPrivate && newSyncKey.isNotEmpty && tombs.remove('sub:$newSyncKey') != null) {
+          tombsChanged = true;
+        }
+
+        await saveSubscriptions(next);
+        if (tombsChanged) {
+          await _writeSyncTombstones(tombs);
+        }
+        final public = next.where((s) => !s.isEffectivelyPrivate).toList();
+        await _prefs.setString(keyRawConfig, public.isEmpty ? '' : public.first.rawContent);
+        await _prefs.setString(keyOrigin, public.isEmpty ? '' : public.first.url);
+        await _prefs.setString(
+          keyActiveDepotName,
+          public.isEmpty ? '' : public.first.activeDepotName,
+        );
+        if (old.url != normalizedEntry.url ||
+            old.warehouseUrl != normalizedEntry.warehouseUrl ||
+            old.rawContent != normalizedEntry.rawContent) {
+          await clearCachedSiteHomes(subscriptionId: old.id);
+        }
+        _invalidateConfigCache();
+        final reloaded = loadSavedConfig();
+        await _persistSniffAndAdsCache(reloaded);
+        if ((!wasPrivate || !nowPrivate) && webdavSyncSubs) {
+          scheduleAutoWebdavSync(immediate: true, nowMs: now);
+        }
+        return reloaded;
+      });
+
   String siteIdentityOf(CmsSite s) => _siteIdentity(s);
   String _siteIdentity(CmsSite s) => jsonEncode([s.subscriptionId, s.sourceKey, s.sourceApi]);
   Map<String, String> _pickerIdentities(Iterable<CmsSite> sites) {

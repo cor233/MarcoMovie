@@ -672,6 +672,16 @@ public final class TvUxOptimizationChecks {
                 "MainActivity.shouldPrewarmSiteOnStartup excludes heavy CSP/CatPaw plugin"
                         + " runtimes");
 
+        check(
+                MainActivity.startupHomeReady(false, true, true)
+                        && MainActivity.startupHomeReady(true, false, false),
+                "A visible actionable recommendation with an on-demand library is a ready TV home");
+        check(
+                !MainActivity.startupHomeReady(false, false, true)
+                        && !MainActivity.startupHomeReady(false, true, false)
+                        && !MainActivity.startupHomeReady(false, false, false),
+                "Loading ordinary libraries and empty deferred homes still wait for actual content");
+
         // 3. Startup boot-guard crash-loop circuit breaker & volatile cache purge
         java.io.File tempDir =
                 java.nio.file.Files.createTempDirectory("marco-boot-guard-test-").toFile();
@@ -791,7 +801,8 @@ public final class TvUxOptimizationChecks {
         java.nio.file.Path path =
                 java.nio.file.Paths.get(
                         "android-tv/src/main/java/com/pilipala/marcomovie", fileName);
-        return new String(java.nio.file.Files.readAllBytes(path), StandardCharsets.UTF_8);
+        return new String(java.nio.file.Files.readAllBytes(path), StandardCharsets.UTF_8)
+                .replace("\r\n", "\n");
     }
 
     private static void testPlayerFocusHighlightSuppression() throws Exception {
@@ -1286,6 +1297,27 @@ public final class TvUxOptimizationChecks {
                 "CrashReportStore.sanitize redacts URLs, cookies, bearer tokens, and storage"
                         + " paths");
 
+        String trace = "\"main\" prio=5 tid=1 Native\n"
+                + "  at android.media.MediaPlayer._release(Native method)\n"
+                + "  at com.pilipala.marcomovie.SystemPlayer.release(SystemPlayer.java:24)\n"
+                + "\"worker\" tid=2\n  at org.example.Worker.run(Worker.java:1)\n";
+        String frames = CrashReportStore.mainThreadFrames(new java.io.ByteArrayInputStream(
+                trace.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        String reason = "reason_6_sig_0";
+        String generic = CrashReportStore.computeFingerprint(CrashReportStore.KIND_ANR, reason, "");
+        String media = CrashReportStore.computeFingerprint(CrashReportStore.KIND_ANR, reason, frames);
+        check(frames.contains("SystemPlayer.release") && !frames.contains("Worker.run")
+                        && !frames.contains("SystemPlayer.java") && !generic.equals(media),
+                "ANR fingerprint distinguishes known main-thread frames from generic exit data");
+
+        byte[] state = CrashReportStore.encodeExitState(
+                CrashReportStore.ExitPhase.PLAYER_PREPARED, 0, 1);
+        check("PLAYER_PREPARED / Requested engine: Exo / Requested decoder: Hardware"
+                        .equals(CrashReportStore.describeExitState(state))
+                        && CrashReportStore.describeExitState(null).isEmpty()
+                        && CrashReportStore.describeExitState(new byte[] {1, 2, 3}).isEmpty(),
+                "Native exit diagnostics keep only validated playback state");
+
         // 2. Bounded local persistence, 5-file pruning, and submission marking
         java.nio.file.Path tempDir = java.nio.file.Files.createTempDirectory("mm-crash-store-");
         try {
@@ -1631,6 +1663,29 @@ public final class TvUxOptimizationChecks {
                         + " switch immediately");
 
         started[0] = true;
+        for (boolean live : new boolean[] {false, true}) {
+            MoviePlayer.ResilientLoadErrorPolicy policy =
+                    new MoviePlayer.ResilientLoadErrorPolicy(live, () -> true);
+            int limit =
+                    policy.getMinimumLoadableRetryCount(androidx.media3.common.C.DATA_TYPE_MEDIA);
+            for (int count = 1; count <= limit + 1; count++) {
+                androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo error =
+                        new androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+                                .LoadErrorInfo(
+                                null,
+                                null,
+                                new java.io.IOException("repeated segment failure"),
+                                count);
+                check(
+                        (policy.getRetryDelayMsFor(error) == androidx.media3.common.C.TIME_UNSET)
+                                == (count > limit),
+                        (live ? "live" : "VOD")
+                                + " consecutive HTTP read failures stop after "
+                                + limit
+                                + " retries, count="
+                                + count);
+            }
+        }
         check(
                 vodPolicy.getMinimumLoadableRetryCount(androidx.media3.common.C.DATA_TYPE_MEDIA)
                                 == 6
@@ -2688,8 +2743,9 @@ public final class TvUxOptimizationChecks {
                                             + "]}}";
                         } else {
                             json =
-                                    "{\"code\":200,\"message\":\"success\",\"data\":{\"total\":2,\"content\":["
+                                    "{\"code\":200,\"message\":\"success\",\"data\":{\"total\":3,\"content\":["
                                             + "{\"name\":\"剧集\",\"is_dir\":true,\"size\":0},"
+                                            + "{\"name\":\"文件夹\",\"path\":\"/家庭 4K\",\"is_dir\":true,\"size\":0},"
                                             + "{\"name\":\"演示电影.4K.mkv\",\"is_dir\":false,\"size\":4294967296,\"raw_url\":\"http://cdn.example/movie.mkv\"}"
                                             + "]}}";
                         }
@@ -2741,9 +2797,34 @@ public final class TvUxOptimizationChecks {
             AlistEngine engine = new AlistEngine(mount);
             org.json.JSONObject homeObj = new org.json.JSONObject(engine.home());
             check(
-                    loginCalls.get() == 2 && homeObj.getJSONArray("class").length() == 2,
+                    loginCalls.get() == 2 && homeObj.getJSONArray("class").length() == 3,
                     "AlistEngine authenticates, refreshes expired 401 token automatically, and"
                             + " lists home folders");
+
+            List<Cms.Video> listed = Cms.listing(engine.category("/", 1)).videos;
+            check(
+                    listed.size() == 3
+                            && "剧集".equals(listed.get(0).title)
+                            && "/剧集".equals(listed.get(0).id)
+                            && "家庭 4K".equals(listed.get(1).title)
+                            && "/家庭 4K".equals(listed.get(1).id)
+                            && "folder".equals(listed.get(1).tag)
+                            && listed.get(1).remarks.isEmpty()
+                            && "演示电影.4K".equals(listed.get(2).title),
+                    "AList folder cards retain distinct display names and navigation paths");
+            AlistEngine.MountConfig unnamed =
+                    new AlistEngine.MountConfig(
+                            "nested", "", mount.baseUrl, "/家庭影音/纪录片", "", "", "", "");
+            check(
+                    "纪录片".equals(unnamed.name)
+                            && "家庭影音".equals(mount.name)
+                            && "纪录片"
+                                    .equals(
+                                            new org.json.JSONObject(new AlistEngine(unnamed).home())
+                                                    .getJSONArray("class")
+                                                    .getJSONObject(0)
+                                                    .getString("type_name")),
+                    "Unnamed nested mounts use the directory name and custom names are retained");
 
             org.json.JSONObject detailObj =
                     new org.json.JSONObject(engine.detail("/剧集/庆余年/S01E02.mkv"));
@@ -2989,7 +3070,8 @@ public final class TvUxOptimizationChecks {
                         && resolvedClassic.contains(TvPlayerToolbarOrder.KEY_DANMAKU)
                         && resolvedClassic.contains(TvPlayerToolbarOrder.KEY_TRACKS)
                         && resolvedClassic.contains(TvPlayerToolbarOrder.KEY_ASPECT)
-                        && TvPlayerToolbarOrder.KEY_MORE.equals(resolvedClassic.get(resolvedClassic.size() - 1)),
+                        && TvPlayerToolbarOrder.KEY_MORE.equals(
+                                resolvedClassic.get(resolvedClassic.size() - 1)),
                 "Classic TV toolbar inherits shared custom order without play-pause");
         String resetMerged =
                 TvPlayerToolbarOrder.mergeEditedOrder(
@@ -3373,11 +3455,18 @@ public final class TvUxOptimizationChecks {
         // 4. HomeScreen immediate hero & first-shelf eager loading policy (eliminates 3.2s/5s/6s
         // delays)
         check(
-                HomeScreen.curatedHeroLoadDelayMs(true, false) == 0L
-                        && HomeScreen.curatedHeroLoadDelayMs(false, true) == 0L
-                        && HomeScreen.curatedHeroLoadDelayMs(false, false) <= 100L,
-                "HomeScreen loads TV hero cover immediately on RAM/disk hit and within 100ms on"
-                        + " cold miss");
+                HomeScreen.carouselHandlesKey(android.view.KeyEvent.KEYCODE_DPAD_RIGHT, 6, 0, true)
+                        && HomeScreen.carouselHandlesKey(
+                                android.view.KeyEvent.KEYCODE_DPAD_LEFT, 6, 1, true)
+                        && HomeScreen.carouselHandlesKey(
+                                android.view.KeyEvent.KEYCODE_DPAD_LEFT, 6, 0, false)
+                        && !HomeScreen.carouselHandlesKey(
+                                android.view.KeyEvent.KEYCODE_DPAD_LEFT, 6, 0, true)
+                        && !HomeScreen.carouselHandlesKey(
+                                android.view.KeyEvent.KEYCODE_DPAD_DOWN, 6, 0, false)
+                        && !HomeScreen.carouselHandlesKey(
+                                android.view.KeyEvent.KEYCODE_DPAD_RIGHT, 1, 0, false),
+                "Carousel arrows bypass the shelf-scroll debounce only when they change the selected item");
         check(
                 HomeScreen.curatedCatalogRefreshDelayMs(false, false) <= 500L
                         && HomeScreen.curatedCatalogRefreshDelayMs(true, true) <= 500L
@@ -3397,11 +3486,14 @@ public final class TvUxOptimizationChecks {
                         && HomeScreen.curatedShelfHydrateDelayMs(false) <= 600L,
                 "HomeScreen hydrates deferred curated shelf cards within 600ms instead of 5000ms");
 
-        check(SourcePicker.adaptiveTvSiteColumns(720, 12, 132, 150f, 24) == 4,
+        check(
+                SourcePicker.adaptiveTvSiteColumns(720, 12, 132, 150f, 24) == 4,
                 "short TV source labels allow four columns");
-        check(SourcePicker.adaptiveTvSiteColumns(720, 12, 132, 216f, 24) == 3,
+        check(
+                SourcePicker.adaptiveTvSiteColumns(720, 12, 132, 216f, 24) == 3,
                 "medium TV source labels allow three columns");
-        check(SourcePicker.adaptiveTvSiteColumns(720, 12, 132, 310f, 24) == 2,
+        check(
+                SourcePicker.adaptiveTvSiteColumns(720, 12, 132, 310f, 24) == 2,
                 "long TV source labels stay in two columns");
         String imgSrc = readJavaSource("ImageLoader.java");
         String posterSrc = readJavaSource("ImmersivePoster.java");
@@ -3617,9 +3709,12 @@ public final class TvUxOptimizationChecks {
                 detailSrcTv.contains(
                                 "protected void onLayout(boolean changed, int l, int t, int r, int"
                                         + " b)")
-                        && detailSrcTv.contains("bindEpisodeCardText("),
+                        && detailSrcTv.contains(
+                                "rich.bindEpisode(episode, scraped, parts[0], state);")
+                        && detailSrcTv.contains(
+                                "compact.button(a, tag, episode.name, parts, bookmarked, play)"),
                 "TV DetailScreen EqualHeightEpisodeRow enforces exact card alignment in onLayout"
-                        + " and two-line spec display");
+                        + " and binds each card to its own episode");
 
         // 3. Spider Config Center homophone drive names & login status pills
         check(

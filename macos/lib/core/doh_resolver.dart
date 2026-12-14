@@ -35,9 +35,16 @@ class CmsDohResolver {
   })  : systemLookup = systemLookup ?? InternetAddress.lookup,
         now = now ?? DateTime.now;
 
+  Future<List<InternetAddress>> resolveViaDohOnly(
+    String host, {
+    Future<void>? cancellation,
+  }) =>
+      resolve(host, cancellation: cancellation, skipSystemDns: true);
+
   Future<List<InternetAddress>> resolve(
     String host, {
     Future<void>? cancellation,
+    bool skipSystemDns = false,
   }) async {
     var cancelled = false;
     final interrupted = Completer<List<InternetAddress>>();
@@ -58,14 +65,16 @@ class CmsDohResolver {
           : host;
       final literal = InternetAddress.tryParse(cleanHost);
       if (literal != null) return [literal];
-      try {
-        final addresses = await systemLookup(host).timeout(lookupTimeout);
-        check();
-        if (addresses.isNotEmpty) return addresses;
-      } on SocketException {
-        check();
-      } on TimeoutException {
-        check();
+      if (!skipSystemDns) {
+        try {
+          final addresses = await systemLookup(host).timeout(lookupTimeout);
+          check();
+          if (addresses.isNotEmpty) return addresses;
+        } on SocketException {
+          check();
+        } on TimeoutException {
+          check();
+        }
       }
       // Private/LAN names must not leak to public resolvers.
       final name = host.toLowerCase().replaceFirst(RegExp(r'\.$'), '');
@@ -246,11 +255,26 @@ class CmsDohResolver {
     }
   }
 
+  Future<ConnectionTask<Socket>> connectViaDohOnly(
+    Uri uri,
+    String? proxyHost,
+    int? proxyPort,
+  ) =>
+      _connectInternal(uri, proxyHost, proxyPort, skipSystemDns: true);
+
   Future<ConnectionTask<Socket>> connect(
     Uri uri,
     String? proxyHost,
     int? proxyPort,
-  ) async {
+  ) =>
+      _connectInternal(uri, proxyHost, proxyPort, skipSystemDns: false);
+
+  Future<ConnectionTask<Socket>> _connectInternal(
+    Uri uri,
+    String? proxyHost,
+    int? proxyPort, {
+    required bool skipSystemDns,
+  }) async {
     // Respect configured proxies; they own target-host resolution and CONNECT tunneling.
     if (proxyHost != null) {
       return Socket.startConnect(proxyHost, proxyPort ?? uri.port);
@@ -267,7 +291,11 @@ class CmsDohResolver {
 
     final port = uri.hasPort ? uri.port : (uri.isScheme('https') ? 443 : 80);
     Future<Socket> open() async {
-      final addresses = await resolve(uri.host, cancellation: abort.future);
+      final addresses = await resolve(
+        uri.host,
+        cancellation: abort.future,
+        skipSystemDns: skipSystemDns,
+      );
       for (final address in addresses) {
         check();
         try {

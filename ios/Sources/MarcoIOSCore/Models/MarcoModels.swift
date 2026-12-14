@@ -1012,6 +1012,25 @@ public struct CmsSite: Codable, Hashable, Identifiable, Sendable {
         return prefixes.contains { lower.hasPrefix($0) }
     }
 
+    /// True when `site` is either a configured native external media library (`emby://account/...`,
+    /// `alist://account/...`, `webdavlib://account/...`, etc.) OR a TVBox CSP external media library
+    /// marker (`csp_Emby`, `csp_EmbyGuard`, `csp_AList`, `csp_AListGuard`, `csp_WebDAV`, `csp_WebDAVGuard`).
+    public var isExternalLibrarySite: Bool {
+        if isExternalMediaLibrary { return true }
+        let candidates = Self.cspVariantCandidates(api)
+        return candidates.contains { cand in
+            cand == "csp_emby"
+                || cand == "csp_alist"
+                || cand == "csp_webdav"
+                || cand == "csp_embyguard"
+                || cand == "csp_alistguard"
+                || cand == "csp_webdavguard"
+                || cand.hasPrefix("csp_emby")
+                || cand.hasPrefix("csp_alist")
+                || cand.hasPrefix("csp_webdav")
+        }
+    }
+
     private var cleanApiPath: String {
         let trimmed = api.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let noFragment = trimmed.components(separatedBy: "#").first ?? trimmed
@@ -1139,6 +1158,7 @@ public struct CmsSite: Codable, Hashable, Identifiable, Sendable {
         !pluginReference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (type == 3 || isScriptOrJarApi)
             && !isPureP2PMagnetApi
+            && !isExternalLibrarySite
     }
 
     public var isCspBridgeBuiltin: Bool {
@@ -1206,12 +1226,22 @@ public struct CmsSite: Codable, Hashable, Identifiable, Sendable {
         "csp_tingshu275": "tingshu275-v1",
         "csp_yuetingguard": "yueting-v1",
         "csp_yueting": "yueting-v1",
+        "csp_yitingguard": "yueting-v1",
+        "csp_yiting": "yueting-v1",
+        "csp_wexyitingguard": "yueting-v1",
+        "csp_wexyiting": "yueting-v1",
         "csp_seedhubguard": "seedhub-v1",
         "csp_seedhub": "seedhub-v1",
         "csp_s_zpsguard": "szps-v1",
         "csp_s_zps": "szps-v1",
         "csp_ypansoguard": "ypanso-v1",
         "csp_ypanso": "ypanso-v1",
+        "csp_aipan1meguard": "ypanso-v1",
+        "csp_aipan1me": "ypanso-v1",
+        "csp_wexaiyueyueguard": "ypanso-v1",
+        "csp_wexaiyueyue": "ypanso-v1",
+        "csp_soaipansooguard": "ypanso-v1",
+        "csp_soaipansoo": "ypanso-v1",
         "csp_bpansoguard": "bpanso-v1",
         "csp_bpanso": "bpanso-v1",
         "csp_kkssguard": "kkss-v1",
@@ -1248,6 +1278,14 @@ public struct CmsSite: Codable, Hashable, Identifiable, Sendable {
         "csp_ainewyiys": "wexyiys-v1",
         "csp_wexaihanxiaoquanguard": "wexhanxiaoquan-v1",
         "csp_wexaihanxiaoquan": "wexhanxiaoquan-v1",
+        "csp_hanxiaoquanguard": "wexhanxiaoquan-v1",
+        "csp_hanxiaoquan": "wexhanxiaoquan-v1",
+        "csp_hanmiguard": "wexhanxiaoquan-v1",
+        "csp_hanmi": "wexhanxiaoquan-v1",
+        "csp_hxqguard": "wexhanxiaoquan-v1",
+        "csp_hxq": "wexhanxiaoquan-v1",
+        "csp_ainewlibvioguard": "libvio-v1",
+        "csp_ainewlibvio": "libvio-v1",
         "csp_ainewduoduoguard": "wexduoduo-v1",
         "csp_ainewduoduo": "wexduoduo-v1",
         "csp_ainewhubanguard": "wexhuban-v1",
@@ -1732,6 +1770,7 @@ public struct CmsEpisode: Codable, Hashable, Identifiable, Sendable {
             || url.hasPrefix("mmcsp://play?")
             || url.hasPrefix("mmt4://play?")
             || url.hasPrefix("mmgw://play?")
+            || url.hasPrefix("mmpaw://play?")
     }
 
     public var isExternalLibraryUrl: Bool {
@@ -1758,6 +1797,9 @@ public struct CmsEpisode: Codable, Hashable, Identifiable, Sendable {
         }
         let lower = trimmed.lowercased()
         if lower.hasPrefix("mmquark://")
+            || lower.hasPrefix("mmuc://")
+            || lower.hasPrefix("mmali://")
+            || lower.hasPrefix("mmbaidu://")
             || lower.hasPrefix("mmwogg://")
             || lower.hasPrefix("mmcloud://")
             || lower.hasPrefix("mmshare://")
@@ -1880,19 +1922,19 @@ public struct CmsLine: Codable, Hashable, Identifiable, Sendable {
         {
             return "quark"
         }
-        if firstUrl.hasPrefix("mmwogg://uc") || firstUrl.hasPrefix("mmcloud://uc")
+        if firstUrl.hasPrefix("mmuc://") || firstUrl.hasPrefix("mmwogg://uc") || firstUrl.hasPrefix("mmcloud://uc")
             || firstUrl.contains("drive.uc.cn") || firstUrl.contains("fast.uc.cn")
             || lowerName.contains("优汐") || lowerName.contains("uc网盘") || lowerName.contains("uc原画") || lowerName.contains("uc ") || lowerName == "uc"
         {
             return "uc"
         }
-        if firstUrl.hasPrefix("mmwogg://baidu") || firstUrl.hasPrefix("mmcloud://baidu")
+        if firstUrl.hasPrefix("mmbaidu://") || firstUrl.hasPrefix("mmwogg://baidu") || firstUrl.hasPrefix("mmcloud://baidu")
             || firstUrl.contains("pan.baidu.com")
             || lowerName.contains("嘟嘟") || lowerName.contains("百度") || lowerName.contains("baidu")
         {
             return "baidu"
         }
-        if firstUrl.hasPrefix("mmwogg://ali") || firstUrl.hasPrefix("mmcloud://ali")
+        if firstUrl.hasPrefix("mmali://") || firstUrl.hasPrefix("mmwogg://ali") || firstUrl.hasPrefix("mmcloud://ali")
             || firstUrl.contains("alipan.com") || firstUrl.contains("aliyundrive.com")
             || lowerName.contains("阿狸") || lowerName.contains("阿里") || lowerName.contains("alipan") || lowerName.contains("aliyundrive")
         {
@@ -2060,6 +2102,39 @@ public struct CmsVideo: Codable, Hashable, Identifiable, Sendable {
         self.sourceWarnings = try c.decodeIfPresent([String].self, forKey: .sourceWarnings) ?? []
         self.backdropUrl = try c.decodeIfPresent(String.self, forKey: .backdropUrl) ?? ""
         self.logoUrl = try c.decodeIfPresent(String.self, forKey: .logoUrl) ?? ""
+    }
+
+    /// Lowercased placeholder labels emitted by some spider/NAS sources for non-directory items
+    /// that must never leak into Home poster card badges or subtitles.
+    public static let nonDirectoryDirtyRemarkTokens: Set<String> = [
+        "folder",
+        "dir",
+        "directory",
+    ]
+
+    /// True when this video entry represents a browsable directory/folder item rather than a playable title.
+    public var isDirectoryItem: Bool {
+        tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "media-folder"
+    }
+
+    /// Strips dirty `"folder"` / `"dir"` / `"directory"` labels from non-directory video remarks or subtitles.
+    public static func sanitizeNonDirectoryLabel(_ raw: String, isDirectory: Bool) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if !isDirectory && nonDirectoryDirtyRemarkTokens.contains(trimmed.lowercased()) {
+            return ""
+        }
+        return trimmed
+    }
+
+    /// Remarks string with non-directory `"folder"` / `"dir"` / `"directory"` dirty values removed.
+    public var sanitizedRemarks: String {
+        Self.sanitizeNonDirectoryLabel(remarks, isDirectory: isDirectoryItem)
+    }
+
+    /// Tag string with non-directory `"folder"` / `"dir"` / `"directory"` dirty values removed.
+    public var sanitizedTag: String {
+        Self.sanitizeNonDirectoryLabel(tag, isDirectory: isDirectoryItem)
     }
 }
 
@@ -4033,7 +4108,8 @@ public enum IosHdrToneMappingMode: String, Codable, CaseIterable, Hashable, Send
     }
 
     public var computePeak: String {
-        self == .clip ? "no" : "yes"
+        // Align with macOS OpenGL / iOS OpenGL ES 3.0 (no compute shaders in ra_gl): always disable hdr-compute-peak.
+        "no"
     }
 
     public static func fromId(_ raw: String?) -> IosHdrToneMappingMode {
@@ -4165,6 +4241,84 @@ public enum DoubleTapZoneAction: String, Codable, CaseIterable, Hashable, Sendab
     }
 }
 
+/// Overlay corner position for the transparent stylized title ClearLogo in CinemaPlayerViewController.
+public enum PlayerClearLogoPosition: String, Codable, CaseIterable, Hashable, Sendable {
+    case topLeft = "top_left"
+    case bottomLeft = "bottom_left"
+    case bottomRight = "bottom_right"
+
+    public static func fromId(_ raw: String?) -> PlayerClearLogoPosition {
+        let lower = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lower {
+        case "bottom_left", "bottomleft", "bl":
+            return .bottomLeft
+        case "bottom_right", "bottomright", "br":
+            return .bottomRight
+        case "top_left", "topleft", "tl":
+            return .topLeft
+        default:
+            return .topLeft
+        }
+    }
+
+    public var labelZh: String {
+        switch self {
+        case .topLeft: return "左上角"
+        case .bottomLeft: return "左下角"
+        case .bottomRight: return "右下角"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .topLeft: return "arrow.up.left.square"
+        case .bottomLeft: return "arrow.down.left.square"
+        case .bottomRight: return "arrow.down.right.square"
+        }
+    }
+}
+
+/// Visibility lifecycle mode for the transparent stylized title ClearLogo in CinemaPlayerViewController.
+public enum PlayerClearLogoVisibilityMode: String, Codable, CaseIterable, Hashable, Sendable {
+    case alwaysVisible = "always"
+    case fadeWithHud = "fade_with_hud"
+    case hidden = "hidden"
+
+    public static func fromId(_ raw: String?) -> PlayerClearLogoVisibilityMode {
+        let lower = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lower {
+        case "always", "always_visible", "alwaysvisible", "on":
+            return .alwaysVisible
+        case "hidden", "off", "none", "disabled":
+            return .hidden
+        case "fade_with_hud", "fadewithhud", "fade", "auto_hide", "autohide":
+            return .fadeWithHud
+        default:
+            return .fadeWithHud
+        }
+    }
+
+    public var labelZh: String {
+        switch self {
+        case .alwaysVisible: return "常显"
+        case .fadeWithHud: return "渐隐"
+        case .hidden: return "不显"
+        }
+    }
+
+    public var shortLabel: String {
+        labelZh
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .alwaysVisible: return "eye.fill"
+        case .fadeWithHud: return "sparkles.rectangle.stack"
+        case .hidden: return "eye.slash"
+        }
+    }
+}
+
 public struct UserProfile: Codable, Hashable, Sendable {
     public static let presetAvatarIds: [String] = [
         "cinema_prism",
@@ -4210,6 +4364,7 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         "audio", "skip_intro_outro", "loudness", "anime4k", "sleep_timer", "pip", "more",
     ]
     public static let defaultHomeSectionOrder: [String] = [
+        "mounted_libraries",
         "watch_history",
         "disc_widescreen_radar",
         "disc_editorial_picks",
@@ -4248,6 +4403,7 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
     public var iosEngineMode: IosPlaybackEngineMode
     public var preferredDecoderTier: IosDecoderTier?
     public var hdrToneMapping: IosHdrToneMappingMode
+    public var experimentalHdr10NativeEdr: Bool
     public var vocalLoudness: VocalLoudnessPreset
     public var anime4kLightweight: Bool
     public var iosMpvLargeBuffer: Bool
@@ -4265,6 +4421,7 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
     public var showHeroBanner: Bool
     public var showContinueWatching: Bool
     public var showCuratedDiscovery: Bool
+    public var showMountedLibraries: Bool
     public var homeSectionOrder: [String]
     public var homeSectionHidden: [String]
     public var iosPlayerToolbarItems: [String]
@@ -4278,6 +4435,25 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
     public var tmdbApiMirror: String
     public var tmdbImageMirror: String
     public var duoPosturePreviewMode: String
+    public var playerClearLogoPosition: PlayerClearLogoPosition
+    public var playerClearLogoVisibilityMode: PlayerClearLogoVisibilityMode
+    public var playerClearLogoScale: Double
+    public var playerClearLogoOffsetX: Double
+    public var playerClearLogoOffsetY: Double
+
+    public static let playerClearLogoMinScale: Double = 0.5
+    public static let playerClearLogoMaxScale: Double = 1.8
+    public static let playerClearLogoMaxOffsetPt: Double = 140.0
+
+    public static func clampPlayerClearLogoScale(_ raw: Double) -> Double {
+        guard raw.isFinite else { return 1.0 }
+        return min(max(raw, playerClearLogoMinScale), playerClearLogoMaxScale)
+    }
+
+    public static func clampPlayerClearLogoOffset(_ raw: Double) -> Double {
+        guard raw.isFinite else { return 0.0 }
+        return min(max(raw, -playerClearLogoMaxOffsetPt), playerClearLogoMaxOffsetPt)
+    }
 
     public static let supportedDuoPosturePreviewModes: [String] = [
         "auto",
@@ -4314,15 +4490,17 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case skipIntroSec, skipOutroSec, playSpeed, autoNext, episodesDescending, repeatMode
         case selectedSiteKey, preferredSiteKey, preferredLine, netdiskQuality, preferredQuality, playerKernel
-        case iosEngineMode, preferredDecoderTier, hdrToneMapping, vocalLoudness, anime4kLightweight, iosMpvLargeBuffer
+        case iosEngineMode, preferredDecoderTier, hdrToneMapping, experimentalHdr10NativeEdr, vocalLoudness, anime4kLightweight, iosMpvLargeBuffer
         case appThemeMode, ambientGlowEnabled, ambientTheme, ambientIntensity, ambientPosterSync
         case hlsAdStripEnabled, diskCacheMaxMb, defaultAspectMode, playerAlwaysShowClock
         case gridDensity, cardSubtitleMode
-        case showHeroBanner, showContinueWatching, showCuratedDiscovery
+        case showHeroBanner, showContinueWatching, showCuratedDiscovery, showMountedLibraries
         case homeSectionOrder, homeSectionHidden, iosPlayerToolbarItems
         case netdiskDriveOrder, prioritizeLoggedInDrives, liveAutoCategorize, liveHideUnreachable
         case doubleTapLeftAction, doubleTapCenterAction, doubleTapRightAction
         case tmdbApiMirror, tmdbImageMirror, duoPosturePreviewMode
+        case playerClearLogoPosition, playerClearLogoVisibilityMode
+        case playerClearLogoScale, playerClearLogoOffsetX, playerClearLogoOffsetY
     }
 
     public static func normalizeNetdiskQuality(_ raw: String) -> String {
@@ -4357,6 +4535,71 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         return out
     }
 
+    /// Returns the effective ordered section IDs for rendering on Home without mutating `homeSectionOrder`.
+    /// Preserves user ordering and inserts `"mounted_libraries"` at its default slot (before `"watch_history"`
+    /// or index 0) when upgrading from a legacy saved order that omitted it.
+    public func effectiveHomeSectionOrder() -> [String] {
+        let base = homeSectionOrder.isEmpty ? Self.defaultHomeSectionOrder : homeSectionOrder
+        var result: [String] = []
+        var seen = Set<String>()
+        for id in base where seen.insert(id).inserted {
+            result.append(id)
+        }
+        if !seen.contains("mounted_libraries") {
+            if let watchIdx = result.firstIndex(of: "watch_history") {
+                result.insert("mounted_libraries", at: watchIdx)
+            } else {
+                result.insert("mounted_libraries", at: 0)
+            }
+            seen.insert("mounted_libraries")
+        }
+        return result
+    }
+
+    /// Returns a normalized full list of all known Home section IDs for the reorder editor UI,
+    /// placing missing `"mounted_libraries"` before `"watch_history"` (or index 0) and appending
+    /// any other missing default section IDs at the end.
+    public func normalizedHomeSectionOrderForEditor() -> [String] {
+        let defaults = Self.defaultHomeSectionOrder
+        let defaultSet = Set(defaults)
+        var merged: [String] = []
+        var seen = Set<String>()
+        for id in homeSectionOrder where defaultSet.contains(id) && seen.insert(id).inserted {
+            merged.append(id)
+        }
+        if !seen.contains("mounted_libraries") {
+            if let watchIdx = merged.firstIndex(of: "watch_history") {
+                merged.insert("mounted_libraries", at: watchIdx)
+            } else {
+                merged.insert("mounted_libraries", at: 0)
+            }
+            seen.insert("mounted_libraries")
+        }
+        for id in defaults where seen.insert(id).inserted {
+            merged.append(id)
+        }
+        return merged
+    }
+
+    /// Unified Home visibility check for `"mounted_libraries"`, honoring both `showMountedLibraries`
+    /// and `homeSectionHidden`.
+    public var isMountedLibrariesVisibleOnHome: Bool {
+        showMountedLibraries && !homeSectionHidden.contains("mounted_libraries")
+    }
+
+    /// Symmetrically updates both `showMountedLibraries` and `homeSectionHidden` so the Settings switch,
+    /// Home section header menu, and `HomeSectionsOrderViewController` remain strictly synchronized.
+    public mutating func setMountedLibrariesVisibleOnHome(_ visible: Bool) {
+        showMountedLibraries = visible
+        var hidden = Set(homeSectionHidden)
+        if visible {
+            hidden.remove("mounted_libraries")
+        } else {
+            hidden.insert("mounted_libraries")
+        }
+        homeSectionHidden = hidden.sorted()
+    }
+
     public init(
         skipIntroSec: Int = 0,
         skipOutroSec: Int = 0,
@@ -4371,9 +4614,10 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         playerKernel: String = "range_proxy",
         iosEngineMode: IosPlaybackEngineMode = .avplayer,
         hdrToneMapping: IosHdrToneMappingMode = .auto,
+        experimentalHdr10NativeEdr: Bool = false,
         vocalLoudness: VocalLoudnessPreset = .off,
         anime4kLightweight: Bool = false,
-        appThemeMode: AppThemeMode = .system,
+        appThemeMode: AppThemeMode = .dark,
         ambientGlowEnabled: Bool = true,
         ambientTheme: String = "aurora",
         ambientIntensity: String = "standard",
@@ -4381,10 +4625,11 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         hlsAdStripEnabled: Bool = true,
         diskCacheMaxMb: Int = 512,
         defaultAspectMode: String = "contain",
-        playerAlwaysShowClock: Bool = false,
+        playerAlwaysShowClock: Bool = true,
         showHeroBanner: Bool = true,
         showContinueWatching: Bool = true,
         showCuratedDiscovery: Bool = true,
+        showMountedLibraries: Bool = true,
         homeSectionOrder: [String] = PlaybackPreferences.defaultHomeSectionOrder,
         homeSectionHidden: [String] = [],
         iosPlayerToolbarItems: [String] = PlaybackPreferences.defaultToolbarItems,
@@ -4402,7 +4647,12 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         doubleTapRightAction: DoubleTapZoneAction = .seekForward10,
         tmdbApiMirror: String = "",
         tmdbImageMirror: String = "",
-        duoPosturePreviewMode: String = "auto"
+        duoPosturePreviewMode: String = "auto",
+        playerClearLogoPosition: PlayerClearLogoPosition = .topLeft,
+        playerClearLogoVisibilityMode: PlayerClearLogoVisibilityMode = .fadeWithHud,
+        playerClearLogoScale: Double = 1.0,
+        playerClearLogoOffsetX: Double = 0.0,
+        playerClearLogoOffsetY: Double = 0.0
     ) {
         self.skipIntroSec = min(max(skipIntroSec, 0), 600)
         self.skipOutroSec = min(max(skipOutroSec, 0), 600)
@@ -4430,6 +4680,7 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         self.iosEngineMode = iosEngineMode
         self.preferredDecoderTier = preferredDecoderTier
         self.hdrToneMapping = hdrToneMapping
+        self.experimentalHdr10NativeEdr = experimentalHdr10NativeEdr
         self.vocalLoudness = vocalLoudness
         self.anime4kLightweight = anime4kLightweight
         self.iosMpvLargeBuffer = iosMpvLargeBuffer
@@ -4449,6 +4700,7 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         self.showHeroBanner = showHeroBanner
         self.showContinueWatching = showContinueWatching
         self.showCuratedDiscovery = showCuratedDiscovery
+        self.showMountedLibraries = showMountedLibraries
         self.homeSectionOrder = homeSectionOrder.isEmpty ? Self.defaultHomeSectionOrder : homeSectionOrder
         self.homeSectionHidden = homeSectionHidden
         self.iosPlayerToolbarItems = Self.normalizeToolbarItems(iosPlayerToolbarItems)
@@ -4462,6 +4714,11 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         self.tmdbApiMirror = tmdbApiMirror.trimmingCharacters(in: .whitespacesAndNewlines)
         self.tmdbImageMirror = tmdbImageMirror.trimmingCharacters(in: .whitespacesAndNewlines)
         self.duoPosturePreviewMode = Self.normalizeDuoPosturePreviewMode(duoPosturePreviewMode)
+        self.playerClearLogoPosition = playerClearLogoPosition
+        self.playerClearLogoVisibilityMode = playerClearLogoVisibilityMode
+        self.playerClearLogoScale = Self.clampPlayerClearLogoScale(playerClearLogoScale)
+        self.playerClearLogoOffsetX = Self.clampPlayerClearLogoOffset(playerClearLogoOffsetX)
+        self.playerClearLogoOffsetY = Self.clampPlayerClearLogoOffset(playerClearLogoOffsetY)
     }
 
     public init(from decoder: Decoder) throws {
@@ -4476,6 +4733,13 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         let decodedTmdbApiMirror = try c.decodeIfPresent(String.self, forKey: .tmdbApiMirror) ?? ""
         let decodedTmdbImageMirror = try c.decodeIfPresent(String.self, forKey: .tmdbImageMirror) ?? ""
         let decodedDuoPosturePreviewMode = try c.decodeIfPresent(String.self, forKey: .duoPosturePreviewMode) ?? "auto"
+        let decodedClearLogoPosRaw = try? c.decodeIfPresent(String.self, forKey: .playerClearLogoPosition)
+        let decodedClearLogoPos = PlayerClearLogoPosition.fromId(decodedClearLogoPosRaw)
+        let decodedClearLogoVisRaw = try? c.decodeIfPresent(String.self, forKey: .playerClearLogoVisibilityMode)
+        let decodedClearLogoVis = PlayerClearLogoVisibilityMode.fromId(decodedClearLogoVisRaw)
+        let decodedClearLogoScale = (try? c.decodeIfPresent(Double.self, forKey: .playerClearLogoScale)) ?? 1.0
+        let decodedClearLogoOffsetX = (try? c.decodeIfPresent(Double.self, forKey: .playerClearLogoOffsetX)) ?? 0.0
+        let decodedClearLogoOffsetY = (try? c.decodeIfPresent(Double.self, forKey: .playerClearLogoOffsetY)) ?? 0.0
         self.init(
             skipIntroSec: try c.decodeIfPresent(Int.self, forKey: .skipIntroSec) ?? 0,
             skipOutroSec: try c.decodeIfPresent(Int.self, forKey: .skipOutroSec) ?? 0,
@@ -4490,9 +4754,10 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
             playerKernel: try c.decodeIfPresent(String.self, forKey: .playerKernel) ?? "range_proxy",
             iosEngineMode: (try? c.decode(IosPlaybackEngineMode.self, forKey: .iosEngineMode)) ?? .avplayer,
             hdrToneMapping: (try? c.decode(IosHdrToneMappingMode.self, forKey: .hdrToneMapping)) ?? .auto,
+            experimentalHdr10NativeEdr: try c.decodeIfPresent(Bool.self, forKey: .experimentalHdr10NativeEdr) ?? false,
             vocalLoudness: (try? c.decode(VocalLoudnessPreset.self, forKey: .vocalLoudness)) ?? .off,
             anime4kLightweight: try c.decodeIfPresent(Bool.self, forKey: .anime4kLightweight) ?? false,
-            appThemeMode: (try? c.decode(AppThemeMode.self, forKey: .appThemeMode)) ?? .system,
+            appThemeMode: (try? c.decode(AppThemeMode.self, forKey: .appThemeMode)) ?? .dark,
             ambientGlowEnabled: try c.decodeIfPresent(Bool.self, forKey: .ambientGlowEnabled) ?? true,
             ambientTheme: try c.decodeIfPresent(String.self, forKey: .ambientTheme) ?? "aurora",
             ambientIntensity: try c.decodeIfPresent(String.self, forKey: .ambientIntensity) ?? "standard",
@@ -4500,10 +4765,11 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
             hlsAdStripEnabled: try c.decodeIfPresent(Bool.self, forKey: .hlsAdStripEnabled) ?? true,
             diskCacheMaxMb: try c.decodeIfPresent(Int.self, forKey: .diskCacheMaxMb) ?? 512,
             defaultAspectMode: try c.decodeIfPresent(String.self, forKey: .defaultAspectMode) ?? "contain",
-            playerAlwaysShowClock: try c.decodeIfPresent(Bool.self, forKey: .playerAlwaysShowClock) ?? false,
+            playerAlwaysShowClock: try c.decodeIfPresent(Bool.self, forKey: .playerAlwaysShowClock) ?? true,
             showHeroBanner: try c.decodeIfPresent(Bool.self, forKey: .showHeroBanner) ?? true,
             showContinueWatching: try c.decodeIfPresent(Bool.self, forKey: .showContinueWatching) ?? true,
             showCuratedDiscovery: try c.decodeIfPresent(Bool.self, forKey: .showCuratedDiscovery) ?? true,
+            showMountedLibraries: try c.decodeIfPresent(Bool.self, forKey: .showMountedLibraries) ?? true,
             homeSectionOrder: try c.decodeIfPresent([String].self, forKey: .homeSectionOrder) ?? Self.defaultHomeSectionOrder,
             homeSectionHidden: try c.decodeIfPresent([String].self, forKey: .homeSectionHidden) ?? [],
             iosPlayerToolbarItems: try c.decodeIfPresent([String].self, forKey: .iosPlayerToolbarItems) ?? Self.defaultToolbarItems,
@@ -4521,7 +4787,12 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
             doubleTapRightAction: decodedRight,
             tmdbApiMirror: decodedTmdbApiMirror,
             tmdbImageMirror: decodedTmdbImageMirror,
-            duoPosturePreviewMode: decodedDuoPosturePreviewMode
+            duoPosturePreviewMode: decodedDuoPosturePreviewMode,
+            playerClearLogoPosition: decodedClearLogoPos,
+            playerClearLogoVisibilityMode: decodedClearLogoVis,
+            playerClearLogoScale: decodedClearLogoScale,
+            playerClearLogoOffsetX: decodedClearLogoOffsetX,
+            playerClearLogoOffsetY: decodedClearLogoOffsetY
         )
     }
 }
@@ -5463,16 +5734,66 @@ public struct DanmuSourceSyncDocument: Codable, Hashable, Sendable {
 
 // MARK: - AI Assistant
 
+/// Coarse authentication category for an AI provider instance (clean-room model).
+public enum AiProviderAuthKind: String, Codable, CaseIterable, Hashable, Sendable {
+    case apiKey = "api_key"
+    case oauth = "oauth"
+    case localNoAuth = "local_no_auth"
+}
+
 public enum AiAuthMode: String, Codable, CaseIterable, Hashable, Sendable {
     case apiKey = "api_key"
+    case oauth = "oauth"
     case codexOAuth = "codex_oauth"
     case openRouterOAuth = "openrouter_oauth"
     case githubCopilotDeviceFlow = "github_copilot_device"
+    case kimiOAuth = "kimi_oauth"
+    case claudeOAuth = "claude_oauth"
+    case geminiOAuth = "gemini_oauth"
     case localNoAuth = "local_no_auth"
 
     public static func fromId(_ raw: String?) -> AiAuthMode {
         let norm = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return AiAuthMode(rawValue: norm) ?? .apiKey
+    }
+
+    public var authKind: AiProviderAuthKind {
+        switch self {
+        case .apiKey:
+            return .apiKey
+        case .localNoAuth:
+            return .localNoAuth
+        case .oauth, .codexOAuth, .openRouterOAuth, .githubCopilotDeviceFlow, .kimiOAuth, .claudeOAuth, .geminiOAuth:
+            return .oauth
+        }
+    }
+
+    public var isOAuthMode: Bool {
+        authKind == .oauth
+    }
+
+    /// Subscription login modes that require an explicit user Terms-of-Service risk confirmation before login.
+    public var requiresTermsRiskConfirmation: Bool {
+        switch self {
+        case .kimiOAuth, .codexOAuth, .claudeOAuth, .geminiOAuth:
+            return true
+        case .apiKey, .oauth, .openRouterOAuth, .githubCopilotDeviceFlow, .localNoAuth:
+            return false
+        }
+    }
+
+    public var displayLabelZh: String {
+        switch self {
+        case .apiKey: return "API Key (BYOK)"
+        case .oauth: return "OAuth 订阅登录"
+        case .openRouterOAuth: return "OpenRouter PKCE 授权"
+        case .githubCopilotDeviceFlow: return "GitHub Copilot 设备码"
+        case .kimiOAuth: return "Kimi 订阅登录"
+        case .codexOAuth: return "ChatGPT / Codex 订阅登录"
+        case .claudeOAuth: return "Claude 订阅登录"
+        case .geminiOAuth: return "Gemini 订阅登录"
+        case .localNoAuth: return "本地模型（免密钥）"
+        }
     }
 }
 
@@ -5487,7 +5808,10 @@ public enum AiApiProtocol: String, Codable, CaseIterable, Hashable, Sendable {
     }
 }
 
-public struct AiProviderProfile: Codable, Hashable, Identifiable, Sendable {
+/// Clean-room multi-instance AI provider configuration with backward-compatible Codable schema.
+/// Secrets (API keys and OAuth token bundles) are never stored in JSON; they live strictly in
+/// per-instance Keychain entries keyed by `secretKeychainKey` and `oauthTokenKeychainKey`.
+public struct AiProviderInstance: Codable, Hashable, Identifiable, Sendable {
     public var id: String
     public var name: String
     public var presetId: String
@@ -5497,13 +5821,20 @@ public struct AiProviderProfile: Codable, Hashable, Identifiable, Sendable {
     public var model: String
     public var fastModel: String
     public var accountLabel: String
+    public var appendV1Suffix: Bool
+    public var customUserAgent: String
+    public var oauthProviderId: String
+    public var oauthClientId: String
+    public var oauthTermsAcceptedAtMs: Int64
     public var createdAtMs: Int64
     public var updatedAtMs: Int64
 
     private enum CodingKeys: String, CodingKey {
         case id, name, presetId
         case protocolType = "protocol"
-        case authMode, baseUrl, model, fastModel, accountLabel, createdAtMs, updatedAtMs
+        case authMode, baseUrl, model, fastModel, accountLabel
+        case appendV1Suffix, customUserAgent, oauthProviderId, oauthClientId, oauthTermsAcceptedAtMs
+        case createdAtMs, updatedAtMs
     }
 
     public init(
@@ -5516,6 +5847,11 @@ public struct AiProviderProfile: Codable, Hashable, Identifiable, Sendable {
         model: String = "",
         fastModel: String = "",
         accountLabel: String = "",
+        appendV1Suffix: Bool = true,
+        customUserAgent: String = "",
+        oauthProviderId: String = "",
+        oauthClientId: String = "",
+        oauthTermsAcceptedAtMs: Int64 = 0,
         createdAtMs: Int64 = 0,
         updatedAtMs: Int64 = 0
     ) {
@@ -5528,6 +5864,11 @@ public struct AiProviderProfile: Codable, Hashable, Identifiable, Sendable {
         self.model = model
         self.fastModel = fastModel
         self.accountLabel = accountLabel
+        self.appendV1Suffix = appendV1Suffix
+        self.customUserAgent = customUserAgent
+        self.oauthProviderId = oauthProviderId
+        self.oauthClientId = oauthClientId
+        self.oauthTermsAcceptedAtMs = oauthTermsAcceptedAtMs
         self.createdAtMs = createdAtMs
         self.updatedAtMs = updatedAtMs
     }
@@ -5545,12 +5886,128 @@ public struct AiProviderProfile: Codable, Hashable, Identifiable, Sendable {
         self.model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
         self.fastModel = try c.decodeIfPresent(String.self, forKey: .fastModel) ?? ""
         self.accountLabel = try c.decodeIfPresent(String.self, forKey: .accountLabel) ?? ""
+        self.appendV1Suffix = try c.decodeIfPresent(Bool.self, forKey: .appendV1Suffix) ?? true
+        self.customUserAgent = try c.decodeIfPresent(String.self, forKey: .customUserAgent) ?? ""
+        self.oauthProviderId = try c.decodeIfPresent(String.self, forKey: .oauthProviderId) ?? ""
+        self.oauthClientId = try c.decodeIfPresent(String.self, forKey: .oauthClientId) ?? ""
+        self.oauthTermsAcceptedAtMs = try c.decodeIfPresent(Int64.self, forKey: .oauthTermsAcceptedAtMs) ?? 0
         self.createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? 0
         self.updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
     }
 
     public var secretKeychainKey: String {
         "marco_ai_profile_secret_\(id)"
+    }
+
+    public var oauthTokenKeychainKey: String {
+        "marco_ai_instance_oauth_\(id)"
+    }
+
+    /// Resolves the normalized base URL, honoring `appendV1Suffix` for OpenAI-compatible endpoints
+    /// without duplicating existing `/v1`, `/v1beta`, `/v2`, `/v3`, `/v4`, or `/chat/completions` paths.
+    public func resolvedBaseUrlString(overrideBaseUrl: String? = nil) -> String {
+        let raw = (overrideBaseUrl ?? baseUrl).trimmingCharacters(in: .whitespacesAndNewlines)
+        var trimmed = raw
+        while trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        guard !trimmed.isEmpty else { return "" }
+        guard protocolType == .openaiCompatible && appendV1Suffix else {
+            return trimmed
+        }
+        let lower = trimmed.lowercased()
+        if lower.hasSuffix("/chat/completions")
+            || lower.hasSuffix("/v1")
+            || lower.hasSuffix("/v1beta")
+            || lower.hasSuffix("/v2")
+            || lower.hasSuffix("/v3")
+            || lower.hasSuffix("/v4")
+            || lower.contains("/api/paas/v4")
+            || lower.contains("api.githubcopilot.com")
+        {
+            return trimmed
+        }
+        return "\(trimmed)/v1"
+    }
+}
+
+/// Backward-compatible alias so existing storage, migration, and tests compile seamlessly.
+public typealias AiProviderProfile = AiProviderInstance
+
+/// Per-instance OAuth / subscription token payload stored exclusively inside Keychain.
+public struct AiOAuthTokenBundle: Codable, Equatable, Hashable, Sendable {
+    public var providerId: String
+    public var accessToken: String
+    public var refreshToken: String
+    public var expiresAtEpochSec: Int64
+    public var tokenType: String
+    public var scope: String
+    public var accountLabel: String
+    public var apiBaseUrlOverride: String
+    public var updatedAtEpochSec: Int64
+
+    public init(
+        providerId: String,
+        accessToken: String,
+        refreshToken: String = "",
+        expiresAtEpochSec: Int64 = 0,
+        tokenType: String = "Bearer",
+        scope: String = "",
+        accountLabel: String = "",
+        apiBaseUrlOverride: String = "",
+        updatedAtEpochSec: Int64 = Int64(Date().timeIntervalSince1970)
+    ) {
+        self.providerId = providerId
+        self.accessToken = accessToken
+        self.refreshToken = refreshToken
+        self.expiresAtEpochSec = expiresAtEpochSec
+        self.tokenType = tokenType
+        self.scope = scope
+        self.accountLabel = accountLabel
+        self.apiBaseUrlOverride = apiBaseUrlOverride
+        self.updatedAtEpochSec = updatedAtEpochSec
+    }
+
+    public var hasAccessToken: Bool {
+        !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public var hasRefreshToken: Bool {
+        !refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public func isExpiredOrExpiringSoon(at now: Date = Date(), leewaySeconds: Int64 = 90) -> Bool {
+        guard expiresAtEpochSec > 0 else { return false }
+        let nowSec = Int64(now.timeIntervalSince1970)
+        return nowSec >= (expiresAtEpochSec - leewaySeconds)
+    }
+}
+
+/// Remote model metadata returned by `GET /models` (OpenAI / OpenRouter / Copilot / Anthropic / Gemini / Ollama).
+public struct AiRemoteModelInfo: Codable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let displayName: String
+    public let ownedBy: String
+
+    public init(id: String, displayName: String = "", ownedBy: String = "") {
+        self.id = id
+        self.displayName = displayName.isEmpty ? id : displayName
+        self.ownedBy = ownedBy
+    }
+}
+
+/// Structured result for BYOK / OAuth connectivity testing.
+public struct AiConnectivityTestResult: Equatable, Sendable {
+    public let instanceName: String
+    public let resolvedModel: String
+    public let latencyMs: Int
+    public let replyPreview: String
+
+    public init(instanceName: String, resolvedModel: String, latencyMs: Int, replyPreview: String) {
+        self.instanceName = instanceName
+        self.resolvedModel = resolvedModel
+        self.latencyMs = latencyMs
+        self.replyPreview = replyPreview
     }
 }
 

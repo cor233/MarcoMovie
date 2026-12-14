@@ -7,6 +7,7 @@ import sys
 import textwrap
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from android_compile_support import ensure_all_android_dep_jars, ensure_android_jar
 from java_dependencies import ensure_json_jar
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -22,7 +23,7 @@ def java_tool(name: str) -> str:
     return found
 
 
-ANDROID_JAR = Path(os.environ.get("MARCOMOVIE_ANDROID_JAR", str(ROOT / "tools/android-35/android.jar")))
+ANDROID_JAR = ensure_android_jar()
 BUILD_DIR = ROOT / "android-tv/build/hq-upgrade-check"
 CLASSES_DIR = BUILD_DIR / "classes"
 SHIM_SRC_DIR = BUILD_DIR / "shim-src"
@@ -33,11 +34,7 @@ if BUILD_DIR.exists():
 CLASSES_DIR.mkdir(parents=True, exist_ok=True)
 SHIM_CLASSES_DIR.mkdir(parents=True, exist_ok=True)
 
-DEPS = [
-    ensure_json_jar(),
-    *sorted((ROOT / "android-tv/build/aar").glob("*/classes.jar")),
-    *sorted((ROOT / "tools/java-dependencies").glob("*.jar")),
-]
+DEPS = [ensure_json_jar(), *ensure_all_android_dep_jars(ROOT / "android-tv/build/test-dep-classes")]
 COMPILE_CP = os.pathsep.join(str(p) for p in [ANDROID_JAR, *DEPS] if p.exists())
 MAIN_JAVA_ROOT = ROOT / "android-tv/src/main/java"
 SOURCE_PATHS = [MAIN_JAVA_ROOT, ROOT / "shared/java", ROOT / "android-tv/build/generated"]

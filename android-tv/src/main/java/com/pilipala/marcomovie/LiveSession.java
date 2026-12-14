@@ -14,9 +14,47 @@ final class LiveSession {
     final LiveCatalog.Catalog catalog;
     final List<LiveCatalog.Group> groups = new ArrayList<>();
     final List<LiveCatalog.Channel> channels = new ArrayList<>();
+    List<LiveCatalog.Group> displayGroups = Collections.emptyList();
     volatile LiveEpgService.Guide epgGuide;
+    enum EpgUpdate { SNAPSHOT, COMPLETE, SUPERSEDED }
+
+    interface EpgListener {
+        void receive(LiveEpgService.Guide guide, EpgUpdate update);
+    }
+
+    private final List<EpgListener> epgListeners = new ArrayList<>();
+    boolean epgLoading;
+    boolean epgLoadFailed;
+    LiveEpgService.Request epgRequest;
+    long epgCheckedAt;
     int index = -1;
+    private LiveCatalog.Channel pendingStep;
     String digits = "";
+
+    void addEpgListener(EpgListener listener) {
+        if (listener != null) epgListeners.add(listener);
+    }
+
+    void beginEpgRequest(LiveEpgService.Request request, EpgListener listener) {
+        epgRequest = request;
+        epgLoading = request != null;
+        epgLoadFailed = false;
+        notifyEpgListeners(null, EpgUpdate.SUPERSEDED);
+        addEpgListener(listener);
+    }
+
+    void notifyEpgListeners(LiveEpgService.Guide guide, EpgUpdate update) {
+        List<EpgListener> listeners = new ArrayList<>(epgListeners);
+        if (update != EpgUpdate.SNAPSHOT) epgListeners.clear();
+        for (EpgListener listener : listeners) listener.receive(guide, update);
+    }
+
+    void completeEpgRequest(LiveEpgService.Guide fresh, long checkedAt) {
+        epgLoading = false;
+        epgCheckedAt = checkedAt;
+        epgLoadFailed = fresh == null && (epgGuide == null || epgGuide.isEmpty());
+        notifyEpgListeners(epgGuide, EpgUpdate.COMPLETE);
+    }
 
     LiveSession(LiveCatalog.Source selected, LiveCatalog.Catalog catalog) {
         this(selected, catalog, null, null, null);
@@ -138,6 +176,12 @@ final class LiveSession {
             Set<String> blockedGroups,
             String searchQuery,
             Map<String, List<String>> groupOrders) {
+        return buildDisplayGroups(raw, favorites, blockedGroups, searchQuery, groupOrders, null);
+    }
+
+    static List<LiveCatalog.Group> buildDisplayGroups(
+            LiveCatalog.Catalog raw, Set<String> favorites, Set<String> blockedGroups,
+            String searchQuery, Map<String, List<String>> groupOrders, LiveEpgService.Guide guide) {
         List<LiveCatalog.Group> out = new ArrayList<LiveCatalog.Group>();
         if (raw == null || raw.groups == null || raw.groups.isEmpty()) return out;
         String q = searchQuery == null ? "" : searchQuery.trim().toLowerCase(Locale.ROOT);
@@ -151,13 +195,16 @@ final class LiveSession {
             LiveCatalog.Group searchGroup = new LiveCatalog.Group();
             searchGroup.name = SEARCH_GROUP_NAME;
             Set<String> seen = new LinkedHashSet<String>();
+            long now = System.currentTimeMillis();
             for (LiveCatalog.Group g : raw.groups) {
                 if (g == null || g.channels == null) continue;
                 String gName = g.name == null ? "" : g.name.trim();
                 if (!gName.isEmpty() && blockedSet.contains(gName)) continue;
                 for (LiveCatalog.Channel ch : g.channels) {
                     if (ch == null || ch.name == null) continue;
-                    String epg = ch.options.get("epg");
+                    LiveEpgService.Program programme = guide == null ? null
+                            : guide.currentProgram(ch.id, ch.options.get("tvg-name"), ch.name, now);
+                    String epg = programme == null ? ch.options.get("epg") : programme.title;
                     boolean matchName = ch.name.toLowerCase(Locale.ROOT).contains(q);
                     boolean matchEpg = epg != null && epg.toLowerCase(Locale.ROOT).contains(q);
                     if (matchName || matchEpg) {
@@ -172,7 +219,8 @@ final class LiveSession {
             return out;
         }
 
-        Map<String, LiveCatalog.Channel> favByKey = new LinkedHashMap<String, LiveCatalog.Channel>();
+        Map<String, LiveCatalog.Channel> favByKey =
+                new LinkedHashMap<String, LiveCatalog.Channel>();
         List<LiveCatalog.Group> visible = new ArrayList<LiveCatalog.Group>(raw.groups.size());
 
         for (LiveCatalog.Group g : raw.groups) {
@@ -191,7 +239,8 @@ final class LiveSession {
                     String key = channelFavoriteKey(ch);
                     if (!key.isEmpty() && favSet.contains(key)) {
                         LiveCatalog.Channel prev = favByKey.get(key);
-                        boolean prevEmpty = prev == null || prev.streams == null || prev.streams.isEmpty();
+                        boolean prevEmpty =
+                                prev == null || prev.streams == null || prev.streams.isEmpty();
                         boolean curPlayable = ch.streams != null && !ch.streams.isEmpty();
                         if (prev == null || (prevEmpty && curPlayable)) {
                             favByKey.put(key, ch);
@@ -212,8 +261,7 @@ final class LiveSession {
             }
             if (!favGroup.channels.isEmpty()) {
                 List<LiveCatalog.Channel> orderedFavs =
-                        applyGroupChannelOrder(
-                                favGroup.channels, orders.get(FAVORITES_GROUP_NAME));
+                        applyGroupChannelOrder(favGroup.channels, orders.get(FAVORITES_GROUP_NAME));
                 favGroup.channels.clear();
                 favGroup.channels.addAll(orderedFavs);
                 out.add(favGroup);
@@ -229,11 +277,9 @@ final class LiveSession {
             Map<String, List<String>> groupOrders) {
         groups.clear();
         channels.clear();
-        if (catalog == null || catalog.groups == null) return;
-        List<LiveCatalog.Group> display =
-                buildDisplayGroups(catalog, favorites, blockedGroups, "", groupOrders);
+        displayGroups = buildDisplayGroups(catalog, favorites, blockedGroups, "", groupOrders);
         IdentityHashMap<LiveCatalog.Channel, Boolean> seen = new IdentityHashMap<>();
-        for (LiveCatalog.Group g : display) {
+        for (LiveCatalog.Group g : displayGroups) {
             if (g == null || g.channels == null) continue;
             LiveCatalog.Group playable = new LiveCatalog.Group();
             playable.name = g.name;
@@ -249,6 +295,11 @@ final class LiveSession {
                 groups.add(playable);
             }
         }
+    }
+
+    Set<LiveCatalog.Channel> numbersAssignedInFavorites() {
+        if (groups.isEmpty() || !FAVORITES_GROUP_NAME.equals(groups.get(0).name)) return Collections.emptySet();
+        return new HashSet<>(groups.get(0).channels);
     }
 
     void refresh(
@@ -278,10 +329,31 @@ final class LiveSession {
     }
 
     int step(int direction) {
+        return stepFrom(index, direction);
+    }
+
+    boolean queueStep(int direction) {
+        int pendingIndex = pendingStep == null ? -1 : channels.indexOf(pendingStep);
+        int next = stepFrom(pendingIndex < 0 ? index : pendingIndex, direction);
+        pendingStep = next < 0 ? null : channels.get(next);
+        return pendingStep != null;
+    }
+
+    int takeQueuedStep() {
+        int target = peekQueuedTarget();
+        pendingStep = null;
+        return target;
+    }
+
+    int peekQueuedTarget() {
+        return pendingStep == null ? -1 : channels.indexOf(pendingStep);
+    }
+
+    private int stepFrom(int current, int direction) {
         if (channels.isEmpty()) return -1;
-        if (index < 0) return direction < 0 ? channels.size() - 1 : 0;
+        if (current < 0) return direction < 0 ? channels.size() - 1 : 0;
         int n = channels.size();
-        return ((index + direction) % n + n) % n;
+        return ((current + direction) % n + n) % n;
     }
 
     boolean digit(int digit) {

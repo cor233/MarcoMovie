@@ -30,11 +30,26 @@ xcodebuild \
   build
 ```
 
-### 2. Full Device Builds (Dual Xcode Toolchains)
+### 2. Full Device Builds
 
 Full device builds enable `MARCO_HAS_CPYTHON`, `MARCO_HAS_CATPAW`, and `MARCO_HAS_MPV` with verified staged frameworks:
 
+#### iPhone Duo and iOS 15.0+ (Xcode 27.2 or newer)
+
+Use the staged device runtimes in `ios/Stage/` and select the installed Xcode 27.2 toolchain. The build checks the selected iOS SDK before compiling and the linked SDK in the main executable before packaging. The minimum deployment target is iOS 15.0.
+
+```bash
+export DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer
+python3 ios/build_duo_ipa.py
+```
+
+The package is written to `ios/dist/MarcoMovie-<version>-ios-duo-unsigned.ipa`. Run `python3 ios/build_duo_ipa.py --help` to specify runtime directories or an output path.
+
+The iOS verification and multiplatform workflows use this build to produce the main `MarcoMovie-iOS-iPadOS-IPA` artifact. CI runs the Duo posture and rotation suite on Xcode 27 and runs the full Swift suite on the Xcode 26 and simulator runners, which provide Vision OCR. The independent iOS release verifies the main executable's linked SDK again before publishing.
+
 #### Xcode 26 (`iOS 15.0+` & Native iOS 26 Liquid Glass SDK)
+
+CI uploads this build separately as `MarcoMovie-iOS26-IPA` with the `-ios26-unsigned.ipa` suffix.
 
 ```bash
 python3 ios/prepare_ios.py \
@@ -66,9 +81,9 @@ python3 ios/prepare_ios.py \
 python3 ios/patch_ios_ipa.py \
   ios/DerivedData/Build/Products/Release-iphoneos/MarcoMovieIOS.app \
   --min-ios 15.0 \
-  --expected-version 0.8.0 \
-  --expected-build 107 \
-  --ipa MarcoMovie-0.8.0-ios-unsigned.ipa
+  --expected-version 0.8.12 \
+  --expected-build 119 \
+  --ipa MarcoMovie-0.8.12-ios-unsigned.ipa
 ```
 
 #### Xcode 16 (`iOS 14.0+` Compatibility Build)
@@ -86,9 +101,9 @@ python3 ios/prepare_ios.py \
 python3 ios/patch_ios_ipa.py \
   ios/DerivedData/Build/Products/Release-iphoneos/MarcoMovieIOS.app \
   --min-ios 14.0 \
-  --expected-version 0.8.0 \
-  --expected-build 107 \
-  --ipa MarcoMovie-0.8.0-ios14-unsigned.ipa
+  --expected-version 0.8.12 \
+  --expected-build 119 \
+  --ipa MarcoMovie-0.8.12-ios14-unsigned.ipa
 ```
 
 ## Apple Silicon Mac (M-Series) Installation Compatibility

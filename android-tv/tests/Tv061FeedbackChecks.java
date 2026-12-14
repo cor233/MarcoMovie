@@ -240,9 +240,7 @@ public final class Tv061FeedbackChecks {
             else if ("大源B".equals(s.group)) countB++;
         }
         check(
-                large.config.sites.size() == 3000
-                        && countA == 1500
-                        && countB == 1500,
+                large.config.sites.size() == 3000 && countA == 1500 && countB == 1500,
                 "Merged large subscription retains all 1500 sites from each group");
     }
 

@@ -10,6 +10,28 @@ public enum UpdateVersionRelation: Equatable, Sendable {
     case aheadOfChannel
 }
 
+/// Real-time byte progress emitted while downloading a verified `.ipa` update package.
+public struct UpdateDownloadProgress: Equatable, Sendable {
+    public let bytesWritten: Int64
+    public let totalBytesExpected: Int64
+    public let isVerifyingSha256: Bool
+
+    public init(
+        bytesWritten: Int64,
+        totalBytesExpected: Int64,
+        isVerifyingSha256: Bool = false
+    ) {
+        self.bytesWritten = max(0, bytesWritten)
+        self.totalBytesExpected = totalBytesExpected
+        self.isVerifyingSha256 = isVerifyingSha256
+    }
+
+    public var fractionCompleted: Double? {
+        guard totalBytesExpected > 0 else { return nil }
+        return min(max(Double(bytesWritten) / Double(totalBytesExpected), 0.0), 1.0)
+    }
+}
+
 /// Checks Marco Movie iOS update feeds (mirror-first `marcotv.wlj9919.top/movie/updates/ios.json`
 /// with automatic GitHub Releases fallback), routes iOS 14 (`-ios14-unsigned.ipa`) vs iOS 15+
 /// (`-ios-unsigned.ipa`), verifies optional Ed25519 manifest signatures and mandatory SHA-256 IPA
@@ -17,6 +39,7 @@ public enum UpdateVersionRelation: Equatable, Sendable {
 public final class AppUpdateService: @unchecked Sendable {
     public static let mirrorManifestUrl = "https://marcotv.wlj9919.top/movie/updates/ios.json"
     public static let githubReleasesUrl = "https://api.github.com/repos/Pilipala9919/MarcoMovie/releases?per_page=100"
+    public static let officialDownloadPageUrl = "https://marcotv.wlj9919.top/movie/"
     public static let defaultManifestUrl = mirrorManifestUrl
 
     private let session: URLSession
@@ -232,12 +255,14 @@ public final class AppUpdateService: @unchecked Sendable {
     }
 
     /// Downloads the release IPA directly to disk via `URLSessionDownloadTask` (1800s resource timeout),
-    /// verifies SHA-256 in 256 KiB streaming chunks against `release.sha256` (zero full-IPA RAM spike),
-    /// and atomically exposes the verified IPA under `destinationDirectory`.
+    /// emits live byte progress via optional `onProgress`, verifies SHA-256 in 256 KiB streaming chunks
+    /// against `release.sha256` (zero full-IPA RAM spike), and atomically exposes the verified IPA under
+    /// `destinationDirectory`.
     public func downloadVerifiedIpa(
         release: AppUpdateRelease,
         destinationDirectory: URL,
-        preferIos14: Bool? = nil
+        preferIos14: Bool? = nil,
+        onProgress: (@Sendable (UpdateDownloadProgress) -> Void)? = nil
     ) async throws -> URL {
         guard let url = URL(string: release.downloadUrl), Self.isTrustedAssetUrl(url) else {
             throw MarcoError.invalidFormat("缺少可信的 iOS 更新包下载地址")
@@ -256,6 +281,8 @@ public final class AppUpdateService: @unchecked Sendable {
         if fm.fileExists(atPath: finalUrl.path),
            (try? Self.verifySha256(fileUrl: finalUrl, expectedHex: expectedSha)) == true
         {
+            let fileSize = (try? fm.attributesOfItem(atPath: finalUrl.path)[.size] as? NSNumber)?.int64Value ?? 1
+            onProgress?(UpdateDownloadProgress(bytesWritten: fileSize, totalBytesExpected: fileSize, isVerifyingSha256: false))
             return finalUrl
         }
 
@@ -271,11 +298,17 @@ public final class AppUpdateService: @unchecked Sendable {
         dlCfg.timeoutIntervalForRequest = 60
         dlCfg.timeoutIntervalForResource = 1800
         dlCfg.httpShouldSetCookies = false
-        let downloadSession = URLSession(configuration: dlCfg)
-        defer { downloadSession.finishTasksAndInvalidate() }
 
-        try await Self.downloadToStagingFile(request: req, stagingUrl: stagingUrl, using: downloadSession)
+        try await Self.downloadToStagingFile(
+            request: req,
+            stagingUrl: stagingUrl,
+            configuration: dlCfg,
+            onProgress: onProgress
+        )
         try Task.checkCancellation()
+
+        let stagedSize = (try? fm.attributesOfItem(atPath: stagingUrl.path)[.size] as? NSNumber)?.int64Value ?? 0
+        onProgress?(UpdateDownloadProgress(bytesWritten: stagedSize, totalBytesExpected: stagedSize, isVerifyingSha256: true))
 
         guard try Self.verifySha256(fileUrl: stagingUrl, expectedHex: expectedSha) else {
             throw MarcoError.invalidFormat("更新包 SHA-256 完整性校验失败，已自动丢弃")
@@ -287,82 +320,164 @@ public final class AppUpdateService: @unchecked Sendable {
         return finalUrl
     }
 
-    private static func downloadToStagingFile(
-        request: URLRequest,
-        stagingUrl: URL,
-        using downloadSession: URLSession
-    ) async throws {
-        try Task.checkCancellation()
-        final class DownloadTaskBox: @unchecked Sendable {
-            private let lock = NSLock()
-            private var task: URLSessionDownloadTask?
-            private var cancelled = false
+    private final class IpaDownloadDelegateBridge: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private let stagingUrl: URL
+        private let onProgress: (@Sendable (UpdateDownloadProgress) -> Void)?
+        private var task: URLSessionDownloadTask?
+        private var continuation: CheckedContinuation<Void, Error>?
+        private var didMoveFile = false
+        private var moveError: Error?
+        private var httpError: Error?
+        private var cancelled = false
+        private var resumed = false
 
-            func attachAndResume(_ t: URLSessionDownloadTask) {
-                lock.lock()
-                let shouldCancel = cancelled
-                task = t
-                lock.unlock()
-                if shouldCancel {
-                    t.cancel()
-                } else {
-                    t.resume()
-                }
-            }
+        init(
+            stagingUrl: URL,
+            onProgress: (@Sendable (UpdateDownloadProgress) -> Void)?
+        ) {
+            self.stagingUrl = stagingUrl
+            self.onProgress = onProgress
+            super.init()
+        }
 
-            func cancel() {
-                lock.lock()
-                cancelled = true
-                let active = task
-                lock.unlock()
-                active?.cancel()
-            }
-
-            func wasCancelled() -> Bool {
-                lock.lock()
-                defer { lock.unlock() }
-                return cancelled
+        func start(
+            task: URLSessionDownloadTask,
+            continuation: CheckedContinuation<Void, Error>
+        ) {
+            lock.lock()
+            self.task = task
+            self.continuation = continuation
+            let shouldCancel = cancelled
+            lock.unlock()
+            if shouldCancel {
+                task.cancel()
+            } else {
+                task.resume()
             }
         }
 
-        let box = DownloadTaskBox()
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let active = task
+            lock.unlock()
+            active?.cancel()
+        }
+
+        private func finish(with result: Result<Void, Error>) {
+            lock.lock()
+            guard !resumed, let cont = continuation else {
+                lock.unlock()
+                return
+            }
+            resumed = true
+            continuation = nil
+            task = nil
+            lock.unlock()
+            switch result {
+            case .success:
+                cont.resume(returning: ())
+            case .failure(let err):
+                cont.resume(throwing: err)
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            downloadTask: URLSessionDownloadTask,
+            didWriteData bytesWritten: Int64,
+            totalBytesWritten: Int64,
+            totalBytesExpectedToWrite: Int64
+        ) {
+            onProgress?(
+                UpdateDownloadProgress(
+                    bytesWritten: totalBytesWritten,
+                    totalBytesExpected: totalBytesExpectedToWrite,
+                    isVerifyingSha256: false
+                )
+            )
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            downloadTask: URLSessionDownloadTask,
+            didFinishDownloadingTo location: URL
+        ) {
+            if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                lock.lock()
+                httpError = MarcoError.networkFailure("更新包下载失败 (HTTP \(http.statusCode))")
+                lock.unlock()
+                return
+            }
+            do {
+                let fm = FileManager.default
+                if fm.fileExists(atPath: stagingUrl.path) {
+                    try? fm.removeItem(at: stagingUrl)
+                }
+                try fm.moveItem(at: location, to: stagingUrl)
+                lock.lock()
+                didMoveFile = true
+                lock.unlock()
+            } catch {
+                lock.lock()
+                moveError = error
+                lock.unlock()
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            lock.lock()
+            let wasCancelled = cancelled
+            let savedHttpError = httpError
+            let savedMoveError = moveError
+            let moved = didMoveFile
+            lock.unlock()
+
+            if let error = error {
+                let nsErr = error as NSError
+                if wasCancelled || (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled) {
+                    finish(with: .failure(CancellationError()))
+                } else {
+                    finish(with: .failure(error))
+                }
+                return
+            }
+            if let savedHttpError = savedHttpError {
+                finish(with: .failure(savedHttpError))
+                return
+            }
+            if let savedMoveError = savedMoveError {
+                finish(with: .failure(savedMoveError))
+                return
+            }
+            if moved {
+                finish(with: .success(()))
+            } else {
+                finish(with: .failure(MarcoError.networkFailure("更新包下载未生成临时文件")))
+            }
+        }
+    }
+
+    private static func downloadToStagingFile(
+        request: URLRequest,
+        stagingUrl: URL,
+        configuration: URLSessionConfiguration,
+        onProgress: (@Sendable (UpdateDownloadProgress) -> Void)?
+    ) async throws {
+        try Task.checkCancellation()
+
+        let bridge = IpaDownloadDelegateBridge(stagingUrl: stagingUrl, onProgress: onProgress)
+        let downloadSession = URLSession(configuration: configuration, delegate: bridge, delegateQueue: nil)
+        defer { downloadSession.finishTasksAndInvalidate() }
+
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                let downloadTask = downloadSession.downloadTask(with: request) { tempUrl, response, error in
-                    if let error = error {
-                        let nsErr = error as NSError
-                        if box.wasCancelled()
-                            || (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled)
-                        {
-                            continuation.resume(throwing: CancellationError())
-                        } else {
-                            continuation.resume(throwing: error)
-                        }
-                        return
-                    }
-                    if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                        continuation.resume(throwing: MarcoError.networkFailure("更新包下载失败 (HTTP \(http.statusCode))"))
-                        return
-                    }
-                    guard let tempUrl = tempUrl else {
-                        continuation.resume(throwing: MarcoError.networkFailure("更新包下载未生成临时文件"))
-                        return
-                    }
-                    do {
-                        let fm = FileManager.default
-                        if fm.fileExists(atPath: stagingUrl.path) {
-                            try? fm.removeItem(at: stagingUrl)
-                        }
-                        try fm.moveItem(at: tempUrl, to: stagingUrl)
-                        continuation.resume(returning: ())
-                    } catch {
-                        continuation.resume(throwing: error)
-                    }
-                }
-                box.attachAndResume(downloadTask)
+                let downloadTask = downloadSession.downloadTask(with: request)
+                bridge.start(task: downloadTask, continuation: continuation)
             }
         } onCancel: {
-            box.cancel()
+            bridge.cancel()
         }
     }
 

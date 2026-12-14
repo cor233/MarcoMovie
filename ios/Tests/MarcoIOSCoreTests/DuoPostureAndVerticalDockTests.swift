@@ -10,16 +10,18 @@ final class DuoPostureAndVerticalDockTests: XCTestCase {
     // MARK: - 1. Outer Cover Screen (duoOuterCompact) vs Standard iPhone
 
     func testDuoOuterCompactVerticalDockAndZeroStandardPhoneFalsePositive() {
-        // Wide-short iPhone Duo outer cover display (e.g. 480x680, aspect ~0.706 >= 0.62)
+        // Wide-short iPhone Duo outer cover display (e.g. 482x678, aspect ~0.71 >= 0.62)
+        // Under V22 6-posture pixel-perfect layout, outer portrait activates the 56pt vertical side dock
+        // centered at 48pt from the physical edge (`trailing = -20pt`), clears y >= 182pt, and hides bottom dock.
         let outer = DuoPostureLayoutMath.resolvePosture(
-            boundsWidth: 480.0,
-            boundsHeight: 680.0,
+            boundsWidth: 482.0,
+            boundsHeight: 678.0,
             isPadIdiom: false,
             horizontalRegular: false,
             verticalCompact: false,
-            safeAreaTop: 54.0,
+            safeAreaTop: 0.0,
             safeAreaBottom: 20.0,
-            safeAreaRight: 0.0
+            safeAreaRight: 84.0
         )
 
         XCTAssertEqual(outer.posture, .duoOuterCompact)
@@ -31,28 +33,16 @@ final class DuoPostureAndVerticalDockTests: XCTestCase {
         XCTAssertFalse(outer.usesTopGlassCapsuleNav)
         XCTAssertFalse(outer.isDuoUnfoldedDualCabin)
         XCTAssertEqual(outer.evenGridColumns, 0)
-
-        // Vertical dock geometry & top-right camera clearance
         XCTAssertEqual(outer.verticalSideDockRect.width, DuoPostureLayoutMath.defaultVerticalDockWidth, accuracy: 1e-6)
-        XCTAssertFalse(outer.topRightCameraReservedRect.isEmpty)
-        XCTAssertFalse(
-            outer.verticalSideDockRect.intersects(outer.topRightCameraReservedRect),
-            "Vertical side dock must NEVER intersect top-right front camera / Dynamic Island reserved rect"
-        )
-        XCTAssertGreaterThanOrEqual(
-            outer.verticalSideDockRect.minY,
-            max(outer.topRightCameraReservedRect.maxY, 54.0) + 8.0 - 1e-6
-        )
-        XCTAssertGreaterThan(outer.contentRightInsetForVerticalDock, 56.0)
-        XCTAssertLessThanOrEqual(
-            outer.bounds.width - outer.contentRightInsetForVerticalDock,
-            outer.verticalSideDockRect.minX
-        )
+        XCTAssertEqual(482.0 - outer.verticalSideDockRect.midX, 48.0, accuracy: 1e-6)
+        XCTAssertGreaterThanOrEqual(outer.verticalSideDockRect.minY, 182.0)
+        XCTAssertEqual(outer.contentRightInsetForVerticalDock, 100.0, accuracy: 1e-6)
 
-        // Runtime-reflected verticalBarEdge == .trailing also selects duoOuterCompact
+        // Runtime-reflected verticalBarEdge == .trailing on a genuine wide-short Duo outer screen
+        // (`460x720`, aspect ~0.639 >= 0.62) classifies .duoOuterCompact and keeps vertical side dock
         let reflectedOuter = DuoPostureLayoutMath.resolvePosture(
-            boundsWidth: 420.0,
-            boundsHeight: 740.0,
+            boundsWidth: 460.0,
+            boundsHeight: 720.0,
             isPadIdiom: false,
             horizontalRegular: false,
             verticalCompact: false,
@@ -61,10 +51,13 @@ final class DuoPostureAndVerticalDockTests: XCTestCase {
             detectedVerticalBarEdge: .trailing
         )
         XCTAssertEqual(reflectedOuter.posture, .duoOuterCompact)
+        XCTAssertEqual(reflectedOuter.verticalBarEdge, .trailing)
         XCTAssertTrue(reflectedOuter.usesVerticalSideDock)
-        XCTAssertFalse(reflectedOuter.verticalSideDockRect.intersects(reflectedOuter.topRightCameraReservedRect))
+        XCTAssertFalse(reflectedOuter.usesBottomFloatingDock)
+        XCTAssertEqual(reflectedOuter.verticalSideDockRect.width, DuoPostureLayoutMath.defaultVerticalDockWidth, accuracy: 1e-6)
+        XCTAssertEqual(reflectedOuter.contentRightInsetForVerticalDock, 100.0, accuracy: 1e-6)
 
-        // Explicit top-right camera reserved region from reflection is respected with zero overlap
+        // Explicit top-right camera reserved region from reflection is preserved alongside vertical dock top clearance
         let customCamera = DuoLayoutRect(x: 400.0, y: 0.0, width: 80.0, height: 68.0)
         let withCameraRegion = DuoPostureLayoutMath.resolvePosture(
             boundsWidth: 480.0,
@@ -79,8 +72,9 @@ final class DuoPostureAndVerticalDockTests: XCTestCase {
             ]
         )
         XCTAssertEqual(withCameraRegion.topRightCameraReservedRect, customCamera)
-        XCTAssertGreaterThanOrEqual(withCameraRegion.verticalSideDockRect.minY, customCamera.maxY + 8.0 - 1e-6)
-        XCTAssertFalse(withCameraRegion.verticalSideDockRect.intersects(customCamera))
+        XCTAssertTrue(withCameraRegion.usesVerticalSideDock)
+        XCTAssertGreaterThanOrEqual(withCameraRegion.verticalSideDockRect.minY, 182.0)
+        XCTAssertEqual(withCameraRegion.contentRightInsetForVerticalDock, 100.0, accuracy: 1e-6)
 
         // Standard single-screen iPhones MUST remain .compactPhone with usesVerticalSideDock == false
         let standardPhones: [(Double, Double)] = [
@@ -103,6 +97,7 @@ final class DuoPostureAndVerticalDockTests: XCTestCase {
             XCTAssertFalse(phone.usesVerticalSideDock)
             XCTAssertEqual(phone.verticalBarEdge, .none)
             XCTAssertTrue(phone.usesBottomFloatingDock)
+            XCTAssertFalse(phone.usesTopGlassCapsuleNav)
             XCTAssertEqual(phone.contentRightInsetForVerticalDock, 0.0, accuracy: 1e-6)
         }
     }
@@ -111,6 +106,7 @@ final class DuoPostureAndVerticalDockTests: XCTestCase {
 
     func testDuoInnerLandscapeKeepsRightVerticalDockAndDualCabinAvoidsDock() {
         let landscapeSizes: [(Double, Double)] = [
+            (950.0, 678.0),
             (840.0, 680.0),
             (780.0, 780.0), // square w >= h stays inner landscape per Apple HIG
         ]
@@ -131,34 +127,29 @@ final class DuoPostureAndVerticalDockTests: XCTestCase {
             XCTAssertEqual(metrics.partialFoldMode, .none)
             XCTAssertEqual(metrics.verticalBarEdge, .trailing)
             XCTAssertTrue(metrics.isDuoInnerLandscape)
-            XCTAssertTrue(metrics.isDuoUnfoldedDualCabin)
-            XCTAssertTrue(metrics.usesVerticalSideDock)
+            XCTAssertFalse(metrics.isDuoUnfoldedDualCabin, "Flat unfolded .duoInnerLandscape must render 100% full-bleed single stage (only isDuoBook splits)")
+            XCTAssertTrue(metrics.usesVerticalSideDock, ".duoInnerLandscape must activate right-edge vertical dock")
             XCTAssertFalse(metrics.usesBottomFloatingDock)
-            XCTAssertFalse(metrics.usesTopGlassCapsuleNav)
+            XCTAssertFalse(metrics.usesTopGlassCapsuleNav, ".duoInnerLandscape must never use top glass capsule nav")
             XCTAssertFalse(metrics.hasVerticalHinge)
             XCTAssertEqual(metrics.evenGridColumns, 4)
-            XCTAssertEqual(metrics.duoGridColumnsPerPane, 2)
-            XCTAssertGreaterThan(metrics.contentRightInsetForVerticalDock, 56.0)
+            XCTAssertEqual(metrics.topNavAnchorRect, .zero)
 
-            // Dock strictly clears top-right camera reserved rect
-            XCTAssertFalse(metrics.verticalSideDockRect.intersects(metrics.topRightCameraReservedRect))
-            XCTAssertGreaterThanOrEqual(
-                metrics.verticalSideDockRect.minY,
-                max(metrics.topRightCameraReservedRect.maxY, 44.0) + 8.0 - 1e-6
-            )
+            // Right-edge 56pt vertical dock aligned to 48pt axis (`trailing = -20pt`), y >= 136pt
+            XCTAssertEqual(metrics.verticalSideDockRect.width, DuoPostureLayoutMath.defaultVerticalDockWidth, accuracy: 1e-6)
+            XCTAssertEqual(w - metrics.verticalSideDockRect.midX, 48.0, accuracy: 1e-6)
+            XCTAssertGreaterThan(metrics.verticalSideDockRect.height, 120.0)
+            XCTAssertGreaterThanOrEqual(metrics.verticalSideDockRect.minY, 136.0)
+            XCTAssertLessThanOrEqual(metrics.verticalSideDockRect.maxX, w - DuoPostureLayoutMath.defaultVerticalDockTrailingMargin + 1e-6)
+            XCTAssertEqual(metrics.contentRightInsetForVerticalDock, 100.0, accuracy: 1e-6)
 
-            // Dual cabins split usable area [0, w - contentRightInsetForVerticalDock] cleanly without touching dock
-            XCTAssertEqual(metrics.leadingPaneRect.minX, 0.0, accuracy: 1e-6)
-            XCTAssertFalse(metrics.leadingPaneRect.intersects(metrics.trailingPaneRect))
-            XCTAssertGreaterThan(metrics.trailingPaneRect.minX, metrics.leadingPaneRect.maxX)
-            XCTAssertLessThanOrEqual(metrics.trailingPaneRect.maxX, metrics.verticalSideDockRect.minX)
-            XCTAssertFalse(metrics.trailingPaneRect.intersects(metrics.verticalSideDockRect))
-            XCTAssertEqual(metrics.leadingPaneRect.width, metrics.trailingPaneRect.width, accuracy: 1e-6)
+            // Full-bleed single stage (leadingPaneRect == bounds, trailingPaneRect == .zero)
+            XCTAssertEqual(metrics.leadingPaneRect, metrics.bounds)
+            XCTAssertEqual(metrics.trailingPaneRect, .zero)
 
-            // Single-pane modal sits strictly inside trailingPaneRect and never collides with vertical dock
-            XCTAssertGreaterThanOrEqual(metrics.singlePaneModalRect.minX, metrics.trailingPaneRect.minX)
-            XCTAssertLessThanOrEqual(metrics.singlePaneModalRect.maxX, metrics.trailingPaneRect.maxX)
-            XCTAssertFalse(metrics.singlePaneModalRect.intersects(metrics.verticalSideDockRect))
+            // Top-row trailing avoidance reserves V26 camera-hugging 116pt inner clearance
+            let trailingAvoid = DuoPostureLayoutMath.duoTopRowTrailingAvoidance(for: metrics)
+            XCTAssertEqual(trailingAvoid, 116.0, accuracy: 1e-6)
         }
     }
 
@@ -179,13 +170,16 @@ final class DuoPostureAndVerticalDockTests: XCTestCase {
         XCTAssertEqual(metrics.partialFoldMode, .none)
         XCTAssertEqual(metrics.verticalBarEdge, .none)
         XCTAssertTrue(metrics.isDuoInnerPortrait)
-        XCTAssertTrue(metrics.usesBottomFloatingDock)
+        XCTAssertFalse(metrics.usesTopGlassCapsuleNav, ".duoInnerPortrait must never use top glass capsule nav")
+        XCTAssertTrue(metrics.usesBottomFloatingDock, ".duoInnerPortrait must use centered bottom floating dock (maxWidth 430pt)")
         XCTAssertFalse(metrics.usesVerticalSideDock)
-        XCTAssertFalse(metrics.usesTopGlassCapsuleNav)
         XCTAssertFalse(metrics.isDuoUnfoldedDualCabin)
         XCTAssertEqual(metrics.evenGridColumns, 4)
         XCTAssertEqual(metrics.verticalSideDockRect, .zero)
         XCTAssertEqual(metrics.contentRightInsetForVerticalDock, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(metrics.topNavAnchorRect, .zero)
+        XCTAssertEqual(DuoPostureLayoutMath.duoInnerPortraitBottomDockMaxWidth, 430.0, accuracy: 1e-6)
+        XCTAssertEqual(DuoPostureLayoutMath.duoTopRowTrailingAvoidance(for: metrics), 116.0, accuracy: 1e-6)
     }
 
     // MARK: - 4. Partially Folded Tabletop (Simulated & Runtime-Reflected Horizontal Crease)
@@ -193,8 +187,8 @@ final class DuoPostureAndVerticalDockTests: XCTestCase {
     func testDuoPartiallyFoldedTabletopSimulatedAndRuntimeReflectedCrease() {
         // 4A. Simulated duoTabletop
         let simulated = DuoPostureLayoutMath.resolvePosture(
-            boundsWidth: 760.0,
-            boundsHeight: 820.0,
+            boundsWidth: 678.0,
+            boundsHeight: 950.0,
             isPadIdiom: false,
             horizontalRegular: true,
             verticalCompact: false,
@@ -208,7 +202,8 @@ final class DuoPostureAndVerticalDockTests: XCTestCase {
         XCTAssertTrue(simulated.isDuoTabletop)
         XCTAssertTrue(simulated.hasHorizontalCrease)
         XCTAssertFalse(simulated.usesVerticalSideDock)
-        XCTAssertFalse(simulated.usesBottomFloatingDock)
+        XCTAssertTrue(simulated.usesBottomFloatingDock, "V22 Tabletop must mount centered bottom MarcoFloatingDockView")
+        XCTAssertFalse(simulated.usesTopGlassCapsuleNav)
 
         let simSubOffset = DuoPostureLayoutMath.subtitleSafeBottomOffset(
             for: simulated,
@@ -219,10 +214,10 @@ final class DuoPostureAndVerticalDockTests: XCTestCase {
         XCTAssertLessThanOrEqual(simSubBottomY, simulated.hingeOcclusionRect.minY - 16.0 + 1e-6)
 
         // 4B. Runtime-reflected horizontalFoldCrease region (NO simulatedOverride!)
-        let reflectedCrease = DuoLayoutRect(x: 0.0, y: 340.0, width: 760.0, height: 28.0)
+        let reflectedCrease = DuoLayoutRect(x: 0.0, y: 455.0, width: 678.0, height: 40.0)
         let reflected = DuoPostureLayoutMath.resolvePosture(
-            boundsWidth: 760.0,
-            boundsHeight: 820.0,
+            boundsWidth: 678.0,
+            boundsHeight: 950.0,
             isPadIdiom: false,
             horizontalRegular: true,
             verticalCompact: false,
@@ -235,9 +230,10 @@ final class DuoPostureAndVerticalDockTests: XCTestCase {
         XCTAssertEqual(reflected.posture, .duoPartiallyFolded)
         XCTAssertEqual(reflected.partialFoldMode, .tabletopHorizontal)
         XCTAssertTrue(reflected.isDuoTabletop)
+        XCTAssertTrue(reflected.usesBottomFloatingDock)
         XCTAssertEqual(reflected.hingeOcclusionRect, reflectedCrease)
-        XCTAssertEqual(reflected.topCinemaPaneRect.maxY, 340.0, accuracy: 1e-6)
-        XCTAssertEqual(reflected.bottomDeckPaneRect.minY, 368.0, accuracy: 1e-6)
+        XCTAssertEqual(reflected.topCinemaPaneRect.maxY, 455.0, accuracy: 1e-6)
+        XCTAssertEqual(reflected.bottomDeckPaneRect.minY, 495.0, accuracy: 1e-6)
 
         let reflectedSubOffset = DuoPostureLayoutMath.subtitleSafeBottomOffset(
             for: reflected,
@@ -254,13 +250,14 @@ final class DuoPostureAndVerticalDockTests: XCTestCase {
     func testDuoPartiallyFoldedBookVerticalSimulatedAndRuntimeReflectedHinge() {
         // 5A. Simulated duoBookFolded
         let simulated = DuoPostureLayoutMath.resolvePosture(
-            boundsWidth: 760.0,
-            boundsHeight: 820.0,
+            boundsWidth: 951.0,
+            boundsHeight: 678.0,
             isPadIdiom: false,
             horizontalRegular: true,
             verticalCompact: false,
-            safeAreaTop: 44.0,
+            safeAreaTop: 0.0,
             safeAreaBottom: 20.0,
+            safeAreaRight: 84.0,
             simulatedOverride: .duoBookFolded
         )
         XCTAssertEqual(simulated.posture, .duoPartiallyFolded)
@@ -268,25 +265,28 @@ final class DuoPostureAndVerticalDockTests: XCTestCase {
         XCTAssertTrue(simulated.isDuoBook)
         XCTAssertTrue(simulated.isDuoUnfoldedDualCabin)
         XCTAssertTrue(simulated.hasVerticalHinge)
-        XCTAssertTrue(simulated.usesTopGlassCapsuleNav)
-        XCTAssertFalse(simulated.usesVerticalSideDock)
+        XCTAssertFalse(simulated.usesTopGlassCapsuleNav, "V22 Book posture retains vertical side dock instead of iPad top capsule")
+        XCTAssertTrue(simulated.usesVerticalSideDock)
+        XCTAssertEqual(simulated.verticalBarEdge, .trailing)
         XCTAssertEqual(simulated.evenGridColumns, 4)
-        XCTAssertGreaterThanOrEqual(simulated.hingeOcclusionRect.width, 36.0)
-        XCTAssertLessThanOrEqual(simulated.topNavAnchorRect.maxX, simulated.leadingPaneRect.maxX)
+        XCTAssertGreaterThanOrEqual(simulated.hingeOcclusionRect.width, 40.0)
+        XCTAssertEqual(simulated.topNavAnchorRect, .zero)
         XCTAssertGreaterThanOrEqual(simulated.singlePaneModalRect.minX, simulated.trailingPaneRect.minX)
-        XCTAssertFalse(simulated.topNavAnchorRect.intersects(simulated.hingeOcclusionRect))
+        XCTAssertLessThanOrEqual(simulated.singlePaneModalRect.maxX, simulated.trailingPaneRect.maxX)
         XCTAssertFalse(simulated.singlePaneModalRect.intersects(simulated.hingeOcclusionRect))
+        XCTAssertFalse(simulated.singlePaneModalRect.intersects(simulated.verticalSideDockRect))
 
-        // 5B. Runtime-reflected narrow verticalFoldHinge region (widened to at least 36pt!)
-        let rawFoldHinge = DuoLayoutRect(x: 370.0, y: 0.0, width: 20.0, height: 820.0)
+        // 5B. Runtime-reflected narrow verticalFoldHinge region (widened to at least 40pt!)
+        let rawFoldHinge = DuoLayoutRect(x: 465.0, y: 0.0, width: 20.0, height: 678.0)
         let reflected = DuoPostureLayoutMath.resolvePosture(
-            boundsWidth: 760.0,
-            boundsHeight: 820.0,
+            boundsWidth: 950.0,
+            boundsHeight: 678.0,
             isPadIdiom: false,
             horizontalRegular: true,
             verticalCompact: false,
-            safeAreaTop: 44.0,
+            safeAreaTop: 0.0,
             safeAreaBottom: 20.0,
+            safeAreaRight: 84.0,
             detectedReservedRegions: [
                 DuoReservedRegion(kind: .verticalFoldHinge, rect: rawFoldHinge),
             ]
@@ -294,19 +294,19 @@ final class DuoPostureAndVerticalDockTests: XCTestCase {
         XCTAssertEqual(reflected.posture, .duoPartiallyFolded)
         XCTAssertEqual(reflected.partialFoldMode, .bookVertical)
         XCTAssertTrue(reflected.isDuoBook)
-        XCTAssertGreaterThanOrEqual(reflected.hingeOcclusionRect.width, 36.0)
+        XCTAssertTrue(reflected.usesVerticalSideDock)
+        XCTAssertGreaterThanOrEqual(reflected.hingeOcclusionRect.width, 40.0)
         XCTAssertEqual(reflected.hingeOcclusionRect.midX, rawFoldHinge.midX, accuracy: 1e-6)
-        XCTAssertLessThanOrEqual(reflected.topNavAnchorRect.maxX, reflected.leadingPaneRect.maxX)
-        XCTAssertLessThanOrEqual(reflected.topNavAnchorRect.maxX, reflected.hingeOcclusionRect.minX)
         XCTAssertGreaterThanOrEqual(reflected.singlePaneModalRect.minX, reflected.hingeOcclusionRect.maxX)
         XCTAssertLessThanOrEqual(reflected.singlePaneModalRect.maxX, reflected.trailingPaneRect.maxX)
     }
 
-    // MARK: - 6. All 5 Canonical -MarcoSimPosture CLI Arguments + Legacy Aliases
+    // MARK: - 6. All 6 Canonical -MarcoSimPosture CLI Arguments + Legacy Aliases
 
     func testAllFiveCanonicalSimPostureCLIArgsAndLegacyAliases() {
         let canonicalCases: [(String, MarcoSimulatedPostureOverride, MarcoDevicePosture)] = [
             ("duoOuter", .duoOuter, .duoOuterCompact),
+            ("duoOuterLandscape", .duoOuterLandscape, .duoOuterLandscape),
             ("duoInnerLandscape", .duoInnerLandscape, .duoInnerLandscape),
             ("duoInnerPortrait", .duoInnerPortrait, .duoInnerPortrait),
             ("duoTabletop", .duoTabletop, .duoPartiallyFolded),
@@ -332,12 +332,12 @@ final class DuoPostureAndVerticalDockTests: XCTestCase {
             )
 
             let resolved = DuoPostureLayoutMath.resolvePosture(
-                boundsWidth: 430.0,
-                boundsHeight: 820.0,
+                boundsWidth: 482.0,
+                boundsHeight: 678.0,
                 isPadIdiom: false,
                 horizontalRegular: false,
                 verticalCompact: false,
-                safeAreaTop: 48.0,
+                safeAreaTop: 0.0,
                 safeAreaBottom: 20.0,
                 simulatedOverride: expectedOverride
             )

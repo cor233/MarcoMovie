@@ -73,7 +73,7 @@ public enum IosRamBufferTier: String, CaseIterable, Hashable, Sendable {
     }
 }
 
-/// Builds iOS-tuned libmpv properties for 4K/10-bit NV12 zero-copy VideoToolbox decoding,
+/// Builds iOS-tuned libmpv properties for 4K/10-bit zero-copy VideoToolbox decoding,
 /// RAM-tiered demuxer buffering, HDR tone mapping, thermal backoff, and 4-tier vocal loudness.
 public enum IosMpvProfile {
     /// ~5.2 GiB threshold cleanly separating 6 GB+ devices (~5.5-5.9 GiB reported) from 4 GB devices (~3.6-3.9 GiB).
@@ -118,6 +118,35 @@ public enum IosMpvProfile {
         ]
     }
 
+    /// Identifies graphic/bitmap subtitle codecs (PGS, VOBSUB, DVB, XSUB) that must be composited
+    /// directly by libmpv (`sub-visibility=yes`) rather than rendered as plain text via `sub-text`.
+    public static func isBitmapSubtitleCodec(_ codec: String) -> Bool {
+        let lower = codec.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        if lower.contains("hdmv_text") {
+            return false
+        }
+        return lower.contains("pgs")
+            || lower.contains("dvd_subtitle")
+            || lower.contains("dvdsub")
+            || lower.contains("dvb")
+            || lower.contains("vobsub")
+            || lower.contains("xsub")
+    }
+
+    /// Returns whether libmpv's internal subtitle renderer (`sub-visibility`) should be enabled.
+    ///
+    /// Text subtitles (SRT/ASS/SSA/VTT/mov_text) are rendered natively via CoreText/UIKit using
+    /// mpv's `sub-text` property (which emits regardless of `sub-visibility`), so keeping
+    /// `sub-visibility="no"` for text tracks completely eliminates libass FreeType/CoreText CJK
+    /// glyph rasterization stalls while preserving full PGS/VOBSUB bitmap subtitle rendering.
+    public static func shouldEnableMpvSubVisibility(
+        overlayEnabled: Bool,
+        selectedTrackIsBitmap: Bool
+    ) -> Bool {
+        overlayEnabled && selectedTrackIsBitmap
+    }
+
     public static func buildMpvProperties(
         physicalMemoryBytes: UInt64? = nil,
         largeBuffer: Bool = false,
@@ -136,7 +165,7 @@ public enum IosMpvProfile {
             "cache": "yes",
             "cache-on-disk": "no",
             "hwdec": hwdec,
-            "hwdec-image-format": "nv12",
+            "hwdec-image-format": "auto",
             "vd-lavc-threads": "0",
             "vd-lavc-dr": "yes",
             "framedrop": "vo",
@@ -144,12 +173,14 @@ public enum IosMpvProfile {
             "demuxer-max-back-bytes": "\(tier.maxBackBytes)",
             "demuxer-readahead-secs": "\(tier.readaheadSecs)",
             "hr-seek": "yes",
-            "sub-ass-override": "scale",
+            "sub-ass-override": "strip",
+            "sub-font-provider": "none",
+            "embeddedfonts": "no",
             "tone-mapping": hdrToneMapping.mpvToneMapping,
-            "hdr-compute-peak": lowPowerThermalMode ? "no" : hdrToneMapping.computePeak,
+            "hdr-compute-peak": "no",
             "gamut-mapping-mode": "perceptual",
             "dither-depth": lowPowerThermalMode ? "no" : "auto",
-            "target-colorspace-hint": "yes",
+            "target-colorspace-hint": "no",
         ]
         props["demuxer-lavf-o"] = Self.defaultDemuxerLavfOptions
         props["cache-pause-initial"] = "no"
@@ -704,7 +735,7 @@ public struct StreamFeatureProfile: Equatable, Sendable {
         return dec
     }
 
-    private var hasCustomNetdiskScheme: Bool {
+    fileprivate var hasCustomNetdiskScheme: Bool {
         guard let scheme = urlSchemeLower else { return false }
         return Self.customNetdiskSchemes.contains(scheme)
     }
@@ -832,16 +863,26 @@ public struct StreamFeatureProfile: Equatable, Sendable {
     }
 
     /// True when the stream uses an Apple-native container (`.m3u8`, `.mp4`, `.mov`, `.m4v`)
-    /// over a standard HTTP(S)/file URL without incompatible containers, legacy schemes,
-    /// styled/bitmap subtitles, or high-bitrate netdisk/remux sources.
+    /// over a standard HTTP(S)/file URL (including netdisk HTTP(S) proxy URLs) without
+    /// incompatible containers, legacy schemes, styled/bitmap subtitles, or remux packaging.
     public var isAppleNativeFriendly: Bool {
-        if isNetdiskHighBitrateSource
+        if hasCustomNetdiskScheme
             || isRemuxOrHighBitrateContainer
             || isLiveLegacyContainer
             || hasStyledOrBitmapSubtitle
             || isDashManifest
         {
             return false
+        }
+        let cleanContainer = containerHint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !cleanContainer.isEmpty {
+            let mpvOnlyHints: Set<String> = [
+                "mkv", "webm", "avi", "flv", "ts", "m2ts", "mts", "iso",
+                "rmvb", "rm", "wmv", "vob", "asf", "divx", "mpd", "ogv", "mpeg", "mpg", "mxf",
+            ]
+            if mpvOnlyHints.contains(cleanContainer) {
+                return false
+            }
         }
         let precheck = IosPlaybackEngineSelector.precheckAvPlayer(
             url: url,
@@ -854,6 +895,12 @@ public struct StreamFeatureProfile: Equatable, Sendable {
            scheme != "http" && scheme != "https" && scheme != "file"
         {
             return false
+        }
+
+        if cleanContainer == "mp4" || cleanContainer == "m4v" || cleanContainer == "mov"
+            || cleanContainer == "m3u8" || cleanContainer == "hls"
+        {
+            return true
         }
 
         let pathLower = urlPathLower
@@ -895,7 +942,7 @@ public struct AdaptivePlaybackPlan: Equatable, Hashable, Sendable {
         mpvCacheMaxMiB: Int,
         mpvCacheBackMiB: Int,
         mpvHwdec: String = "videotoolbox",
-        mpvHwdecImageFormat: String = "nv12",
+        mpvHwdecImageFormat: String = "auto",
         effectiveToneMapping: IosHdrToneMappingMode,
         thermalDowngradeActive: Bool,
         strategyBadge: String,
@@ -1072,7 +1119,7 @@ public enum AdaptivePlaybackAutoTuner {
 
         // 6. Complete tuned libmpv properties
         let mpvHwdec = "videotoolbox"
-        let mpvHwdecImageFormat = "nv12"
+        let mpvHwdecImageFormat = "auto"
         let maxBytes = mpvCacheMaxMiB * 1024 * 1024
         let maxBackBytes = mpvCacheBackMiB * 1024 * 1024
 
@@ -1088,12 +1135,14 @@ public enum AdaptivePlaybackAutoTuner {
             "vd-lavc-dr": "yes",
             "framedrop": "vo",
             "hr-seek": "yes",
-            "sub-ass-override": "scale",
+            "sub-ass-override": "strip",
+            "sub-font-provider": "none",
+            "embeddedfonts": "no",
             "tone-mapping": effectiveToneMapping.mpvToneMapping,
-            "hdr-compute-peak": thermalDowngradeActive ? "no" : effectiveToneMapping.computePeak,
+            "hdr-compute-peak": "no",
             "gamut-mapping-mode": "perceptual",
             "dither-depth": thermalDowngradeActive ? "no" : "auto",
-            "target-colorspace-hint": "yes",
+            "target-colorspace-hint": "no",
         ]
         mpvProperties["demuxer-lavf-o"] = IosMpvProfile.defaultDemuxerLavfOptions
         mpvProperties["cache-pause-initial"] = "no"
@@ -1139,8 +1188,17 @@ public enum AdaptivePlaybackAutoTuner {
         if stream.isRemuxOrHighBitrateContainer {
             return "检测到 MKV/原盘/Remux 高码封装，自动切换至 libmpv（\(mpvCacheMaxMiB)MiB 缓存）"
         }
-        if stream.isNetdiskHighBitrateSource {
-            return "检测到网盘高码/原画源，自动切换至 libmpv（\(mpvCacheMaxMiB)MiB 缓存）"
+        if let containerReason = StreamQualityAutoRouter.matchesMpvOnlyContainer(stream: stream) {
+            return containerReason
+        }
+        if StreamQualityAutoRouter.matchesMpvOnlyDolbyVision(stream: stream) {
+            return "检测到杜比视界 Profile 7 或非原生容器封装，自动切换至 libmpv 动态色调映射"
+        }
+        if let audioReason = StreamQualityAutoRouter.matchesMpvOnlyAudio(stream: stream) {
+            return audioReason
+        }
+        if stream.hasCustomNetdiskScheme {
+            return "检测到自定义网盘协议流，自动切换至 libmpv（\(mpvCacheMaxMiB)MiB 缓存）"
         }
         if stream.isDashManifest {
             return "AVPlayer 不支持 MPEG-DASH (.mpd) 流，自动切换至 libmpv"
@@ -1509,9 +1567,9 @@ public struct StreamTierRouteDecision: Equatable, Hashable, Sendable {
 }
 
 /// Deterministic V5 4-tier quality & decoder router:
-/// Tier 1 (`avPlayerHardware`) -> clean HLS/MP4/MOV & Dolby Vision P5/8.4 + Apple EDR
+/// Tier 1 (`avPlayerHardware`) -> clean HLS/MP4/MOV/M4V (including HTTP/HTTPS netdisk proxy streams) & Dolby Vision P5/P8 + Apple EDR + DDP/EAC3/AC3/Atmos/FLAC/ALAC/AAC
 /// Tier 2 (`avPlayerProxyWash`) -> anti-hotlink headers or disguised image-header TS/M3U8
-/// Tier 3 (`mpvMetalHardware`) -> 4K Remux, DV P7/P8, DTS/TrueHD/FLAC/PCM, ASS/PGS, netdisk, FLV/TS/MKV/MPD
+/// Tier 3 (`mpvMetalHardware`) -> 4K Remux, DV P7 (Blu-ray FEL), non-native MKV/ISO/M2TS/FLV/TS/WebM/MPD, DTS/TrueHD/MLP/APE/WavPack, ASS/PGS
 /// Tier 4 (`mpvMultiCoreSoftware`) -> Hi10P, 10bit AVC, VC-1, MPEG-2, RMVB/AVI/WMV/DivX/VOB/ASF, AV1 software
 public enum StreamQualityAutoRouter {
     private static let legacySoftwareExtRegex = try! NSRegularExpression(
@@ -1554,18 +1612,31 @@ public enum StreamQualityAutoRouter {
         options: [.caseInsensitive]
     )
 
+    private static let bareDvProfile7Regex = try! NSRegularExpression(
+        pattern: #"(?<![a-z0-9])p7(?![a-z0-9])"#,
+        options: [.caseInsensitive]
+    )
+
     private static let bareDvProfile78Regex = try! NSRegularExpression(
         pattern: #"(?<![a-z0-9])p(?:7|8(?!\.4))(?![a-z0-9])"#,
         options: [.caseInsensitive]
     )
 
+    /// Matches ONLY audio codecs Apple `AVPlayer` cannot natively hardware-decode:
+    /// DTS / DTS-HD / DTS:X / DTS-MA / DTS-ES / DTSX / DCA / TrueHD / MLP / APE / WavPack (`wv`).
+    /// Apple-native hardware-supported DDP / E-AC-3 / EAC3 / DD+ / AC3 / Atmos / FLAC / ALAC / AAC / LPCM stay on Tier 1/2 `AVPlayer`.
     private static let cinemaMultiChannelAudioRegex = try! NSRegularExpression(
-        pattern: #"(?<![a-z0-9])(?:dts(?:[\s._:\-]*(?:hd|x|ma|es))?|dtsx|dca|truehd|ac3|eac3|e[\s._\-]?ac[\s._\-]?3|flac|lpcm|pcm)(?![a-z0-9])"#,
+        pattern: #"(?<![a-z0-9])(?:dts(?:[\s._:\-]*(?:hd(?:[\s._:\-]*ma)?|x|ma|es))?|dtsx|dca|truehd|mlp|ape|wavpack|wv)(?![a-z0-9])"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let mpvHardwareContainerExtRegex = try! NSRegularExpression(
+        pattern: #"\.(?:mkv|webm|m2ts|mts|iso|mpd|ogv|mpeg|mpg|mxf|3gp|smil)(?:$|[?&#\s\]）\)])"#,
         options: [.caseInsensitive]
     )
 
     private static let mpvHardwareContainerHints: Set<String> = [
-        "mkv", "flv", "ts", "m2ts", "mts", "webm",
+        "mkv", "flv", "ts", "m2ts", "mts", "webm", "iso", "mpd", "ogv", "mpeg", "mpg", "mxf",
     ]
 
     private static let mpvSoftwareContainerHints: Set<String> = [
@@ -1573,7 +1644,7 @@ public enum StreamQualityAutoRouter {
     ]
 
     private static let mpvMultiChannelAudioHints: Set<String> = [
-        "dts", "dca", "truehd", "ac3", "eac3", "flac", "pcm", "lpcm",
+        "dts", "dca", "truehd", "mlp", "ape", "wavpack", "wv",
     ]
 
     private static let antiHotlinkHeaderKeys: Set<String> = [
@@ -1632,7 +1703,7 @@ public enum StreamQualityAutoRouter {
         } else {
             resolvedTier = .avPlayerHardware
             if stream.isLikelyDolbyVision {
-                baseReason = "原生杜比视界（P5/8.4）兼容封装直出 AVPlayer 硬解与原彩 EDR"
+                baseReason = "原生杜比视界（P5/P8）兼容封装直出 AVPlayer 硬解与原彩 EDR"
             } else if stream.isLive {
                 baseReason = "标准直播流直出低功耗 Apple AVPlayer 硬解"
             } else {
@@ -1663,7 +1734,7 @@ public enum StreamQualityAutoRouter {
         mpvProps["hwdec"] = effectiveTier.mpvHwdecValue
         mpvProps["vd-lavc-threads"] = effectiveTier.mpvLavcThreadsValue
         if effectiveTier == .mpvMetalHardware {
-            mpvProps["hwdec-image-format"] = "nv12"
+            mpvProps["hwdec-image-format"] = "auto"
         }
 
         let badgeLabel = basePlan.thermalDowngradeActive
@@ -1712,6 +1783,47 @@ public enum StreamQualityAutoRouter {
     private static func combinedMetadataText(for stream: StreamFeatureProfile) -> String {
         let decodedUrl = stream.url.removingPercentEncoding ?? stream.url
         return "\(stream.episodeName) \(stream.lineName) \(stream.videoTitle) \(stream.videoRemarks) \(stream.containerHint) \(stream.audioCodecHint) \(decodedUrl)"
+    }
+
+    fileprivate static func matchesMpvOnlyContainer(stream: StreamFeatureProfile) -> String? {
+        let cleanContainer = stream.containerHint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if mpvSoftwareContainerHints.contains(cleanContainer) {
+            return "检测到 \(cleanContainer.uppercased()) 传统容器封装，自动切换至 libmpv"
+        }
+        if mpvHardwareContainerHints.contains(cleanContainer) {
+            return "检测到 \(cleanContainer.uppercased()) 封装，自动切换至 libmpv"
+        }
+        let decodedUrl = stream.url.removingPercentEncoding ?? stream.url
+        if matches(legacySoftwareExtRegex, in: decodedUrl)
+            || matches(legacySoftwareExtRegex, in: stream.episodeName)
+        {
+            return "检测到 AVI/RMVB/WMV/VOB 传统容器封装，自动切换至 libmpv"
+        }
+        if matches(mpvHardwareContainerExtRegex, in: decodedUrl)
+            || matches(mpvHardwareContainerExtRegex, in: stream.episodeName)
+        {
+            return "检测到 MKV/WebM/M2TS/ISO 非原生容器封装，自动切换至 libmpv"
+        }
+        return nil
+    }
+
+    fileprivate static func matchesMpvOnlyAudio(stream: StreamFeatureProfile) -> String? {
+        let cleanAudio = stream.audioCodecHint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if mpvMultiChannelAudioHints.contains(cleanAudio)
+            || (!cleanAudio.isEmpty && matches(cinemaMultiChannelAudioRegex, in: cleanAudio))
+        {
+            return "检测到 \(cleanAudio.uppercased()) 非原生音轨，直连 libmpv Metal 硬解"
+        }
+        let combined = combinedMetadataText(for: stream)
+        if matches(cinemaMultiChannelAudioRegex, in: combined) {
+            return "检测到 DTS / TrueHD / MLP / APE / WavPack 非原生音轨，直连 libmpv Metal 硬解"
+        }
+        return nil
+    }
+
+    fileprivate static func matchesMpvOnlyDolbyVision(stream: StreamFeatureProfile) -> Bool {
+        let combined = combinedMetadataText(for: stream)
+        return isDolbyVisionProfile7Or8(stream: stream, combinedText: combined)
     }
 
     private static func hasAntiHotlinkHeaders(_ headers: [String: String]) -> Bool {
@@ -1793,9 +1905,15 @@ public enum StreamQualityAutoRouter {
             return "检测到 \(cleanContainer.uppercased()) 封装，直连 libmpv Metal 硬解"
         }
 
-        let cleanAudio = stream.audioCodecHint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if mpvMultiChannelAudioHints.contains(cleanAudio) {
-            return "检测到 \(cleanAudio.uppercased()) 音轨，直连 libmpv Metal 硬解"
+        let decodedUrl = stream.url.removingPercentEncoding ?? stream.url
+        if matches(mpvHardwareContainerExtRegex, in: decodedUrl)
+            || matches(mpvHardwareContainerExtRegex, in: stream.episodeName)
+        {
+            return "检测到 MKV / WebM / M2TS / ISO 非原生封装，直连 libmpv Metal 硬解"
+        }
+
+        if let audioReason = matchesMpvOnlyAudio(stream: stream) {
+            return audioReason
         }
 
         if stream.isRemuxOrHighBitrateContainer {
@@ -1804,19 +1922,17 @@ public enum StreamQualityAutoRouter {
 
         let combined = combinedMetadataText(for: stream)
         if isDolbyVisionProfile7Or8(stream: stream, combinedText: combined) {
-            return "检测到杜比视界 Profile 7/8，直连 libmpv Metal 硬解动态色调映射"
-        }
-
-        if matches(cinemaMultiChannelAudioRegex, in: combined) {
-            return "检测到 DTS / TrueHD / AC3 / EAC3 / FLAC / PCM 多声道音轨，直连 libmpv Metal 硬解"
+            return "检测到杜比视界 Profile 7 或非原生容器封装，直连 libmpv Metal 硬解动态色调映射"
         }
 
         if stream.hasStyledOrBitmapSubtitle {
             return "检测到 ASS / SSA / PGS / SUP 特效或图形字幕，直连 libmpv Metal 硬解渲染"
         }
 
-        if stream.isNetdiskSource || stream.isNetdiskHighBitrateSource {
-            return "检测到网盘高速代理流，直连 libmpv Metal 硬解大缓存播放"
+        // Unresolved custom netdisk schemes (mmquark://, mm115://, etc.) cannot be opened by AVPlayer;
+        // resolved HTTP(S) netdisk proxy/CDN streams (.mp4/.m4v/.mov/.m3u8 or clean container) stay on AVPlayer.
+        if stream.hasCustomNetdiskScheme {
+            return "检测到自定义网盘协议流，直连 libmpv Metal 硬解大缓存播放"
         }
 
         if stream.isDashManifest {
@@ -1841,6 +1957,19 @@ public enum StreamQualityAutoRouter {
         return nil
     }
 
+    private static func isDolbyVisionProfile7(
+        stream: StreamFeatureProfile,
+        combinedText: String
+    ) -> Bool {
+        if matches(dvProfile7Regex, in: combinedText) {
+            return true
+        }
+        if stream.isLikelyDolbyVision && matches(bareDvProfile7Regex, in: combinedText) {
+            return true
+        }
+        return false
+    }
+
     private static func isDolbyVisionProfile7Or8(
         stream: StreamFeatureProfile,
         combinedText: String
@@ -1848,7 +1977,16 @@ public enum StreamQualityAutoRouter {
         if matches(dvProfile84Regex, in: combinedText) {
             return false
         }
-        if matches(dvProfile7Regex, in: combinedText) || matches(dvProfile8Regex, in: combinedText) {
+        // Dual-layer Blu-ray FEL (Profile 7) always requires libmpv even if remuxed into .mp4.
+        if isDolbyVisionProfile7(stream: stream, combinedText: combinedText) {
+            return true
+        }
+        // Apple-native containers (.mp4/.m4v/.mov/.m3u8, including proxy-washed netdisk MP4)
+        // with Dolby Vision P5/P8/P8.1/P8.4 + native audio ALWAYS route to AVPlayer hardware EDR!
+        if stream.isAppleNativeFriendly {
+            return false
+        }
+        if matches(dvProfile8Regex, in: combinedText) {
             return true
         }
         if stream.isLikelyDolbyVision && matches(bareDvProfile78Regex, in: combinedText) {
@@ -2019,5 +2157,626 @@ public enum MpvHeaderBuilder {
         )
     }
 }
+
+// MARK: - Dolby Vision Profile 5 (IPT-PQ-C2) Color Calibration Math
+
+/// Pure-Swift, UIKit-free mathematical reference matching the inline Metal `marcoMpvFragment`
+/// shader for Dolby Vision Profile 5 (`IPT-PQ-C2` / `dvh1`) reconstruction on libmpv OpenGLES
+/// BGRA FBO frames.
+public struct DolbyVisionProfile5ColorMath: Equatable, Hashable, Sendable {
+    public struct RGB: Equatable, Hashable, Sendable {
+        public var r: Double
+        public var g: Double
+        public var b: Double
+
+        public init(r: Double, g: Double, b: Double) {
+            self.r = r
+            self.g = g
+            self.b = b
+        }
+    }
+
+    public struct IPT: Equatable, Hashable, Sendable {
+        public var i: Double
+        public var ct: Double
+        public var cp: Double
+
+        public init(i: Double, ct: Double, cp: Double) {
+            self.i = i
+            self.ct = ct
+            self.cp = cp
+        }
+    }
+
+    public struct LMS: Equatable, Hashable, Sendable {
+        public var l: Double
+        public var m: Double
+        public var s: Double
+
+        public init(l: Double, m: Double, s: Double) {
+            self.l = l
+            self.m = m
+            self.s = s
+        }
+    }
+
+    public enum ColorLevels: Int32, Equatable, Hashable, Sendable {
+        case limited = 0
+        case full = 1
+    }
+
+    public enum OutputGamut: Int32, Equatable, Hashable, Sendable {
+        case rec709 = 0
+        case displayP3 = 1
+    }
+
+    public enum InputGammaMode: Int32, Equatable, Hashable, Sendable {
+        case srgbInverse = 0
+        case pqInverse = 1
+        case linear = 2
+    }
+
+    // Rec.2020-NCL luma coefficients
+    public static let bt2020Kr: Double = 0.2627
+    public static let bt2020Kg: Double = 0.6780
+    public static let bt2020Kb: Double = 0.0593
+
+    // SMPTE ST.2084 PQ EOTF / OETF constants
+    public static let pqM1: Double = 2610.0 / 16384.0
+    public static let pqM2: Double = (2523.0 / 4096.0) * 128.0
+    public static let pqC1: Double = 3424.0 / 4096.0
+    public static let pqC2: Double = (2413.0 / 4096.0) * 32.0
+    public static let pqC3: Double = (2392.0 / 4096.0) * 32.0
+
+    // ITU-R BT.2408 diffuse SDR reference white (203 nits) and ST.2084 peak (10,000 nits)
+    public static let referenceWhiteNits: Double = 203.0
+    public static let pqPeakNits: Double = 10_000.0
+
+    public init() {}
+
+    @inline(__always)
+    private static func clamp(_ x: Double, min lower: Double, max upper: Double) -> Double {
+        guard x.isFinite else { return lower }
+        return Swift.min(Swift.max(x, lower), upper)
+    }
+
+    /// sRGB / Display P3 electro-optical transfer function (display-encoded -> linear).
+    public static func srgbEotf(_ v: Double) -> Double {
+        let x = clamp(v, min: 0.0, max: 1.0)
+        if x <= 0.04045 {
+            return x / 12.92
+        }
+        return pow((x + 0.055) / 1.055, 2.4)
+    }
+
+    /// sRGB / Display P3 opto-electronic transfer function (linear -> display-encoded).
+    public static func srgbOetf(_ linear: Double) -> Double {
+        let x = clamp(linear, min: 0.0, max: 1.0)
+        if x <= 0.0031308 {
+            return 12.92 * x
+        }
+        return 1.055 * pow(x, 1.0 / 2.4) - 0.055
+    }
+
+    /// SMPTE ST.2084 PQ EOTF converting normalized PQ signal `[0, 1]` to linear optical light `[0, 1]` (1.0 = 10,000 nits).
+    public static func pqEotf(_ v: Double) -> Double {
+        let x = clamp(v, min: 0.0, max: 1.0)
+        if x <= 0.0 {
+            return 0.0
+        }
+        let p = pow(x, 1.0 / pqM2)
+        let num = p - pqC1
+        if num <= 0.0 {
+            return 0.0
+        }
+        let den = Swift.max(pqC2 - pqC3 * p, 1e-6)
+        return pow(num / den, 1.0 / pqM1)
+    }
+
+    /// SMPTE ST.2084 PQ OETF converting linear optical light `[0, 1]` (1.0 = 10,000 nits) to PQ signal `[0, 1]`.
+    public static func pqOetf(_ linear: Double) -> Double {
+        let x = clamp(linear, min: 0.0, max: 1.0)
+        if x <= 0.0 {
+            return 0.0
+        }
+        let y = pow(x, pqM1)
+        let ratio = (pqC1 + pqC2 * y) / Swift.max(1.0 + pqC3 * y, 1e-6)
+        if ratio <= 0.0 {
+            return 0.0
+        }
+        return pow(ratio, pqM2)
+    }
+
+    /// Step 1: Undo OpenGLES `ra_gl` display transfer & Rec.2020-NCL YCbCr-to-RGB matrix to recover
+    /// raw full-range Dolby Vision Profile 5 `(I in [0, 1], Ct in [-0.5, 0.5], Cp in [-0.5, 0.5])`.
+    /// When `gammaMode == .linear` (16-bit half-float `RGBA16F` FBO with direct PQ passthrough),
+    /// unclamped negative and `> 1.0` Rec.2020 components are preserved losslessly before matrix inversion.
+    public static func recoverIptFromBt2020Rgb(
+        _ rgb: RGB,
+        colorLevels: ColorLevels = .full,
+        gammaMode: InputGammaMode = .linear
+    ) -> IPT {
+        var r = rgb.r.isFinite ? rgb.r : 0.0
+        var g = rgb.g.isFinite ? rgb.g : 0.0
+        var b = rgb.b.isFinite ? rgb.b : 0.0
+
+        switch gammaMode {
+        case .srgbInverse:
+            let scale = referenceWhiteNits / pqPeakNits
+            r = pqOetf(srgbEotf(clamp(r, min: 0.0, max: 1.0)) * scale)
+            g = pqOetf(srgbEotf(clamp(g, min: 0.0, max: 1.0)) * scale)
+            b = pqOetf(srgbEotf(clamp(b, min: 0.0, max: 1.0)) * scale)
+        case .pqInverse:
+            r = pqOetf(clamp(r, min: 0.0, max: 1.0))
+            g = pqOetf(clamp(g, min: 0.0, max: 1.0))
+            b = pqOetf(clamp(b, min: 0.0, max: 1.0))
+        case .linear:
+            break
+        }
+
+        // Exact Rec.2020-NCL inverse (Kr = 0.2627, Kg = 0.6780, Kb = 0.0593)
+        let yRec = bt2020Kr * r + bt2020Kg * g + bt2020Kb * b
+        let cbRec = (b - yRec) / (2.0 * (1.0 - bt2020Kb))
+        let crRec = (r - yRec) / (2.0 * (1.0 - bt2020Kr))
+
+        let iVal: Double
+        let ctVal: Double
+        let cpVal: Double
+        if colorLevels == .limited {
+            // Undo mistaken limited/TV-range expansion back to full-range IPT-PQ-C2.
+            iVal = yRec * (219.0 / 255.0) + (16.0 / 255.0)
+            ctVal = cbRec * (224.0 / 255.0)
+            cpVal = crRec * (224.0 / 255.0)
+        } else {
+            iVal = yRec
+            ctVal = cbRec
+            cpVal = crRec
+        }
+
+        return IPT(
+            i: clamp(iVal, min: 0.0, max: 1.0),
+            ct: clamp(ctVal, min: -0.5, max: 0.5),
+            cp: clamp(cpVal, min: -0.5, max: 0.5)
+        )
+    }
+
+    /// Forward Rec.2020-NCL YCbCr-to-RGB helper useful for round-trip verification of Step 1.
+    public static func encodeBt2020RgbFromIpt(_ ipt: IPT) -> RGB {
+        let r = ipt.i + 2.0 * (1.0 - bt2020Kr) * ipt.cp
+        let g = ipt.i
+            - (2.0 * bt2020Kb * (1.0 - bt2020Kb) / bt2020Kg) * ipt.ct
+            - (2.0 * bt2020Kr * (1.0 - bt2020Kr) / bt2020Kg) * ipt.cp
+        let b = ipt.i + 2.0 * (1.0 - bt2020Kb) * ipt.ct
+        return RGB(r: r, g: g, b: b)
+    }
+
+    /// Step 2: Official Dolby Vision Profile 5 `IPT-PQ-C2 -> LMS'` matrix.
+    public static func iptPqC2ToLmsPq(_ ipt: IPT) -> LMS {
+        LMS(
+            l: ipt.i + 0.097569 * ipt.ct + 0.205226 * ipt.cp,
+            m: ipt.i - 0.113880 * ipt.ct + 0.133217 * ipt.cp,
+            s: ipt.i + 0.032615 * ipt.ct - 0.676890 * ipt.cp
+        )
+    }
+
+    /// Step 3: Apply ST.2084 PQ EOTF per cone channel `(L', M', S') -> linear optical (L, M, S)`.
+    public static func lmsPqToLinearLms(_ lmsPq: LMS) -> LMS {
+        LMS(
+            l: pqEotf(lmsPq.l),
+            m: pqEotf(lmsPq.m),
+            s: pqEotf(lmsPq.s)
+        )
+    }
+
+    /// Step 4: D65 Hunt-Pointer-Estevez `LMS -> Linear Display P3` / `Linear Rec.709` matrix
+    /// (unit row sums guarantee exact achromatic D65 gray-axis preservation).
+    public static func linearLmsToRgb(
+        _ lms: LMS,
+        outputGamut: OutputGamut = .displayP3,
+        scaleToReferenceWhite: Bool = true
+    ) -> RGB {
+        let r: Double
+        let g: Double
+        let b: Double
+        switch outputGamut {
+        case .rec709:
+            r = 5.43254354 * lms.l - 4.67884778 * lms.m + 0.24630424 * lms.s
+            g = -1.10515756 * lms.l + 2.31107418 * lms.m - 0.20591662 * lms.s
+            b = 0.02810373 * lms.l - 0.19465099 * lms.m + 1.16654726 * lms.s
+        case .displayP3:
+            r = 4.27185296 * lms.l - 3.43787080 * lms.m + 0.16601784 * lms.s
+            g = -0.88814381 * lms.l + 2.07904932 * lms.m - 0.19090551 * lms.s
+            b = 0.03838056 * lms.l - 0.08984477 * lms.m + 1.05146421 * lms.s
+        }
+        let gain = scaleToReferenceWhite ? (pqPeakNits / referenceWhiteNits) : 1.0
+        return RGB(r: r * gain, g: g * gain, b: b * gain)
+    }
+
+    /// Step 5a: Luminance-preserving soft gamut clamp and C1-smooth highlight knee roll-off
+    /// into `[0, targetPeak]` preserving skin tones and neutral grays without harsh clipping.
+    public static func toneMapHighlightKnee(
+        _ linearRgb: RGB,
+        outputGamut: OutputGamut = .displayP3,
+        edrHeadroom: Double = 1.0,
+        targetPeak: Double = 1.0
+    ) -> RGB {
+        var r = linearRgb.r.isFinite ? linearRgb.r : 0.0
+        var g = linearRgb.g.isFinite ? linearRgb.g : 0.0
+        var b = linearRgb.b.isFinite ? linearRgb.b : 0.0
+
+        // Soft luminance-preserving gamut compression for any negative out-of-gamut component.
+        let minCh = Swift.min(r, Swift.min(g, b))
+        if minCh < 0.0 {
+            let (wr, wg, wb): (Double, Double, Double) = (outputGamut == .rec709)
+                ? (0.2126, 0.7152, 0.0722)
+                : (0.22897456, 0.69173852, 0.07928691)
+            let lum = Swift.max(wr * r + wg * g + wb * b, 0.0)
+            let denom = Swift.max(lum - minCh, 1e-6)
+            let t = clamp(lum / denom, min: 0.0, max: 1.0)
+            r = lum + (r - lum) * t
+            g = lum + (g - lum) * t
+            b = lum + (b - lum) * t
+        }
+        r = Swift.max(r, 0.0)
+        g = Swift.max(g, 0.0)
+        b = Swift.max(b, 0.0)
+
+        let safePeak = Swift.max(0.1, targetPeak.isFinite ? targetPeak : 1.0)
+        let safeHeadroom = clamp(edrHeadroom, min: 1.0, max: 4.0)
+        let baseKnee = clamp(0.72 + 0.06 * log2(safeHeadroom), min: 0.72, max: 0.84)
+        let knee = Swift.min(baseKnee, safePeak * 0.90)
+
+        let peak = Swift.max(r, Swift.max(g, b))
+        if peak > knee && peak > 1e-6 {
+            let head = Swift.max(0.05, safePeak - knee)
+            let excess = peak - knee
+            let mappedPeak = knee + head * (excess / (head + excess))
+            let scale = mappedPeak / peak
+            r *= scale
+            g *= scale
+            b *= scale
+        }
+
+        return RGB(r: r, g: g, b: b)
+    }
+
+    /// Step 5b: Encode linear RGB using Display P3 / sRGB OETF into `[0, 1]`.
+    public static func encodeDisplayOetf(_ linearRgb: RGB) -> RGB {
+        RGB(
+            r: srgbOetf(linearRgb.r),
+            g: srgbOetf(linearRgb.g),
+            b: srgbOetf(linearRgb.b)
+        )
+    }
+
+    /// Reconstructs display-ready RGB directly from normalized Dolby Vision Profile 5 `(I, Ct, Cp)`
+    /// (`I in [0, 1]`, `Ct, Cp in [-0.5, 0.5]`) using Steps 2 -> 3 -> 4 -> 5.
+    public static func reconstructFromIpt(
+        _ ipt: IPT,
+        outputGamut: OutputGamut = .displayP3,
+        edrHeadroom: Double = 1.0,
+        targetPeak: Double = 1.0,
+        applyDisplayOetf: Bool = true
+    ) -> RGB {
+        let lmsPq = iptPqC2ToLmsPq(ipt)
+        let linearLms = lmsPqToLinearLms(lmsPq)
+        let linearRgb = linearLmsToRgb(linearLms, outputGamut: outputGamut, scaleToReferenceWhite: true)
+        let mapped = toneMapHighlightKnee(
+            linearRgb,
+            outputGamut: outputGamut,
+            edrHeadroom: edrHeadroom,
+            targetPeak: targetPeak
+        )
+        return applyDisplayOetf ? encodeDisplayOetf(mapped) : mapped
+    }
+
+    /// ITU-R BT.2390-9 perceptual Hermite EETF tone mapping in PQ domain (1:1 with `marcoBt2390ToneMapBt2020ToLinear203`).
+    /// Input: linear BT.2020 RGB normalized to `10,000 nits` (`1.0 == 10,000 nits`).
+    /// Output: linear BT.2020 RGB normalized to BT.2408 diffuse white (`1.0 == 203 nits`,
+    /// peak strictly bounded to `edrHeadroom`, preserving shadows and midtones with zero hard clipping).
+    public static func bt2390ToneMapBt2020ToLinear203(
+        _ linBt2020Norm: RGB,
+        sourcePeakNits: Double = 1000.0,
+        edrHeadroom: Double = 1.0
+    ) -> RGB {
+        let r = max(0.0, linBt2020Norm.r.isFinite ? linBt2020Norm.r : 0.0)
+        let g = max(0.0, linBt2020Norm.g.isFinite ? linBt2020Norm.g : 0.0)
+        let b = max(0.0, linBt2020Norm.b.isFinite ? linBt2020Norm.b : 0.0)
+        let maxRgb = max(r, max(g, b))
+        let lum = max(bt2020Kr * r + bt2020Kg * g + bt2020Kb * b, 0.0)
+        let eLin = max(maxRgb, lum)
+        guard eLin > 1e-7 else {
+            return RGB(r: 0.0, g: 0.0, b: 0.0)
+        }
+        let safeHeadroom = clamp(edrHeadroom.isFinite ? edrHeadroom : 1.0, min: 1.0, max: 4.0)
+        let safeTargetNits = clamp(referenceWhiteNits * safeHeadroom, min: 100.0, max: 4000.0)
+        let safeSourceNits = max(clamp(sourcePeakNits.isFinite ? sourcePeakNits : 1000.0, min: 400.0, max: 10_000.0), safeTargetNits)
+        if safeSourceNits <= safeTargetNits + 1.0 {
+            let capNorm = safeTargetNits / pqPeakNits
+            let scale = (eLin > capNorm) ? (capNorm / eLin) : 1.0
+            let gain = scale * (pqPeakNits / referenceWhiteNits)
+            return RGB(r: r * gain, g: g * gain, b: b * gain)
+        }
+        let srcPeakPq = pqOetf(safeSourceNits / pqPeakNits)
+        let dstPeakPq = pqOetf(safeTargetNits / pqPeakNits)
+        let maxLum = clamp(dstPeakPq / max(srcPeakPq, 1e-5), min: 0.1, max: 1.0)
+        let ks = max(0.0, 1.5 * maxLum - 0.5)
+        let e1 = clamp(pqOetf(clamp(eLin, min: 0.0, max: 1.0)) / max(srcPeakPq, 1e-5), min: 0.0, max: 1.0)
+        let e2: Double
+        if e1 >= ks {
+            let span = max(1.0 - ks, 1e-5)
+            let t = clamp((e1 - ks) / span, min: 0.0, max: 1.0)
+            let t2 = t * t
+            let t3 = t2 * t
+            e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks
+                + (t3 - 2.0 * t2 + t) * span
+                + (-2.0 * t3 + 3.0 * t2) * maxLum
+        } else {
+            e2 = e1
+        }
+        let mappedLinNorm = pqEotf(clamp(e2 * srcPeakPq, min: 0.0, max: 1.0))
+        let scale = mappedLinNorm / max(eLin, 1e-7)
+        let gain = scale * (pqPeakNits / referenceWhiteNits)
+        return RGB(r: r * gain, g: g * gain, b: b * gain)
+    }
+
+    /// Full Steps 1 -> 5 pipeline matching `marcoMpvFragment` on OpenGLES `ra_gl` BGRA output.
+    public static func reconstructFromRaGlRgb(
+        _ rgb: RGB,
+        colorLevels: ColorLevels = .full,
+        outputGamut: OutputGamut = .displayP3,
+        edrHeadroom: Double = 1.0,
+        gammaMode: InputGammaMode = .linear,
+        targetPeak: Double = 1.0,
+        applyDisplayOetf: Bool = true
+    ) -> RGB {
+        let ipt = recoverIptFromBt2020Rgb(rgb, colorLevels: colorLevels, gammaMode: gammaMode)
+        return reconstructFromIpt(
+            ipt,
+            outputGamut: outputGamut,
+            edrHeadroom: edrHeadroom,
+            targetPeak: targetPeak,
+            applyDisplayOetf: applyDisplayOetf
+        )
+    }
+}
+
+// MARK: - HDR / Dolby Vision Metal Composite Decision
+
+/// Target `CAMetalLayer.pixelFormat` resolved by `HdrCompositeDecision`.
+public enum HdrMetalPixelFormatChoice: String, Equatable, Sendable {
+    case bgra8Unorm
+    case rgba16Float
+}
+
+/// Target `CAMetalLayer.colorspace` resolved by `HdrCompositeDecision`.
+public enum HdrMetalColorSpaceChoice: String, Equatable, Sendable {
+    case sRGB
+    case displayP3
+    case extendedLinearDisplayP3
+    case itur2100PQ
+}
+
+/// Pure, UIKit-free input snapshot for resolving libmpv output targets, `CAMetalLayer`
+/// configuration, and Metal shader uniforms as a single atomic source of truth.
+public struct HdrCompositeInput: Equatable, Sendable {
+    public let isDolbyVisionProfile5: Bool
+    public let isNativeGpuNextActive: Bool
+    public let isHdrSignal: Bool
+    public let supportsEdr: Bool
+    public let supportsDisplayP3: Bool
+    public let hasHalfFloatPipeline: Bool
+    public let preferredToneMapping: IosHdrToneMappingMode
+    public let experimentalHdr10NativeEdr: Bool
+    public let isThermallyConstrained: Bool
+
+    public init(
+        isDolbyVisionProfile5: Bool,
+        isNativeGpuNextActive: Bool = false,
+        isHdrSignal: Bool,
+        supportsEdr: Bool,
+        supportsDisplayP3: Bool,
+        hasHalfFloatPipeline: Bool,
+        preferredToneMapping: IosHdrToneMappingMode = .auto,
+        experimentalHdr10NativeEdr: Bool = false,
+        isThermallyConstrained: Bool = false
+    ) {
+        self.isDolbyVisionProfile5 = isDolbyVisionProfile5
+        self.isNativeGpuNextActive = isNativeGpuNextActive
+        self.isHdrSignal = isHdrSignal
+        self.supportsEdr = supportsEdr
+        self.supportsDisplayP3 = supportsDisplayP3
+        self.hasHalfFloatPipeline = hasHalfFloatPipeline
+        self.preferredToneMapping = preferredToneMapping
+        self.experimentalHdr10NativeEdr = experimentalHdr10NativeEdr
+        self.isThermallyConstrained = isThermallyConstrained
+    }
+}
+
+/// Atomic single-source-of-truth decision pairing explicit libmpv color target properties,
+/// `CAMetalLayer` pixel format/colorspace/EDR flags, and Metal shader uniforms derived
+/// strictly from explicit `mpvTargetPrim` / `mpvTargetTrc` (never from `video-out-params`).
+public struct HdrCompositeDecision: Equatable, Sendable {
+    // Explicit libmpv color properties
+    public let mpvTargetPrim: String
+    public let mpvTargetTrc: String
+    public let mpvToneMapping: String
+    public let mpvGamutMappingMode: String
+    public let mpvHdrComputePeak: String
+    public let mpvTargetColorspaceHint: String
+
+    // CAMetalLayer configuration
+    public let pixelFormat: HdrMetalPixelFormatChoice
+    public let colorSpace: HdrMetalColorSpaceChoice
+    public let wantsExtendedDynamicRangeContent: Bool
+
+    // Metal shader uniforms derived exclusively from explicit mpv targets
+    public let shaderMode: Int32
+    public let shaderOutputTransfer: Int32
+    public let shaderGammaMode: Float
+    public let shaderSourcePrimaries: Int32
+    public let shaderOutputGamut: Int32
+
+    public init(
+        mpvTargetPrim: String,
+        mpvTargetTrc: String,
+        mpvToneMapping: String,
+        mpvGamutMappingMode: String,
+        mpvHdrComputePeak: String,
+        mpvTargetColorspaceHint: String,
+        pixelFormat: HdrMetalPixelFormatChoice,
+        colorSpace: HdrMetalColorSpaceChoice,
+        wantsExtendedDynamicRangeContent: Bool,
+        shaderMode: Int32,
+        shaderOutputTransfer: Int32,
+        shaderGammaMode: Float,
+        shaderSourcePrimaries: Int32,
+        shaderOutputGamut: Int32
+    ) {
+        self.mpvTargetPrim = mpvTargetPrim
+        self.mpvTargetTrc = mpvTargetTrc
+        self.mpvToneMapping = mpvToneMapping
+        self.mpvGamutMappingMode = mpvGamutMappingMode
+        self.mpvHdrComputePeak = mpvHdrComputePeak
+        self.mpvTargetColorspaceHint = mpvTargetColorspaceHint
+        self.pixelFormat = pixelFormat
+        self.colorSpace = colorSpace
+        self.wantsExtendedDynamicRangeContent = wantsExtendedDynamicRangeContent
+        self.shaderMode = shaderMode
+        self.shaderOutputTransfer = shaderOutputTransfer
+        self.shaderGammaMode = shaderGammaMode
+        self.shaderSourcePrimaries = shaderSourcePrimaries
+        self.shaderOutputGamut = shaderOutputGamut
+    }
+
+    /// Maps an explicit `target-trc` property value to `ColorUniforms.gammaMode`.
+    /// Never fed from `video-out-params/gamma`.
+    public static func shaderGammaMode(forExplicitTargetTrc targetTrc: String) -> Float {
+        switch targetTrc.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "pq", "st2084", "smpte2084":
+            return 1.0
+        case "linear":
+            return 2.0
+        case "hlg", "arib-std-b67":
+            return 3.0
+        case "srgb", "bt.1886", "gamma2.2":
+            return 0.0
+        default:
+            return 0.0
+        }
+    }
+
+    /// Maps an explicit `target-prim` property value to `ColorUniforms.sourcePrimaries`.
+    /// Never fed from `video-out-params/primaries`.
+    public static func shaderSourcePrimaries(forExplicitTargetPrim targetPrim: String) -> Int32 {
+        switch targetPrim.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "bt.2020":
+            return 2
+        case "display-p3", "dci-p3", "apple":
+            return 1
+        case "bt.709":
+            return 0
+        default:
+            return 0
+        }
+    }
+
+    public static func resolve(_ input: HdrCompositeInput) -> HdrCompositeDecision {
+        let effectiveToneMapping: String
+        if input.preferredToneMapping == .auto {
+            effectiveToneMapping = input.isThermallyConstrained ? "hable" : "bt.2390"
+        } else {
+            effectiveToneMapping = input.preferredToneMapping.mpvToneMapping
+        }
+
+        // Case 1: Dolby Vision Profile 5 IPT-PQ-C2 custom Metal reconstruction (OpenGLES ra_gl).
+        // On EDR displays, target `.extendedLinearDisplayP3` (1.0 == 203 nits BT.2408 diffuse white)
+        // with ITU-R BT.2390-9 perceptual EETF bound to live `UIScreen.currentEDRHeadroom` rather than
+        // un-tonemapped `.itur2100PQ` (which maps 100 nits -> 1.0 and hard-clips highlights above headroom).
+        if input.isDolbyVisionProfile5 && !input.isNativeGpuNextActive {
+            if input.supportsEdr && input.hasHalfFloatPipeline {
+                return HdrCompositeDecision(
+                    mpvTargetPrim: "auto",
+                    mpvTargetTrc: "auto",
+                    mpvToneMapping: "clip",
+                    mpvGamutMappingMode: "clip",
+                    mpvHdrComputePeak: "no",
+                    mpvTargetColorspaceHint: "no",
+                    pixelFormat: .rgba16Float,
+                    colorSpace: .extendedLinearDisplayP3,
+                    wantsExtendedDynamicRangeContent: true,
+                    shaderMode: 1,
+                    shaderOutputTransfer: 1,
+                    shaderGammaMode: 2.0,
+                    shaderSourcePrimaries: 2,
+                    shaderOutputGamut: 1
+                )
+            }
+            return HdrCompositeDecision(
+                mpvTargetPrim: "auto",
+                mpvTargetTrc: "auto",
+                mpvToneMapping: "clip",
+                mpvGamutMappingMode: "clip",
+                mpvHdrComputePeak: "no",
+                mpvTargetColorspaceHint: "no",
+                pixelFormat: .bgra8Unorm,
+                colorSpace: input.supportsDisplayP3 ? .displayP3 : .sRGB,
+                wantsExtendedDynamicRangeContent: false,
+                shaderMode: 1,
+                shaderOutputTransfer: 0,
+                shaderGammaMode: 2.0,
+                shaderSourcePrimaries: 2,
+                shaderOutputGamut: input.supportsDisplayP3 ? 1 : 0
+            )
+        }
+
+        // Case 2: Non-DV5 HDR10/HLG with experimental native EDR enabled on EDR-capable hardware.
+        if input.isHdrSignal
+            && input.experimentalHdr10NativeEdr
+            && input.supportsEdr
+            && input.hasHalfFloatPipeline
+        {
+            let targetPrim = "bt.2020"
+            let targetTrc = "pq"
+            return HdrCompositeDecision(
+                mpvTargetPrim: targetPrim,
+                mpvTargetTrc: targetTrc,
+                mpvToneMapping: "clip",
+                mpvGamutMappingMode: "perceptual",
+                mpvHdrComputePeak: "no",
+                mpvTargetColorspaceHint: input.isNativeGpuNextActive ? "yes" : "no",
+                pixelFormat: .rgba16Float,
+                colorSpace: .extendedLinearDisplayP3,
+                wantsExtendedDynamicRangeContent: true,
+                shaderMode: 0,
+                shaderOutputTransfer: 1,
+                shaderGammaMode: Self.shaderGammaMode(forExplicitTargetTrc: targetTrc),
+                shaderSourcePrimaries: Self.shaderSourcePrimaries(forExplicitTargetPrim: targetPrim),
+                shaderOutputGamut: 1
+            )
+        }
+
+        // Case 3: Default Non-DV5 HDR10/HLG (macOS-aligned BT.2390 / perceptual tone-mapping to display sRGB/P3) & SDR.
+        let targetPrim = input.supportsDisplayP3 ? "display-p3" : "bt.709"
+        let targetTrc = "srgb"
+        return HdrCompositeDecision(
+            mpvTargetPrim: targetPrim,
+            mpvTargetTrc: targetTrc,
+            mpvToneMapping: effectiveToneMapping,
+            mpvGamutMappingMode: "perceptual",
+            mpvHdrComputePeak: "no",
+            mpvTargetColorspaceHint: "no",
+            pixelFormat: .bgra8Unorm,
+            colorSpace: input.supportsDisplayP3 ? .displayP3 : .sRGB,
+            wantsExtendedDynamicRangeContent: false,
+            shaderMode: 0,
+            shaderOutputTransfer: 0,
+            shaderGammaMode: Self.shaderGammaMode(forExplicitTargetTrc: targetTrc),
+            shaderSourcePrimaries: Self.shaderSourcePrimaries(forExplicitTargetPrim: targetPrim),
+            shaderOutputGamut: input.supportsDisplayP3 ? 1 : 0
+        )
+    }
+}
+
 
 

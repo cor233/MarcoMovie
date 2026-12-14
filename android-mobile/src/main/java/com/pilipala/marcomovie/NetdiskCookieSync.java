@@ -1009,17 +1009,22 @@ final class NetdiskCookieSync {
             int localProxyPort,
             String scope) {
         if (vault == null || vault.isEmpty()) return rawExt;
-        if (rawExt == null && isWoggGuard(siteApi) && localProxyPort > 0 && !scope.isEmpty()
+        if (rawExt == null
+                && isWoggGuard(siteApi)
+                && localProxyPort > 0
+                && !scope.isEmpty()
                 && hasCloudDriveAccount(vault)) rawExt = new JSONObject();
         if (rawExt == null) return null;
         Object enriched = enrichExtObject(rawExt, siteName, siteApi, vault);
         if (localProxyPort <= 0) return enriched;
         if (enriched instanceof String) {
-            return rewriteExtStringForRuntime((String) enriched, siteApi, localProxyPort, scope, vault);
+            return rewriteExtStringForRuntime(
+                    (String) enriched, siteApi, localProxyPort, scope, vault);
         }
         if (enriched instanceof JSONObject) {
             String rewritten =
-                    rewriteExtStringForRuntime(enriched.toString(), siteApi, localProxyPort, scope, vault);
+                    rewriteExtStringForRuntime(
+                            enriched.toString(), siteApi, localProxyPort, scope, vault);
             try {
                 return new JSONObject(rewritten);
             } catch (Throwable ignored) {
@@ -1027,6 +1032,32 @@ final class NetdiskCookieSync {
             }
         }
         return enriched;
+    }
+
+    // This release of Pan reads the Baidu field as a file URL during spider.init().
+    private static final String PAN_FILE_ADAPTER_SHA256 =
+            "767edff08eb9cd63c69e3a82059cd5b4cbed082d5aa377370c9f857fe00de6dd";
+
+    static boolean isPanFileAdapter(String digest, Class<?> type) {
+        if (!PAN_FILE_ADAPTER_SHA256.equals(digest)) return false;
+        for (; type != null; type = type.getSuperclass()) {
+            if ("com.github.catvod.spider.Pan".equals(type.getName())) return true;
+        }
+        return false;
+    }
+
+    static Object panBaiduExt(Object ext, String scope, Map<String, String> authorized, int port) {
+        if (scope.isEmpty()
+                || port <= 0
+                || !isValidCredentialForDrive("baidu", authorized.get("baidu"))) return ext;
+        try {
+            String raw = ext == null ? "" : ext.toString().trim();
+            JSONObject json = raw.isEmpty() ? new JSONObject() : new JSONObject(raw);
+            json.put("baidu", grantUrl(SCOPED_ACCOUNT_PATH + scope + "/baidu", port));
+            return json;
+        } catch (org.json.JSONException unsupported) {
+            return ext;
+        }
     }
 
     static boolean extNeedsLocalFileProxy(Object rawExt) {
@@ -1050,7 +1081,11 @@ final class NetdiskCookieSync {
     }
 
     private static String rewriteExtStringForRuntime(
-            String raw, String siteApi, int localProxyPort, String scope, Map<String, String> vault) {
+            String raw,
+            String siteApi,
+            int localProxyPort,
+            String scope,
+            Map<String, String> vault) {
         if (raw == null || localProxyPort <= 0) return raw;
         String trimmed = raw.trim();
         if (trimmed.isEmpty()) return raw;
@@ -1069,9 +1104,7 @@ final class NetdiskCookieSync {
                     if (!(v instanceof String) && !(accountField && isWoggGuard(siteApi))) continue;
                     String s = v instanceof String ? (String) v : "";
                     String mapped;
-                    if (accountField
-                            && !scope.isEmpty()
-                            && hasCloudDriveAccount(vault)) {
+                    if (accountField && !scope.isEmpty() && hasCloudDriveAccount(vault)) {
                         mapped =
                                 grantUrl(
                                         SCOPED_ACCOUNT_PATH + scope + "/cloud-drive.json",
@@ -1086,10 +1119,15 @@ final class NetdiskCookieSync {
                 }
                 // Some WoGGGuard subscription variants omit the optional login configuration.
                 // Supply it at runtime after consent so the spider can use the existing account.
-                if (isWoggGuard(siteApi) && !scope.isEmpty() && hasCloudDriveAccount(vault)
+                if (isWoggGuard(siteApi)
+                        && !scope.isEmpty()
+                        && hasCloudDriveAccount(vault)
                         && !hasAccountField) {
-                    obj.put("Cloud-drive", grantUrl(
-                            SCOPED_ACCOUNT_PATH + scope + "/cloud-drive.json", localProxyPort));
+                    obj.put(
+                            "Cloud-drive",
+                            grantUrl(
+                                    SCOPED_ACCOUNT_PATH + scope + "/cloud-drive.json",
+                                    localProxyPort));
                     changed = true;
                 }
                 return changed ? obj.toString() : raw;
@@ -1620,8 +1658,12 @@ final class NetdiskCookieSync {
 
     // An offline child of a still-subscribed depot can retain its exact previous grants.
     // A removed depot, changed account or newly seen site must be evaluated again.
-    static Set<String> depotGrantRecords(Set<String> subscribed, Map<String, Cms.Config> loaded,
-            Set<String> previous, boolean sameAccounts, Set<String> allowed) {
+    static Set<String> depotGrantRecords(
+            Set<String> subscribed,
+            Map<String, Cms.Config> loaded,
+            Set<String> previous,
+            boolean sameAccounts,
+            Set<String> allowed) {
         Set<String> records = new LinkedHashSet<>();
         Set<String> unavailable = new LinkedHashSet<>();
         for (String address : subscribed) {
@@ -1715,8 +1757,14 @@ final class NetdiskCookieSync {
             List<Cms.Config> subscriptions = new ArrayList<>();
             Map<String, Cms.Config> depots = new LinkedHashMap<>();
             List<String> activeDepotOrderUrls = new ArrayList<>();
-            Set<String> subscribedDepots = collectAllSubscriptionsAndDepots(
-                    a, config, fetchUncachedDepots, subscriptions, depots, activeDepotOrderUrls);
+            Set<String> subscribedDepots =
+                    collectAllSubscriptionsAndDepots(
+                            a,
+                            config,
+                            fetchUncachedDepots,
+                            subscriptions,
+                            depots,
+                            activeDepotOrderUrls);
             depots.keySet().retainAll(subscribedDepots);
 
             List<Cms.Config> allConfigs = new ArrayList<>(subscriptions);
@@ -1770,9 +1818,15 @@ final class NetdiskCookieSync {
             for (Map.Entry<String, String> entry : unified.entrySet()) {
                 accounts.add(sha256(entry.getKey() + ":" + entry.getValue()));
             }
-            Set<String> depotRecords = depotGrantRecords(subscribedDepots, depots,
-                    vaultSp.getStringSet("shared_depot_scopes", Collections.emptySet()),
-                    accounts.equals(vaultSp.getStringSet("shared_accounts", Collections.emptySet())), allowed);
+            Set<String> depotRecords =
+                    depotGrantRecords(
+                            subscribedDepots,
+                            depots,
+                            vaultSp.getStringSet("shared_depot_scopes", Collections.emptySet()),
+                            accounts.equals(
+                                    vaultSp.getStringSet(
+                                            "shared_accounts", Collections.emptySet())),
+                            allowed);
             vaultSp.edit()
                     .putStringSet("shared_sites", allowed)
                     .putStringSet("shared_accounts", accounts)
@@ -1893,11 +1947,22 @@ final class NetdiskCookieSync {
                 rewriteSiteExtForRuntime(
                         site.ext, site.name, site.api, values, ProxyAddress.port, scope);
         if (site.api != null && site.api.toLowerCase(Locale.ROOT).contains("wogg")) {
-            AppLog.i("CloudPlayback", "adapter=" + (site.api.matches("csp_[A-Za-z0-9_]{1,72}") ? site.api : "other")
-                    + " quarkShared=" + values.containsKey("quark")
-                    + " extShape=" + (site.ext instanceof JSONObject ? "object" : site.ext == null ? "none" : "text")
-                    + " accountFile=" + String.valueOf(runtimeExt).replace("\\/", "/").contains(SCOPED_ACCOUNT_PATH)
-                    + " wexPrefs=" + usesWexPreferences(site));
+            AppLog.i(
+                    "CloudPlayback",
+                    "adapter="
+                            + (site.api.matches("csp_[A-Za-z0-9_]{1,72}") ? site.api : "other")
+                            + " quarkShared="
+                            + values.containsKey("quark")
+                            + " extShape="
+                            + (site.ext instanceof JSONObject
+                                    ? "object"
+                                    : site.ext == null ? "none" : "text")
+                            + " accountFile="
+                            + String.valueOf(runtimeExt)
+                                    .replace("\\/", "/")
+                                    .contains(SCOPED_ACCOUNT_PATH)
+                            + " wexPrefs="
+                            + usesWexPreferences(site));
         }
         return runtimeExt == site.ext ? site : site.withRuntimeExt(runtimeExt);
     }

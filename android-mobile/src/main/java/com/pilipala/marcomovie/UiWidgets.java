@@ -159,6 +159,16 @@ final class UiWidgets {
         LinearLayout panel = a.vertical();
         panel.setPadding(0, a.dp(2), 0, a.dp(6));
 
+        final EditText customNameInput = new EditText(a);
+        customNameInput.setTag("import-custom-name");
+        customNameInput.setHint("自定义订阅名称（选填，留空自动命名）");
+        customNameInput.setHintTextColor(p.textTertiary);
+        customNameInput.setTextColor(p.textPrimary);
+        customNameInput.setTextSize(14f);
+        customNameInput.setSingleLine(true);
+        customNameInput.setPadding(a.dp(14), a.dp(11), a.dp(14), a.dp(11));
+        customNameInput.setBackground(MobileTheme.subtleBg(a, 14));
+
         final String detectedClip = readClipboardImportCandidate(a);
         if (detectedClip != null) {
             String kind = classifyImportCandidate(detectedClip);
@@ -204,8 +214,9 @@ final class UiWidgets {
 
             clipCard.setOnClickListener(
                     v -> {
+                        String chosenName = customNameInput.getText().toString().trim();
                         if (handleRef[0] != null) handleRef[0].dismiss();
-                        importTextOrUrl(a, detectedClip);
+                        importTextOrUrl(a, detectedClip, chosenName);
                     });
             panel.addView(clipCard, new LinearLayout.LayoutParams(-1, -2));
             a.gap(panel, 14);
@@ -228,6 +239,8 @@ final class UiWidgets {
             input.setSelection(savedOrigin.length());
         }
         panel.addView(input, new LinearLayout.LayoutParams(-1, -2));
+        a.gap(panel, 8);
+        panel.addView(customNameInput, new LinearLayout.LayoutParams(-1, -2));
         a.gap(panel, 10);
 
         TextView submitBtn = a.text("导入输入内容", 14.5f, p.accentOnFill);
@@ -245,8 +258,9 @@ final class UiWidgets {
                         a.toast("请输入配置网址或先复制影视源链接");
                         return;
                     }
+                    String chosenName = customNameInput.getText().toString().trim();
                     if (handleRef[0] != null) handleRef[0].dismiss();
-                    importTextOrUrl(a, raw);
+                    importTextOrUrl(a, raw, chosenName);
                 });
         panel.addView(submitBtn, new LinearLayout.LayoutParams(-1, -2));
         a.gap(panel, 14);
@@ -261,8 +275,9 @@ final class UiWidgets {
                             "从剪贴板粘贴导入",
                             null,
                             () -> {
+                                String chosenName = customNameInput.getText().toString().trim();
                                 if (handleRef[0] != null) handleRef[0].dismiss();
-                                pasteConfigFromClipboard(a);
+                                pasteConfigFromClipboard(a, chosenName);
                             }));
         }
         rows.add(
@@ -271,7 +286,7 @@ final class UiWidgets {
                         MobileIcons.IC_FOLDER,
                         0xFF10B981,
                         "选择本地文件或压缩包",
-                        ".json / .zip",
+                        "支持多选 · 自定义名称",
                         () -> {
                             if (handleRef[0] != null) handleRef[0].dismiss();
                             a.pickConfig();
@@ -324,6 +339,10 @@ final class UiWidgets {
     }
 
     static void pasteConfigFromClipboard(MainActivity a) {
+        pasteConfigFromClipboard(a, null);
+    }
+
+    static void pasteConfigFromClipboard(MainActivity a, String customName) {
         ClipboardManager cm = (ClipboardManager) a.getSystemService(Context.CLIPBOARD_SERVICE);
         String text = "";
         if (cm != null && cm.hasPrimaryClip()) {
@@ -336,7 +355,7 @@ final class UiWidgets {
             a.toast("剪贴板为空，请先复制配置网址或源码内容");
             return;
         }
-        importTextOrUrl(a, text);
+        importTextOrUrl(a, text, customName);
     }
 
     static byte[] fetchZipBytes(String address) throws Exception {
@@ -434,7 +453,12 @@ final class UiWidgets {
     }
 
     static void importTextOrUrl(MainActivity a, String rawInput) {
+        importTextOrUrl(a, rawInput, null);
+    }
+
+    static void importTextOrUrl(MainActivity a, String rawInput, String customName) {
         final String pasted = rawInput == null ? "" : rawInput.trim();
+        final String cleanCustomName = customName == null ? "" : customName.trim();
         if (pasted.isEmpty()) {
             a.toast("请输入有效的配置网址或源码内容");
             return;
@@ -465,7 +489,8 @@ final class UiWidgets {
                                                 return;
                                             }
                                             try {
-                                                SourceController.applyLocalPackage(a, pkg);
+                                                SourceController.applyLocalPackage(
+                                                        a, pkg, cleanCustomName);
                                             } catch (Exception ex) {
                                                 a.toast("保存配置失败：" + a.message(ex));
                                             }
@@ -501,7 +526,13 @@ final class UiWidgets {
                                             return;
                                         }
                                         try {
-                                            a.saveConfig(parsed, savedOrigin);
+                                            SourceController.saveConfig(
+                                                    a,
+                                                    parsed,
+                                                    savedOrigin,
+                                                    null,
+                                                    cleanCustomName,
+                                                    null);
                                         } catch (Exception ex) {
                                             a.toast("保存配置失败：" + a.message(ex));
                                         }
@@ -530,6 +561,7 @@ final class UiWidgets {
         private final MainActivity a;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private boolean checked;
+        private boolean forceDarkSurface;
         private float progress;
         private ValueAnimator animator;
 
@@ -540,6 +572,13 @@ final class UiWidgets {
             this.progress = initialChecked ? 1f : 0f;
             setClickable(false);
             setFocusable(false);
+        }
+
+        void setForceDarkSurface(boolean darkSurface) {
+            if (this.forceDarkSurface != darkSurface) {
+                this.forceDarkSurface = darkSurface;
+                invalidate();
+            }
         }
 
         boolean isChecked() {
@@ -600,7 +639,7 @@ final class UiWidgets {
             } else {
                 MobileTheme.Palette p = MobileTheme.of(a);
                 onColor = p.accent;
-                offColor = p.isDark ? 0xff323644 : 0xffd5dae4;
+                offColor = forceDarkSurface ? 0x42ffffff : (p.isDark ? 0xff323644 : 0xffd5dae4);
             }
             int trackColor = blendColor(offColor, onColor, progress);
             paint.setStyle(Paint.Style.FILL);
@@ -608,10 +647,12 @@ final class UiWidgets {
             RectF trackRect = new RectF(0, 0, w, h);
             c.drawRoundRect(trackRect, radius, radius, paint);
 
-            if (tv && progress < 0.95f) {
+            if ((tv || forceDarkSurface) && progress < 0.95f) {
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeWidth(Math.max(1f, a.dp(0.8f)));
-                paint.setColor(blendColor(0x2effffff, 0x00ffffff, progress));
+                paint.setColor(
+                        blendColor(
+                                forceDarkSurface ? 0x26ffffff : 0x2effffff, 0x00ffffff, progress));
                 float inset = paint.getStrokeWidth() / 2f;
                 c.drawRoundRect(
                         new RectF(inset, inset, w - inset, h - inset), radius, radius, paint);

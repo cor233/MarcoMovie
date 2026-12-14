@@ -60,6 +60,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.headers.get("X-Emby-Token") != "fixture-token":
             errors.append("missing authorization")
+        if path == "/media/emby/Videos/e1/stream":
+            if self.headers.get("Range") != "bytes=0-1" or parse_qs(urlsplit(self.path).query).get("PlaySessionId") != ["session-m1"]:
+                errors.append("media range/session")
+            self.send_response(206)
+            self.send_header("Content-Range", "bytes 0-1/2")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(bytes([42, 43]))
+            return
         if path.endswith("/Views"):
             self.reply({"Items": [{"Id": "v1", "Name": "Library"}]})
         elif path.endswith("/Items"):

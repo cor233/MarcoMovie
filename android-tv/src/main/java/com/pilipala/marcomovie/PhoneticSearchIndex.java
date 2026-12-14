@@ -478,8 +478,14 @@ public final class PhoneticSearchIndex {
                 out,
                 (x, y) -> {
                     if (pinyinInput) {
-                        boolean chineseX = !x.isEmpty() && Character.UnicodeBlock.of(x.charAt(0)) == Character.UnicodeBlock.CJK_UNIFIED_IDEOGRAPHS;
-                        boolean chineseY = !y.isEmpty() && Character.UnicodeBlock.of(y.charAt(0)) == Character.UnicodeBlock.CJK_UNIFIED_IDEOGRAPHS;
+                        boolean chineseX =
+                                !x.isEmpty()
+                                        && Character.UnicodeBlock.of(x.charAt(0))
+                                                == Character.UnicodeBlock.CJK_UNIFIED_IDEOGRAPHS;
+                        boolean chineseY =
+                                !y.isEmpty()
+                                        && Character.UnicodeBlock.of(y.charAt(0))
+                                                == Character.UnicodeBlock.CJK_UNIFIED_IDEOGRAPHS;
                         if (chineseX != chineseY) return chineseX ? -1 : 1;
                     }
                     int rank = Integer.compare(ranks.get(y), ranks.get(x));

@@ -302,7 +302,7 @@ struct MarcoEmbyConnectSheet: View {
 
   @State private var useHttps = true
   @State private var host = ""
-  @State private var port = "8096"
+  @State private var port = ""
   @State private var subPath = ""
   @State private var username = ""
   @State private var password = ""
@@ -342,9 +342,17 @@ struct MarcoEmbyConnectSheet: View {
             Text("HTTP").tag(false)
           }
           .pickerStyle(.segmented)
+          .onChange(of: useHttps) { _, nextHttps in
+            let trimmed = port.trimmingCharacters(in: .whitespacesAndNewlines)
+            if nextHttps && trimmed == "8096" {
+              port = ""
+            } else if !nextHttps && trimmed == "443" {
+              port = ""
+            }
+          }
 
-          TextField("主机地址", text: $host, prompt: Text("例如：media.local 或服务器域名"))
-          TextField("端口", text: $port, prompt: Text("8096"))
+          TextField("主机地址", text: $host, prompt: Text("例如：media.local 或完整 https:// 域名"))
+          TextField("端口", text: $port, prompt: Text(useHttps ? "留空默认 443（HTTPS 常见 443 / 8920）" : "留空默认 8096"))
           TextField("子路径（可选）", text: $subPath, prompt: Text("例如：/emby，无则留空"))
         }
 
@@ -514,6 +522,137 @@ private struct MarcoSubscriptionProbeBanner: View {
 }
 
 @MainActor
+struct MarcoEditSubscriptionSheet: View {
+  @ObservedObject var store: MarcoAppStore
+  let subscription: MarcoSubscription
+  @Environment(\.dismiss) private var dismiss
+
+  @State private var nameText: String
+  @State private var urlText: String
+  @State private var groupText: String
+  @State private var isPrivate: Bool
+  @State private var isSaving = false
+
+  private var isEmby: Bool {
+    subscription.format.lowercased() == "emby"
+  }
+
+  private var initialSourceUrl: String {
+    !subscription.warehouseUrl.isEmpty ? subscription.warehouseUrl : subscription.url
+  }
+
+  private var canSave: Bool {
+    guard !isSaving else { return false }
+    let trimmedName = nameText.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedUrl = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+    if isEmby {
+      return !trimmedName.isEmpty
+    }
+    return !trimmedName.isEmpty || !trimmedUrl.isEmpty
+  }
+
+  init(store: MarcoAppStore, subscription: MarcoSubscription) {
+    _store = ObservedObject(wrappedValue: store)
+    self.subscription = subscription
+    let sourceUrl = !subscription.warehouseUrl.isEmpty ? subscription.warehouseUrl : subscription.url
+    _nameText = State(initialValue: subscription.name)
+    _urlText = State(initialValue: sourceUrl)
+    _groupText = State(initialValue: subscription.group.isEmpty ? "默认分组" : subscription.group)
+    _isPrivate = State(initialValue: subscription.isPrivate)
+  }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      HStack {
+        Label("编辑配置订阅", systemImage: "pencil.circle.fill")
+          .font(.headline)
+        Spacer()
+        Button {
+          dismiss()
+        } label: {
+          Image(systemName: "xmark.circle.fill")
+            .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
+      }
+      .padding(18)
+
+      Divider()
+
+      Form {
+        Section("基本信息") {
+          TextField("订阅名称", text: $nameText, prompt: Text("输入自定义显示名称"))
+          TextField("所属分组", text: $groupText, prompt: Text("默认分组"))
+          Toggle("保存至隐私空间（仅解锁隐私空间后可见）", isOn: $isPrivate)
+        }
+
+        if !isEmby {
+          Section("在线订阅链接") {
+            TextField(
+              "订阅地址（HTTP / HTTPS）",
+              text: $urlText,
+              prompt: Text("输入新的配置源链接，留空则仅修改名称与分组")
+            )
+            Text("修改在线链接后会自动重新拉取并解析新配置；若拉取失败，原订阅内容将保持不变。")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+          }
+        }
+      }
+      .formStyle(.grouped)
+
+      Divider()
+
+      HStack {
+        Spacer()
+        Button("取消") {
+          dismiss()
+        }
+        .keyboardShortcut(.cancelAction)
+
+        Button {
+          submitSave()
+        } label: {
+          if isSaving {
+            ProgressView().controlSize(.small)
+          } else {
+            Text("保存修改")
+          }
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(!canSave)
+        .keyboardShortcut(.defaultAction)
+      }
+      .padding(16)
+    }
+    .frame(width: 520, height: isEmby ? 320 : 410)
+  }
+
+  private func submitSave() {
+    isSaving = true
+    let trimmedName = nameText.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedUrl = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedGroup = groupText.trimmingCharacters(in: .whitespacesAndNewlines)
+    let urlParam: String? = (!isEmby && !trimmedUrl.isEmpty && trimmedUrl != initialSourceUrl)
+      ? trimmedUrl
+      : nil
+    Task {
+      let ok = await store.updateSubscription(
+        id: subscription.id,
+        name: trimmedName.isEmpty ? nil : trimmedName,
+        url: urlParam,
+        group: trimmedGroup.isEmpty ? "默认分组" : trimmedGroup,
+        isPrivate: isPrivate
+      )
+      isSaving = false
+      if ok {
+        dismiss()
+      }
+    }
+  }
+}
+
+@MainActor
 struct MarcoSubscriptionManagerSheet: View {
   @ObservedObject var store: MarcoAppStore
   @ObservedObject private var probeStore: MarcoSiteProbeStore
@@ -522,6 +661,11 @@ struct MarcoSubscriptionManagerSheet: View {
   @State private var isRefreshingAll = false
   @State private var refreshingId: String?
   @State private var activeTab: String = "subscriptions"
+  @State private var editingSubscription: MarcoSubscription?
+  @State private var isSelectionMode = false
+  @State private var selectedIds: Set<String> = []
+  @State private var showBatchDeleteConfirm = false
+  @State private var isBatchDeleting = false
 
   init(store: MarcoAppStore) {
     _store = ObservedObject(wrappedValue: store)
@@ -545,6 +689,10 @@ struct MarcoSubscriptionManagerSheet: View {
     }
   }
 
+  private var allSelected: Bool {
+    !store.subscriptions.isEmpty && store.subscriptions.allSatisfy { selectedIds.contains($0.id) }
+  }
+
   var body: some View {
     VStack(spacing: 0) {
       HStack(spacing: 10) {
@@ -559,10 +707,31 @@ struct MarcoSubscriptionManagerSheet: View {
 
         Spacer()
 
+        if activeTab != "connectivity" && !store.subscriptions.isEmpty {
+          Button {
+            withAnimation(.easeInOut(duration: 0.16)) {
+              isSelectionMode.toggle()
+              if !isSelectionMode {
+                selectedIds.removeAll()
+              }
+            }
+          } label: {
+            Label(
+              isSelectionMode ? "退出多选" : "多选",
+              systemImage: isSelectionMode ? "checkmark.circle.fill" : "checklist"
+            )
+          }
+          .buttonStyle(.bordered)
+        }
+
         Button {
           let nextTab = activeTab == "connectivity" ? "subscriptions" : "connectivity"
           withAnimation(.easeInOut(duration: 0.16)) {
             activeTab = nextTab
+            if nextTab == "connectivity" {
+              isSelectionMode = false
+              selectedIds.removeAll()
+            }
           }
           if nextTab == "connectivity"
               && probeStore.results.isEmpty
@@ -667,7 +836,29 @@ struct MarcoSubscriptionManagerSheet: View {
       Divider()
 
       HStack {
-        if !store.removedSiteKeys.isEmpty {
+        if isSelectionMode && activeTab != "connectivity" {
+          Button(allSelected ? "取消全选" : "全选 (\(store.subscriptions.count))") {
+            if allSelected {
+              selectedIds.removeAll()
+            } else {
+              selectedIds = Set(store.subscriptions.map(\.id))
+            }
+          }
+          .buttonStyle(.bordered)
+
+          Button(role: .destructive) {
+            showBatchDeleteConfirm = true
+          } label: {
+            if isBatchDeleting {
+              ProgressView().controlSize(.small)
+            } else {
+              Label("批量删除 (\(selectedIds.count))", systemImage: "trash")
+            }
+          }
+          .buttonStyle(.borderedProminent)
+          .tint(.red)
+          .disabled(selectedIds.isEmpty || isBatchDeleting)
+        } else if !store.removedSiteKeys.isEmpty {
           Button("恢复已隐藏片源 (\(store.removedSiteKeys.count))") {
             Task { await store.restoreAllRemovedSites() }
           }
@@ -682,6 +873,26 @@ struct MarcoSubscriptionManagerSheet: View {
       .padding(16)
     }
     .frame(width: 740, height: 580)
+    .sheet(item: $editingSubscription) { sub in
+      MarcoEditSubscriptionSheet(store: store, subscription: sub)
+    }
+    .alert("确认批量删除所选订阅？", isPresented: $showBatchDeleteConfirm) {
+      Button("取消", role: .cancel) {}
+      Button("删除 \(selectedIds.count) 项", role: .destructive) {
+        let targets = Array(selectedIds)
+        isBatchDeleting = true
+        Task {
+          let ok = await store.deleteSubscriptions(ids: targets)
+          isBatchDeleting = false
+          if ok {
+            selectedIds.removeAll()
+            isSelectionMode = false
+          }
+        }
+      }
+    } message: {
+      Text("将永久删除选中的 \(selectedIds.count) 个配置源订阅，并同步更新本地片源列表。")
+    }
   }
 
   private func subscriptionRow(_ sub: MarcoSubscription) -> some View {
@@ -697,9 +908,26 @@ struct MarcoSubscriptionManagerSheet: View {
         Task { await store.updateSubscription(id: sub.id, isPrivate: val) }
       }
     )
+    let isSelected = selectedIds.contains(sub.id)
 
     return VStack(alignment: .leading, spacing: 10) {
       HStack(alignment: .top, spacing: 12) {
+        if isSelectionMode {
+          Button {
+            if isSelected {
+              selectedIds.remove(sub.id)
+            } else {
+              selectedIds.insert(sub.id)
+            }
+          } label: {
+            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+              .font(.system(size: 18))
+              .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+          }
+          .buttonStyle(.plain)
+          .padding(.top, 2)
+        }
+
         VStack(alignment: .leading, spacing: 4) {
           HStack(spacing: 7) {
             Text(sub.name.isEmpty ? "未命名订阅" : sub.name)
@@ -811,6 +1039,15 @@ struct MarcoSubscriptionManagerSheet: View {
         Spacer()
 
         Button {
+          editingSubscription = sub
+        } label: {
+          Label("编辑", systemImage: "pencil")
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .help("编辑订阅名称与在线链接")
+
+        Button {
           Task {
             refreshingId = sub.id
             await store.refreshSubscriptions(subscriptionId: sub.id)
@@ -840,11 +1077,18 @@ struct MarcoSubscriptionManagerSheet: View {
     .padding(12)
     .background(
       RoundedRectangle(cornerRadius: 11, style: .continuous)
-        .fill(Color(nsColor: .controlBackgroundColor).opacity(0.75))
+        .fill(
+          isSelected
+            ? Color.accentColor.opacity(0.09)
+            : Color(nsColor: .controlBackgroundColor).opacity(0.75)
+        )
     )
     .overlay(
       RoundedRectangle(cornerRadius: 11, style: .continuous)
-        .stroke(Color.primary.opacity(0.08), lineWidth: 0.8)
+        .stroke(
+          isSelected ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.08),
+          lineWidth: isSelected ? 1.2 : 0.8
+        )
     )
   }
 }
@@ -864,6 +1108,7 @@ struct MarcoNetdiskCenterSheet: View {
   @State private var qrStatusText = ""
   @State private var isLoadingQr = false
   @State private var qrPollTask: Task<Void, Never>?
+  @State private var qrGeneration: UInt64 = 0
   @State private var pollingDrive: String?
   @State private var manualCredential = ""
   @State private var customPortalUrl = ""
@@ -1477,12 +1722,14 @@ struct MarcoNetdiskCenterSheet: View {
 
   private func requestQrCode(for driveId: String) {
     stopQrPolling()
+    qrGeneration &+= 1
+    let requestGen = qrGeneration
     isLoadingQr = true
     qrStatusText = "正在生成二维码…"
     Task {
       do {
         let session = try await store.startNetdiskQr(drive: driveId)
-        guard driveId == selectedDrive else {
+        guard requestGen == qrGeneration, driveId == selectedDrive else {
           isLoadingQr = false
           return
         }
@@ -1490,8 +1737,9 @@ struct MarcoNetdiskCenterSheet: View {
         qrImage = decodeQrImage(session: session)
         qrStatusText = session.statusText.isEmpty ? "等待手机扫码…" : session.statusText
         isLoadingQr = false
-        startPolling(drive: driveId, sessionJson: session.sessionJson)
+        startPolling(drive: driveId, sessionJson: session.sessionJson, generation: requestGen)
       } catch {
+        guard requestGen == qrGeneration else { return }
         isLoadingQr = false
         qrStatusText = "获取二维码失败：\(error.localizedDescription)"
       }
@@ -1518,28 +1766,35 @@ struct MarcoNetdiskCenterSheet: View {
     return nil
   }
 
-  private func startPolling(drive: String, sessionJson: String) {
+  private func startPolling(drive: String, sessionJson: String, generation: UInt64) {
     qrPollTask?.cancel()
     pollingDrive = drive
     qrPollTask = Task { @MainActor in
-      while !Task.isCancelled {
+      while !Task.isCancelled && generation == qrGeneration {
         try? await Task.sleep(nanoseconds: 2_000_000_000)
-        if Task.isCancelled { break }
+        if Task.isCancelled || generation != qrGeneration { break }
         do {
           let result = try await store.pollNetdiskQr(drive: drive, sessionJson: sessionJson)
-          if Task.isCancelled { break }
+          if Task.isCancelled || generation != qrGeneration { break }
           let status = result.status.lowercased()
           if !result.message.isEmpty {
             qrStatusText = result.message
           }
           if status == "confirmed" {
-            var saved = false
-            if !result.credential.isEmpty {
-              saved = await store.saveNetdiskCredential(drive: drive, credential: result.credential)
+            let trimmedCred = result.credential.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedCred.isEmpty else {
+              pollingDrive = nil
+              qrStatusText = "未取得有效登录凭据，请点击刷新二维码重试"
+              break
             }
-            if saved || result.credential.isEmpty {
-              _ = await store.syncNetdiskToAllSources()
+            let saved = await store.saveNetdiskCredential(drive: drive, credential: trimmedCred)
+            if Task.isCancelled || generation != qrGeneration { break }
+            guard saved else {
+              pollingDrive = nil
+              qrStatusText = "扫码凭据校验未通过，请点击刷新二维码重试"
+              break
             }
+            _ = await store.syncNetdiskToAllSources()
             pollingDrive = nil
             qrSession = nil
             qrImage = nil
@@ -1561,6 +1816,7 @@ struct MarcoNetdiskCenterSheet: View {
             qrStatusText = "已扫描二维码，请在手机上点击确认登录…"
           }
         } catch {
+          if generation != qrGeneration { break }
           pollingDrive = nil
           if !Task.isCancelled {
             qrStatusText = "状态查询失败：\(error.localizedDescription)"
@@ -1572,6 +1828,7 @@ struct MarcoNetdiskCenterSheet: View {
   }
 
   private func stopQrPolling() {
+    qrGeneration &+= 1
     let driveToAbort = pollingDrive ?? qrSession?.drive ?? selectedDrive ?? ""
     let shouldAbort = pollingDrive != nil || qrPollTask != nil || qrSession != nil
     pollingDrive = nil

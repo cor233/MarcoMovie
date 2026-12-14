@@ -1,0 +1,10 @@
+<!-- The 1200 x 824 For-Dark hybrid lockup at 0.24 dp per design pixel.
+     Reuse its original 1254 px mark. Only the original lettering needs a separate bitmap. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+  <item android:gravity="center" android:width="193.70dp" android:height="193.70dp"
+      android:bottom="51.90dp">
+    <bitmap android:src="@drawable/logo_mark" android:gravity="fill" android:filter="true" />
+  </item>
+  <item android:gravity="top|center_horizontal" android:top="145.20dp"
+      android:width="248.88dp" android:height="28.80dp" android:drawable="@drawable/tv_start_wordmark" />
+</layer-list>

@@ -1,7 +1,31 @@
 package com.pilipala.marcomovie;
 
+import java.util.regex.Pattern;
+
 /** User-facing categories contain no URLs, response bodies or account tokens. */
 final class PlaybackFailure {
+    private static final Pattern LOGIN_REQUIRED =
+            Pattern.compile(
+                    "未登[录錄]|尚未授[权權]|^[扫掃][码碼]登[录錄][。！!\\s]*$"
+                            + "|(?:[请請](?:先|重新)?|需要|必[须須]|重新)(?:使用手机|使用手機|手机|手機)?(?:[扫掃][码碼]|登[录錄]|授[权權])"
+                            + "|(?:登[录錄](?:状态|狀態)?|凭据|憑據|cookie|token|授[权權])\\s*(?:已[经經]?)?(?:[过過]期|失效|[无無]效|缺失|不存在|[为為]空)"
+                            + "|(?:login|log[ -]?in|sign[ -]?in|authentication) (?:is )?required"
+                            + "|(?:please|must) (?:log[ -]?in|sign[ -]?in)|not (?:logged|signed) in"
+                            + "|(?:invalid|expired|missing) (?:cookie|token|credentials?)\\b"
+                            + "|(?:cookie|token|credentials?) (?:has |is )?(?:expired|invalid|missing)\\b",
+                    Pattern.CASE_INSENSITIVE);
+
+    static boolean requiresNetdiskLogin(String message) {
+        return message != null && LOGIN_REQUIRED.matcher(message).find();
+    }
+
+    static String unresolvedAddress(boolean netdisk, boolean emptyUrl) {
+        if (emptyUrl) {
+            return netdisk ? "网盘线路没有返回播放地址，可重试或切换线路" : "当前线路未返回有效播放地址，请切换其他线路";
+        }
+        return netdisk ? "网盘线路返回的地址无法直接播放，可重试或切换线路" : "来源返回的播放协议暂不支持，请切换其他线路";
+    }
+
     static boolean decoderFallback(int code) {
         return code == 4001
                 || code == 4002

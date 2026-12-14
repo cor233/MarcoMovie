@@ -74,6 +74,8 @@ final class MobileCuratedSection {
                 MobileCuratedDiscovery.moduleById(MobileCuratedDiscovery.ID_WEEKLY_TRENDING);
         MobileCuratedDiscovery.ModuleSpec cnHotSpec =
                 MobileCuratedDiscovery.moduleById(MobileCuratedDiscovery.ID_CN_HOT);
+        MobileCuratedDiscovery.ModuleSpec animeSpec =
+                MobileCuratedDiscovery.moduleById(MobileCuratedDiscovery.ID_HOT_ANIME);
         MobileCuratedDiscovery.ModuleSpec varietySpec =
                 MobileCuratedDiscovery.moduleById(MobileCuratedDiscovery.ID_CN_VARIETY);
         MobileCuratedDiscovery.ModuleSpec doubanSpec =
@@ -87,8 +89,11 @@ final class MobileCuratedSection {
         MobileCuratedDiscovery.ModuleSpec dcSpec =
                 MobileCuratedDiscovery.moduleById(MobileCuratedDiscovery.ID_DC);
 
+        List<Cms.Video> spotlightItems = MobileCuratedDiscovery.buildDynamicSpotlightItems();
+        List<Cms.Video> rankedItems = MobileCuratedDiscovery.buildDynamicRankedItems();
         List<Cms.Video> trendingItems = MobileCuratedDiscovery.peekModule(trendingSpec);
         List<Cms.Video> cnHotItems = MobileCuratedDiscovery.peekModule(cnHotSpec);
+        List<Cms.Video> animeItems = MobileCuratedDiscovery.peekModule(animeSpec);
         List<Cms.Video> varietyItems = MobileCuratedDiscovery.peekModule(varietySpec);
         List<Cms.Video> doubanItems = MobileCuratedDiscovery.peekModule(doubanSpec);
         List<Cms.Video> rtItems = MobileCuratedDiscovery.peekModule(rtSpec);
@@ -103,8 +108,10 @@ final class MobileCuratedSection {
                                 p.isDark,
                                 hasUserSources,
                                 firstUnderHero,
+                                spotlightItems,
                                 trendingItems,
                                 cnHotItems,
+                                animeItems,
                                 varietyItems,
                                 doubanItems,
                                 rtItems,
@@ -131,12 +138,12 @@ final class MobileCuratedSection {
                         curatedSite,
                         "光影风向标",
                         trendingSpec,
-                        trendingItems,
+                        spotlightItems.isEmpty() ? trendingItems : spotlightItems,
                         markFirst,
                         hasUserSources);
                 firstRendered = false;
             } else if (MobileHomeSections.ID_EDITORIAL_PICKS.equals(modId)) {
-                addSectionHeader(a, host, "月度策划", "藤蔓特辑", null, markFirst);
+                addSectionHeader(a, host, "近期热榜策划", "实时更新", null, markFirst);
                 HorizontalScrollView edHsv = new HorizontalScrollView(a);
                 edHsv.setHorizontalScrollBarEnabled(false);
                 edHsv.setClipToPadding(false);
@@ -149,18 +156,7 @@ final class MobileCuratedSection {
                         a,
                         edRow,
                         curatedSite,
-                        "当月欢笑 · 热门综艺",
-                        varietySpec,
-                        varietyItems,
-                        p.isDark ? 0xFF3E3A32 : 0xFF70685A,
-                        varietySpec.accentColor,
-                        hasUserSources,
-                        MobileCuratedWallScreen.STYLE_BLACK_HOLE_VORTEX);
-                addEditorialCollectionCard(
-                        a,
-                        edRow,
-                        curatedSite,
-                        "当月热追 · 精选剧集",
+                        "近期热追 · 全球剧集",
                         cnHotSpec,
                         cnHotItems,
                         p.isDark ? 0xFF21312F : 0xFF3A5451,
@@ -171,11 +167,22 @@ final class MobileCuratedSection {
                         a,
                         edRow,
                         curatedSite,
-                        "高分必刷 · 影迷片单",
-                        doubanSpec,
-                        doubanItems,
-                        p.isDark ? 0xFF1D3125 : 0xFF31523E,
-                        doubanSpec.accentColor,
+                        "近期热番 · 人气动漫",
+                        animeSpec,
+                        animeItems,
+                        p.isDark ? 0xFF1A2A3B : 0xFF2E4966,
+                        animeSpec.accentColor,
+                        hasUserSources,
+                        MobileCuratedWallScreen.STYLE_BLACK_HOLE_VORTEX);
+                addEditorialCollectionCard(
+                        a,
+                        edRow,
+                        curatedSite,
+                        "近期欢笑 · 热门综艺",
+                        varietySpec,
+                        varietyItems,
+                        p.isDark ? 0xFF3E3A32 : 0xFF70685A,
+                        varietySpec.accentColor,
                         hasUserSources,
                         MobileCuratedWallScreen.STYLE_BLACK_HOLE_VORTEX);
                 addEditorialCollectionCard(
@@ -193,10 +200,16 @@ final class MobileCuratedSection {
                 firstRendered = false;
             } else if (MobileHomeSections.ID_HOT_STREAM.equals(modId)) {
                 addRankedPortraitShelf(
-                        a, host, curatedSite, "热播剧影榜", cnHotSpec, cnHotItems, hasUserSources);
+                        a,
+                        host,
+                        curatedSite,
+                        "近期热播剧影榜",
+                        cnHotSpec,
+                        rankedItems.isEmpty() ? cnHotItems : rankedItems,
+                        hasUserSources);
                 firstRendered = false;
             } else if (MobileHomeSections.ID_MOOD_CAPSULES.equals(modId)) {
-                addSectionHeader(a, host, "灵感片单", null, null, markFirst);
+                addSectionHeader(a, host, "热门分类片单", null, null, markFirst);
                 HorizontalScrollView moodHsv = new HorizontalScrollView(a);
                 moodHsv.setHorizontalScrollBarEnabled(false);
                 moodHsv.setClipToPadding(false);
@@ -208,34 +221,7 @@ final class MobileCuratedSection {
                         a,
                         moodRow,
                         curatedSite,
-                        "轻松解压",
-                        disneySpec,
-                        disneyItems,
-                        hasUserSources,
-                        MobileCuratedWallScreen.STYLE_TETRIS_TUMBLE);
-                addMoodCapsule(
-                        a,
-                        moodRow,
-                        curatedSite,
-                        "高能热剧",
-                        cnHotSpec,
-                        cnHotItems,
-                        hasUserSources,
-                        MobileCuratedWallScreen.STYLE_BLACK_HOLE_VORTEX);
-                addMoodCapsule(
-                        a,
-                        moodRow,
-                        curatedSite,
-                        "下饭综艺",
-                        varietySpec,
-                        varietyItems,
-                        hasUserSources,
-                        MobileCuratedWallScreen.STYLE_GRAVITY_STACK);
-                addMoodCapsule(
-                        a,
-                        moodRow,
-                        curatedSite,
-                        "院线新片",
+                        "近期电影",
                         trendingSpec,
                         trendingItems,
                         hasUserSources,
@@ -244,20 +230,47 @@ final class MobileCuratedSection {
                         a,
                         moodRow,
                         curatedSite,
-                        "热血超英",
-                        marvelSpec,
-                        marvelItems,
+                        "全球热剧",
+                        cnHotSpec,
+                        cnHotItems,
                         hasUserSources,
                         MobileCuratedWallScreen.STYLE_TETRIS_TUMBLE);
                 addMoodCapsule(
                         a,
                         moodRow,
                         curatedSite,
-                        "暗黑悬疑",
-                        dcSpec,
-                        dcItems,
+                        "热门动漫",
+                        animeSpec,
+                        animeItems,
+                        hasUserSources,
+                        MobileCuratedWallScreen.STYLE_TETRIS_TUMBLE);
+                addMoodCapsule(
+                        a,
+                        moodRow,
+                        curatedSite,
+                        "热门综艺",
+                        varietySpec,
+                        varietyItems,
+                        hasUserSources,
+                        MobileCuratedWallScreen.STYLE_GRAVITY_STACK);
+                addMoodCapsule(
+                        a,
+                        moodRow,
+                        curatedSite,
+                        "实时热议",
+                        rtSpec,
+                        rtItems,
                         hasUserSources,
                         MobileCuratedWallScreen.STYLE_BLACK_HOLE_VORTEX);
+                addMoodCapsule(
+                        a,
+                        moodRow,
+                        curatedSite,
+                        "口碑高分",
+                        doubanSpec,
+                        doubanItems,
+                        hasUserSources,
+                        MobileCuratedWallScreen.STYLE_TETRIS_TUMBLE);
                 host.addView(moodHsv, new LinearLayout.LayoutParams(-1, -2));
                 firstRendered = false;
             } else if (MobileHomeSections.ID_STUDIO_GALLERIES.equals(modId)) {
@@ -314,8 +327,8 @@ final class MobileCuratedSection {
                         a,
                         mosaicRow,
                         curatedSite,
-                        "高分殿堂",
-                        "影迷严选年度佳作",
+                        "近期高分殿堂",
+                        "近期口碑高分随榜更新",
                         doubanItems,
                         doubanSpec.accentColor,
                         hasUserSources,
@@ -324,12 +337,22 @@ final class MobileCuratedSection {
                         a,
                         mosaicRow,
                         curatedSite,
-                        "口碑新片",
-                        "全球影评新鲜直击",
+                        "实时热议新片",
+                        "全球热榜新鲜直击",
                         rtItems,
                         rtSpec.accentColor,
                         hasUserSources,
                         MobileCuratedWallScreen.STYLE_BLACK_HOLE_VORTEX);
+                addMosaicCard(
+                        a,
+                        mosaicRow,
+                        curatedSite,
+                        "人气动漫巡礼",
+                        "近期热门番剧与国创",
+                        animeItems,
+                        animeSpec.accentColor,
+                        hasUserSources,
+                        MobileCuratedWallScreen.STYLE_TETRIS_TUMBLE);
                 List<Cms.Video> heroUniverse = new ArrayList<>();
                 for (int i = 0; i < Math.min(6, marvelItems.size()); i++)
                     heroUniverse.add(marvelItems.get(i));
@@ -342,7 +365,7 @@ final class MobileCuratedSection {
                         mosaicRow,
                         curatedSite,
                         "英雄宇宙",
-                        "漫威 · DC 史诗巡礼",
+                        "漫威 · DC 近期热映与经典",
                         heroUniverse,
                         marvelSpec.accentColor,
                         hasUserSources,
@@ -359,7 +382,7 @@ final class MobileCuratedSection {
             boolean hasUserSources,
             boolean firstUnderHero,
             List<Cms.Video>... lists) {
-        StringBuilder sb = new StringBuilder(128);
+        StringBuilder sb = new StringBuilder(256);
         sb.append(isDark ? 'D' : 'L')
                 .append(hasUserSources ? 'S' : 'N')
                 .append(firstUnderHero ? 'F' : 'B');
@@ -369,12 +392,16 @@ final class MobileCuratedSection {
                 sb.append('0');
                 continue;
             }
-            sb.append(list.size()).append(':');
-            Cms.Video first = list.get(0);
-            if (first != null) {
-                sb.append(first.id == null ? "" : first.id)
-                        .append(':')
-                        .append(first.poster == null ? "" : first.poster.hashCode());
+            sb.append(list.size());
+            int probe = Math.min(4, list.size());
+            for (int i = 0; i < probe; i++) {
+                Cms.Video item = list.get(i);
+                if (item != null) {
+                    sb.append(':')
+                            .append(item.id == null ? "" : item.id)
+                            .append('#')
+                            .append(item.poster == null ? "" : item.poster.hashCode());
+                }
             }
         }
         return sb.toString();

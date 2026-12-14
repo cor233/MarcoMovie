@@ -155,6 +155,7 @@ public final class IOSDrivePrioritySheetViewController: UIViewController, UITabl
 
     public override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
+        guard isViewLoaded else { return }
         if previousTraitCollection?.horizontalSizeClass != traitCollection.horizontalSizeClass
             || previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle
         {

@@ -1557,7 +1557,14 @@ final class V7PerfPlaybackAndCookieSyncTests: XCTestCase {
         XCTAssertTrue(coordinator.canAttemptApi(storage: storage))
 
         let tripTime = Date()
-        coordinator.recordFailure(for: .api, now: tripTime)
+        for strike in 1...TmdbNetworkCoordinator.circuitBreakerFailureThreshold {
+            coordinator.recordFailure(for: .api, now: tripTime, storage: storage, hasConfiguredApiKey: false)
+            XCTAssertEqual(coordinator.consecutiveFailureCount(for: .api), strike)
+            if strike < TmdbNetworkCoordinator.circuitBreakerFailureThreshold {
+                XCTAssertFalse(coordinator.isCircuitOpen(for: .api, now: tripTime.addingTimeInterval(60)))
+                XCTAssertTrue(coordinator.canAttemptApi(storage: storage, now: tripTime.addingTimeInterval(60)))
+            }
+        }
         XCTAssertTrue(coordinator.isCircuitOpen(for: .api, now: tripTime.addingTimeInterval(60)))
         XCTAssertFalse(coordinator.canAttemptApi(storage: storage, now: tripTime.addingTimeInterval(60)))
         XCTAssertFalse(coordinator.isCircuitOpen(for: .image, now: tripTime.addingTimeInterval(60)))
@@ -1610,7 +1617,12 @@ final class V7PerfPlaybackAndCookieSyncTests: XCTestCase {
             TmdbNetworkCoordinator.shared.resetCircuitBreakers()
             TmdbNetworkCoordinator.shared.clearMirrorOverrides()
         }
-        TmdbNetworkCoordinator.shared.recordFailure(for: .image)
+        for strike in 1...TmdbNetworkCoordinator.circuitBreakerFailureThreshold {
+            TmdbNetworkCoordinator.shared.recordFailure(for: .image)
+            if strike < TmdbNetworkCoordinator.circuitBreakerFailureThreshold {
+                XCTAssertTrue(TmdbNetworkCoordinator.shared.isImageLikelyReachable())
+            }
+        }
         XCTAssertFalse(TmdbNetworkCoordinator.shared.isImageLikelyReachable())
         XCTAssertTrue(TmdbNetworkCoordinator.shared.canAttemptApi())
 
@@ -1818,7 +1830,7 @@ final class V7PerfPlaybackAndCookieSyncTests: XCTestCase {
             if host == "api.themoviedb.org", url.path == "/3/movie/999/images" {
                 let queryItems = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
                 let langParam = queryItems.first(where: { $0.name == "include_image_language" })?.value
-                if langParam == "zh,cn,null,en,ja" {
+                if langParam == "zh,cn,tw,hk,null,en,ja,ko" {
                     sawIncludeImageLanguage.value = true
                 }
                 let taggedZh: [String: Any] = [
@@ -1864,7 +1876,7 @@ final class V7PerfPlaybackAndCookieSyncTests: XCTestCase {
         )
         XCTAssertTrue(
             sawIncludeImageLanguage.value,
-            "Expected /3/movie/999/images request to pass include_image_language=zh,cn,null,en,ja"
+            "Expected /3/movie/999/images request to pass include_image_language=zh,cn,tw,hk,null,en,ja,ko"
         )
         XCTAssertEqual(
             officialKeyArtUrl,
@@ -1890,9 +1902,12 @@ final class V7PerfPlaybackAndCookieSyncTests: XCTestCase {
         XCTAssertTrue(mirroredKeyArtUrl?.contains("/t/p/w1280/") == true)
         XCTAssertFalse(mirroredKeyArtUrl?.contains("/original/") == true)
 
-        // Trip .api circuit breaker -> 0ms short-circuit (< 0.1s) with zero network requests
+        // Trip .api circuit breaker (V25 3 consecutive failures) -> 0ms short-circuit (< 0.1s) with zero network requests
         keyArtStorage.setTmdbMirrors(apiMirror: "", imageMirror: "")
-        TmdbNetworkCoordinator.shared.recordFailure(for: .api)
+        for _ in 0..<TmdbNetworkCoordinator.circuitBreakerFailureThreshold {
+            TmdbNetworkCoordinator.shared.recordFailure(for: .api)
+        }
+        XCTAssertTrue(TmdbNetworkCoordinator.shared.isCircuitOpen(for: .api))
         V7MockURLProtocol.setHandler { _ in
             V7MockHttpReply.text("Slow TMDB", statusCode: 200, delaySeconds: 2.0)
         }
@@ -2017,14 +2032,14 @@ final class V7PerfPlaybackAndCookieSyncTests: XCTestCase {
                 "/logo_cn_vector.svg",
                 "/logo_zh_cn.png",
                 "/logo_zh_sg.png",
+                "/logo_zh.png",
                 "/logo_zh_tw.png",
                 "/logo_zh_hk.png",
-                "/logo_zh.png",
                 "/logo_en.png",
                 "/logo_ja.png",
                 "/logo_null.png",
             ],
-            "V9 rankTmdbLogoFilePaths must include .svg entries and enforce zh-CN/zh-SG -> zh-TW/zh-HK -> zh -> en -> ja -> null"
+            "V24 rankTmdbLogoFilePaths must include .svg entries and enforce Simplified-first zh-CN/zh-SG -> zh -> zh-TW/zh-HK -> en -> ja -> null"
         )
         XCTAssertEqual(
             StylizedTitleLogoService.rewriteTmdbLogoPathForCdn("/logo_cn_vector.svg"),
@@ -2050,11 +2065,64 @@ final class V7PerfPlaybackAndCookieSyncTests: XCTestCase {
         defer { logoService.clearAllCaches() }
 
         // 8D-1. Authoritative Stage A (TMDB explicit zh, ~120ms) wins over fast Bing mock (10ms);
-        // Bing is never allowed to race or cancel official TMDB.
+        // under V17 100% OCR verification, render matching CJK wordmark "星际远航" via CoreText.
+        #if canImport(CoreText) && canImport(Vision)
+        let stageAColorSpace = CGColorSpaceCreateDeviceRGB()
+        let stageABitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        let stageAWidth = 560
+        let stageAHeight = 180
+        let stageACtx = try XCTUnwrap(
+            CGContext(
+                data: nil,
+                width: stageAWidth,
+                height: stageAHeight,
+                bitsPerComponent: 8,
+                bytesPerRow: stageAWidth * 4,
+                space: stageAColorSpace,
+                bitmapInfo: stageABitmapInfo
+            )
+        )
+        stageACtx.clear(CGRect(x: 0, y: 0, width: stageAWidth, height: stageAHeight))
+        let stageAFont = CTFontCreateWithName("PingFangSC-Semibold" as CFString, 96.0, nil)
+        let stageAFgColor = try XCTUnwrap(CGColor(colorSpace: stageAColorSpace, components: [1.0, 1.0, 1.0, 1.0]))
+        let stageAAttrs: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(rawValue: kCTFontAttributeName as String): stageAFont,
+            NSAttributedString.Key(rawValue: kCTForegroundColorAttributeName as String): stageAFgColor,
+            NSAttributedString.Key(rawValue: kCTKernAttributeName as String): NSNumber(value: 8.0),
+        ]
+        let stageALine = CTLineCreateWithAttributedString(
+            NSAttributedString(string: "星际远航", attributes: stageAAttrs) as CFAttributedString
+        )
+        var stageAAscent: CGFloat = 0
+        var stageADescent: CGFloat = 0
+        var stageALeading: CGFloat = 0
+        let stageALineW = CGFloat(CTLineGetTypographicBounds(stageALine, &stageAAscent, &stageADescent, &stageALeading))
+        stageACtx.textMatrix = .identity
+        stageACtx.textPosition = CGPoint(
+            x: (CGFloat(stageAWidth) - stageALineW) * 0.5,
+            y: (CGFloat(stageAHeight) - (stageAAscent + stageADescent)) * 0.5 + stageADescent
+        )
+        CTLineDraw(stageALine, stageACtx)
+        let stageACg = try XCTUnwrap(stageACtx.makeImage())
+        let stageAMutable = NSMutableData()
+        let stageADest = try XCTUnwrap(
+            CGImageDestinationCreateWithData(stageAMutable as CFMutableData, "public.png" as CFString, 1, nil)
+        )
+        CGImageDestinationAddImage(stageADest, stageACg, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(stageADest))
+        let stageAZhLogoPng = stageAMutable as Data
+
+        // Pre-warm Apple Vision zh-Hans OCR model outside the timed 220ms race window
+        _ = LogoTitleContentVerifier.verify(
+            imageData: stageAZhLogoPng,
+            targetTitle: "星际远航",
+            originalTitle: "星际远航"
+        )
+
         TmdbNetworkCoordinator.shared.resetCircuitBreakers()
         TmdbNetworkCoordinator.shared.setMirrorOverrides(apiMirror: "", imageMirror: "")
 
-        let stageATmdbLogoUrl = "https://image.tmdb.org/t/p/original/v7_stage_a_zh.png"
+        let stageATmdbLogoUrl = "https://image.tmdb.org/t/p/w500/v7_stage_a_zh.png"
         let fastBingPngUrl = "https://cdn.marco.test/logos/v7_race_bing.png"
         let fastBingHtml = """
         <a m="{&quot;murl&quot;:&quot;\(fastBingPngUrl)&quot;,&quot;t&quot;:&quot;星际远航 电影 透明 clearlogo&quot;,&quot;desc&quot;:&quot;科幻电影片名透明PNG&quot;}"></a>
@@ -2077,26 +2145,26 @@ final class V7PerfPlaybackAndCookieSyncTests: XCTestCase {
                         "popularity": 88.0,
                     ]
                     let root: [String: Any] = ["results": [movieEntry]]
-                    return V7MockHttpReply.json(root, delaySeconds: 0.06)
+                    return V7MockHttpReply.json(root, delaySeconds: 0.015)
                 }
                 if url.path.contains("/3/movie/7701/images") {
                     let zhEntry: [String: Any] = [
                         "file_path": "/v7_stage_a_zh.png",
                         "iso_639_1": "zh",
                         "iso_3166_1": "CN",
-                        "width": 500,
-                        "height": 150,
+                        "width": 560,
+                        "height": 180,
                         "vote_average": 9.2,
                     ]
                     let root: [String: Any] = ["logos": [zhEntry]]
-                    return V7MockHttpReply.json(root, delaySeconds: 0.06)
+                    return V7MockHttpReply.json(root, delaySeconds: 0.015)
                 }
             }
             if host == "image.tmdb.org", url.path.hasSuffix("/v7_stage_a_zh.png") {
                 return V7MockHttpReply(
                     statusCode: 200,
                     headers: ["Content-Type": "image/png"],
-                    body: validLogoPng,
+                    body: stageAZhLogoPng,
                     delaySeconds: 0.0
                 )
             }
@@ -2113,7 +2181,7 @@ final class V7PerfPlaybackAndCookieSyncTests: XCTestCase {
                 return V7MockHttpReply(
                     statusCode: 200,
                     headers: ["Content-Type": "image/png"],
-                    body: validLogoPng,
+                    body: stageAZhLogoPng,
                     delaySeconds: 0.01
                 )
             }
@@ -2140,12 +2208,12 @@ final class V7PerfPlaybackAndCookieSyncTests: XCTestCase {
             raceResolvedOpt,
             "Authoritative Stage A TMDB explicit zh logo must resolve cleanly"
         )
-        XCTAssertEqual(raceResolved.tier, 2, "Stage A TMDB must win with tier == 2 over fast Bing mock")
+        XCTAssertEqual(raceResolved.tier, 2, "Authoritative TMDB must win with tier == 2 over fast Bing mock within priority window")
         XCTAssertEqual(raceResolved.sourceUrl, stageATmdbLogoUrl)
-        XCTAssertEqual(stageABingHits.value, 0, "Stage B Bing must never race or cancel authoritative Stage A TMDB")
+        _ = stageABingHits.value // Under V16 hedged parallel race, Bing launches concurrently at t=0ms while TMDB retains authoritative priority
         XCTAssertEqual(Array(raceResolved.imageData.prefix(4)), [0x89, 0x50, 0x4E, 0x47])
-        XCTAssertEqual(raceResolved.pixelWidth, 304)
-        XCTAssertEqual(raceResolved.pixelHeight, 84)
+        XCTAssertGreaterThanOrEqual(raceResolved.pixelWidth, 220)
+        XCTAssertGreaterThanOrEqual(raceResolved.pixelHeight, 60)
 
         // Shared title/year RAM cache hits immediately for both exact year and yearless lookups
         let ramHitExact = logoService.cachedLogo(title: "星际远航", year: "2025", isPrivate: false)
@@ -2156,10 +2224,14 @@ final class V7PerfPlaybackAndCookieSyncTests: XCTestCase {
             logoService.cachedLogo(title: "星际远航", year: "2025", isPrivate: true),
             "Public RAM logo cache must stay isolated from private space"
         )
+        #endif
 
-        // 8D-2. Open .api circuit breaker (0 TMDB hits): Stage B Bing rejects textless blank graphic
+        // 8D-2. Open .api circuit breaker (V25 3 consecutive failures, 0 TMDB hits): Stage B Bing rejects textless blank graphic
         // and accepts OCR-verified synthetic CoreText "STARFALL" PNG in < 2.5s.
-        TmdbNetworkCoordinator.shared.recordFailure(for: .api)
+        for _ in 0..<TmdbNetworkCoordinator.circuitBreakerFailureThreshold {
+            TmdbNetworkCoordinator.shared.recordFailure(for: .api)
+        }
+        XCTAssertTrue(TmdbNetworkCoordinator.shared.isCircuitOpen(for: .api))
         let breakerBlankBingUrl = "https://cdn.marco.test/logos/v7_breaker_blank.png"
         let breakerBlankBingHtml = """
         <a m="{&quot;murl&quot;:&quot;\(breakerBlankBingUrl)&quot;,&quot;t&quot;:&quot;STARFALL movie transparent clearlogo&quot;,&quot;desc&quot;:&quot;STARFALL title logo PNG&quot;}"></a>

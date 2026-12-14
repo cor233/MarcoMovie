@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Pilipala. SPDX-License-Identifier: GPL-3.0-only
 // Marco Movie iOS — Apple TV+ Poster Cards (2:3 Portrait & 16:9 Landscape) & Shelf Headers
 
+import MarcoIOSCore
 import UIKit
 
 // MARK: - Card Value Model
@@ -16,6 +17,8 @@ public struct PosterCardModel: Hashable, Sendable {
     public let isPrivate: Bool
     public let progressFraction: Double?
     public let year: String?
+    public let wantMotionComic: Bool
+    public let isAnime: Bool
 
     public init(
         id: String,
@@ -27,7 +30,9 @@ public struct PosterCardModel: Hashable, Sendable {
         headers: [String: String] = [:],
         isPrivate: Bool = false,
         progressFraction: Double? = nil,
-        year: String? = nil
+        year: String? = nil,
+        wantMotionComic: Bool = false,
+        isAnime: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -39,6 +44,8 @@ public struct PosterCardModel: Hashable, Sendable {
         self.isPrivate = isPrivate
         self.progressFraction = progressFraction
         self.year = year
+        self.wantMotionComic = wantMotionComic
+        self.isAnime = wantMotionComic ? false : isAnime
     }
 }
 
@@ -79,6 +86,7 @@ public final class PosterCardCell: UICollectionViewCell, UIPointerInteractionDel
     private var currentModelID: String?
     private var lastConfiguredModel: PosterCardModel?
     private var hasLoadedRealArtwork: Bool = false
+    private var isLoadingArtwork: Bool = false
     public private(set) var needsArtworkReload: Bool = false
     private var lastShadowBounds: CGRect = .zero
 
@@ -183,16 +191,27 @@ public final class PosterCardCell: UICollectionViewCell, UIPointerInteractionDel
         progressFillView.applyContinuousCorners(1.75)
         progressTrackView.addSubview(progressFillView)
 
-        // Crisp 2-line title & 1-line subtitle below poster
+        // Crisp 2-line title & 1-line subtitle below poster (enlarged on iPad for comfortable reading distance)
+        let isPadIdiom = UIDevice.current.userInterfaceIdiom == .pad
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.font = MarcoTypography.cardTitle
+        titleLabel.font = isPadIdiom
+            ? UIFontMetrics(forTextStyle: .callout).scaledFont(
+                for: UIFont.systemFont(ofSize: 16.5, weight: .semibold),
+                maximumPointSize: 21.0
+            )
+            : MarcoTypography.cardTitle
         titleLabel.textColor = MarcoColors.primaryText
         titleLabel.numberOfLines = 2
         titleLabel.lineBreakMode = .byTruncatingTail
         contentView.addSubview(titleLabel)
 
         subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
-        subtitleLabel.font = MarcoTypography.cardSubtitle
+        subtitleLabel.font = isPadIdiom
+            ? UIFontMetrics(forTextStyle: .footnote).scaledFont(
+                for: UIFont.systemFont(ofSize: 13.5, weight: .regular),
+                maximumPointSize: 17.0
+            )
+            : MarcoTypography.cardSubtitle
         subtitleLabel.textColor = MarcoColors.secondaryText
         subtitleLabel.numberOfLines = 1
         subtitleLabel.lineBreakMode = .byTruncatingTail
@@ -324,6 +343,7 @@ public final class PosterCardCell: UICollectionViewCell, UIPointerInteractionDel
         currentModelID = nil
         lastConfiguredModel = nil
         hasLoadedRealArtwork = false
+        isLoadingArtwork = false
         needsArtworkReload = false
         shadowContainerView.transform = .identity
         posterImageView.image = nil
@@ -348,6 +368,7 @@ public final class PosterCardCell: UICollectionViewCell, UIPointerInteractionDel
 
         imageToken?.cancel()
         imageToken = nil
+        isLoadingArtwork = false
         currentModelID = model.id
         lastConfiguredModel = model
         shadowContainerView.transform = .identity
@@ -396,6 +417,15 @@ public final class PosterCardCell: UICollectionViewCell, UIPointerInteractionDel
         }
         bottomScrimView.isHidden = !(hasProgress || hasRating)
 
+        let animeDecision = AnimeContextResolver.resolve(
+            title: model.title,
+            tag: model.subtitle,
+            remarks: model.badge,
+            wantMotionComic: model.wantMotionComic ? true : nil
+        )
+        let effectiveMotionComic = model.wantMotionComic || animeDecision.isMotionComic
+        let effectiveAnime = !effectiveMotionComic && (model.isAnime || animeDecision.isAnime)
+
         // Synchronous memory cache fast-path: skip placeholder & cross-dissolve flash on instant hits.
         if let cached = PosterImageLoader.shared.cachedImage(
             urlString: model.posterURL,
@@ -403,7 +433,9 @@ public final class PosterCardCell: UICollectionViewCell, UIPointerInteractionDel
             isPrivate: model.isPrivate,
             title: model.title,
             year: model.year,
-            maxPixelDimension: 540
+            maxPixelDimension: 540,
+            wantMotionComic: effectiveMotionComic,
+            isAnime: effectiveAnime
         ) {
             posterImageView.image = cached
             hasLoadedRealArtwork = true
@@ -426,7 +458,9 @@ public final class PosterCardCell: UICollectionViewCell, UIPointerInteractionDel
                 isPrivate: model.isPrivate,
                 title: model.title,
                 year: model.year,
-                maxPixelDimension: 540
+                maxPixelDimension: 540,
+                wantMotionComic: effectiveMotionComic,
+                isAnime: effectiveAnime
             ) { [weak self] image in
                 guard let self = self, self.currentModelID == expectedID, let image = image else { return }
                 self.hasLoadedRealArtwork = true
@@ -450,15 +484,20 @@ public final class PosterCardCell: UICollectionViewCell, UIPointerInteractionDel
         posterImageView.image = placeholder
 
         let expectedID = model.id
+        isLoadingArtwork = true
         imageToken = PosterImageLoader.shared.loadImage(
             urlString: model.posterURL,
             headers: model.headers,
             isPrivate: model.isPrivate,
             title: model.title,
             year: model.year,
-            maxPixelDimension: 540
+            maxPixelDimension: 540,
+            wantMotionComic: effectiveMotionComic,
+            isAnime: effectiveAnime
         ) { [weak self] image in
             guard let self = self, self.currentModelID == expectedID else { return }
+            self.isLoadingArtwork = false
+            self.imageToken = nil
             if let image = image {
                 self.hasLoadedRealArtwork = true
                 self.needsArtworkReload = false
@@ -492,13 +531,42 @@ public final class PosterCardCell: UICollectionViewCell, UIPointerInteractionDel
         }
     }
 
-    /// Silently retries loading artwork after a VPN/network hot-switch if this cell is still on a placeholder/fallback.
-    public func reloadArtworkIfNeeded() {
-        guard needsArtworkReload,
-              !hasLoadedRealArtwork,
+    /// Instantly adopts mirrored RAM artwork (from Hero / Detail / Scrape backfill) or retries
+    /// loading artwork on `viewWillAppear`, `.marcoPosterArtworkDidResolve`, or network hot-switch.
+    public func reloadArtworkIfNeeded(force: Bool = false) {
+        guard !hasLoadedRealArtwork,
               let model = lastConfiguredModel,
               currentModelID == model.id
         else {
+            return
+        }
+        let animeDecision = AnimeContextResolver.resolve(
+            title: model.title,
+            tag: model.subtitle,
+            remarks: model.badge,
+            wantMotionComic: model.wantMotionComic ? true : nil
+        )
+        let effectiveMotionComic = model.wantMotionComic || animeDecision.isMotionComic
+        let effectiveAnime = !effectiveMotionComic && (model.isAnime || animeDecision.isAnime)
+        if let cached = PosterImageLoader.shared.cachedImage(
+            urlString: model.posterURL,
+            headers: model.headers,
+            isPrivate: model.isPrivate,
+            title: model.title,
+            year: model.year,
+            maxPixelDimension: 540,
+            wantMotionComic: effectiveMotionComic,
+            isAnime: effectiveAnime
+        ) {
+            imageToken?.cancel()
+            imageToken = nil
+            isLoadingArtwork = false
+            hasLoadedRealArtwork = true
+            needsArtworkReload = false
+            applyLoadedArtwork(cached)
+            return
+        }
+        guard needsArtworkReload, (force || !isLoadingArtwork) else {
             return
         }
         configure(with: model)
@@ -572,6 +640,7 @@ public final class LandscapeCardCell: UICollectionViewCell, UIPointerInteraction
     private var lastConfiguredModel: PosterCardModel?
     private var lastShowPlayGlyph: Bool = false
     private var hasLoadedRealArtwork: Bool = false
+    private var isLoadingArtwork: Bool = false
     public private(set) var needsArtworkReload: Bool = false
     private var lastShadowBounds: CGRect = .zero
 
@@ -807,6 +876,7 @@ public final class LandscapeCardCell: UICollectionViewCell, UIPointerInteraction
         lastConfiguredModel = nil
         lastShowPlayGlyph = false
         hasLoadedRealArtwork = false
+        isLoadingArtwork = false
         needsArtworkReload = false
         shadowContainerView.transform = .identity
         artworkImageView.image = nil
@@ -831,6 +901,7 @@ public final class LandscapeCardCell: UICollectionViewCell, UIPointerInteraction
 
         imageToken?.cancel()
         imageToken = nil
+        isLoadingArtwork = false
         currentModelID = model.id
         lastConfiguredModel = model
         lastShowPlayGlyph = showPlayGlyph
@@ -871,6 +942,15 @@ public final class LandscapeCardCell: UICollectionViewCell, UIPointerInteraction
         }
         bottomScrimView.isHidden = !(hasProgress || showPlayGlyph)
 
+        let animeDecision = AnimeContextResolver.resolve(
+            title: model.title,
+            tag: model.subtitle,
+            remarks: model.badge,
+            wantMotionComic: model.wantMotionComic ? true : nil
+        )
+        let effectiveMotionComic = model.wantMotionComic || animeDecision.isMotionComic
+        let effectiveAnime = !effectiveMotionComic && (model.isAnime || animeDecision.isAnime)
+
         // Synchronous memory cache fast-path: skip placeholder & cross-dissolve flash on instant hits.
         if let cached = PosterImageLoader.shared.cachedImage(
             urlString: model.posterURL,
@@ -878,7 +958,9 @@ public final class LandscapeCardCell: UICollectionViewCell, UIPointerInteraction
             isPrivate: model.isPrivate,
             title: model.title,
             year: model.year,
-            maxPixelDimension: 780
+            maxPixelDimension: 780,
+            wantMotionComic: effectiveMotionComic,
+            isAnime: effectiveAnime
         ) {
             artworkImageView.image = cached
             hasLoadedRealArtwork = true
@@ -901,7 +983,9 @@ public final class LandscapeCardCell: UICollectionViewCell, UIPointerInteraction
                 isPrivate: model.isPrivate,
                 title: model.title,
                 year: model.year,
-                maxPixelDimension: 780
+                maxPixelDimension: 780,
+                wantMotionComic: effectiveMotionComic,
+                isAnime: effectiveAnime
             ) { [weak self] image in
                 guard let self = self, self.currentModelID == expectedID, let image = image else { return }
                 self.hasLoadedRealArtwork = true
@@ -924,15 +1008,20 @@ public final class LandscapeCardCell: UICollectionViewCell, UIPointerInteraction
         artworkImageView.image = placeholder
 
         let expectedID = model.id
+        isLoadingArtwork = true
         imageToken = PosterImageLoader.shared.loadImage(
             urlString: model.posterURL,
             headers: model.headers,
             isPrivate: model.isPrivate,
             title: model.title,
             year: model.year,
-            maxPixelDimension: 780
+            maxPixelDimension: 780,
+            wantMotionComic: effectiveMotionComic,
+            isAnime: effectiveAnime
         ) { [weak self] image in
             guard let self = self, self.currentModelID == expectedID else { return }
+            self.isLoadingArtwork = false
+            self.imageToken = nil
             if let image = image {
                 self.hasLoadedRealArtwork = true
                 self.needsArtworkReload = false
@@ -966,13 +1055,41 @@ public final class LandscapeCardCell: UICollectionViewCell, UIPointerInteraction
         }
     }
 
-    /// Silently retries loading artwork after a VPN/network hot-switch if this cell is still on a placeholder/fallback.
-    public func reloadArtworkIfNeeded() {
-        guard needsArtworkReload,
-              !hasLoadedRealArtwork,
+    /// Instantly adopts mirrored RAM artwork or retries loading on `viewWillAppear`, `.marcoPosterArtworkDidResolve`, or network switch.
+    public func reloadArtworkIfNeeded(force: Bool = false) {
+        guard !hasLoadedRealArtwork,
               let model = lastConfiguredModel,
               currentModelID == model.id
         else {
+            return
+        }
+        let animeDecision = AnimeContextResolver.resolve(
+            title: model.title,
+            tag: model.subtitle,
+            remarks: model.badge,
+            wantMotionComic: model.wantMotionComic ? true : nil
+        )
+        let effectiveMotionComic = model.wantMotionComic || animeDecision.isMotionComic
+        let effectiveAnime = !effectiveMotionComic && (model.isAnime || animeDecision.isAnime)
+        if let cached = PosterImageLoader.shared.cachedImage(
+            urlString: model.posterURL,
+            headers: model.headers,
+            isPrivate: model.isPrivate,
+            title: model.title,
+            year: model.year,
+            maxPixelDimension: 780,
+            wantMotionComic: effectiveMotionComic,
+            isAnime: effectiveAnime
+        ) {
+            imageToken?.cancel()
+            imageToken = nil
+            isLoadingArtwork = false
+            hasLoadedRealArtwork = true
+            needsArtworkReload = false
+            applyLoadedArtwork(cached)
+            return
+        }
+        guard needsArtworkReload, (force || !isLoadingArtwork) else {
             return
         }
         configure(with: model, showPlayGlyph: lastShowPlayGlyph)
@@ -1105,6 +1222,8 @@ public final class ShelfHeaderReusableView: UICollectionReusableView, UIPointerI
         titleLabel.textColor = MarcoColors.primaryText
         subtitleLabel.textColor = MarcoColors.secondaryText
         actionHandler = nil
+        actionButton.menu = nil
+        actionButton.showsMenuAsPrimaryAction = false
         clearActionButtonContent()
         actionButton.isHidden = true
     }
@@ -1113,6 +1232,7 @@ public final class ShelfHeaderReusableView: UICollectionReusableView, UIPointerI
         title: String,
         subtitle: String? = nil,
         actionTitle: String = "查看全部",
+        menu: UIMenu? = nil,
         onAction: (() -> Void)? = nil
     ) {
         titleLabel.text = title
@@ -1127,9 +1247,16 @@ public final class ShelfHeaderReusableView: UICollectionReusableView, UIPointerI
         }
 
         actionHandler = onAction
-        actionButton.isHidden = (onAction == nil)
-        if onAction != nil {
+        actionButton.menu = nil
+        actionButton.showsMenuAsPrimaryAction = false
+        let hasAction = (menu != nil) || (onAction != nil)
+        actionButton.isHidden = !hasAction
+        if hasAction {
             configureActionButton(title: actionTitle)
+            if let menu = menu {
+                actionButton.menu = menu
+                actionButton.showsMenuAsPrimaryAction = true
+            }
             if let secondary = currentBackdropSecondaryInk {
                 applyActionButtonInk(secondary)
             }

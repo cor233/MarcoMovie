@@ -47,6 +47,9 @@ parser.add_argument(
 args = parser.parse_args()
 probe_name = args.probe_name
 module_name = args.module or ('android-mobile' if probe_name == 'MobilePlayerProbe' else 'android-tv')
+if module_name == 'android-tv':
+    from prepare_android_tv_platform import prepare as tv_compile_sdk
+    ANDROID = tv_compile_sdk()
 MODULE = ROOT / module_name
 BUILD = MODULE / 'build'
 app_classes = BUILD / 'classes.jar'

@@ -895,7 +895,7 @@ public final class SmbMediaStreamProxy: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.pilipala.marcoMovie.ios.smb-stream-proxy")
     private let lock = NSLock()
-    private var listener: NWListener?
+    private var listener: LoopbackTcpListener?
     private var port: UInt16 = 0
     private var targetsByToken: [String: Target] = [:]
     private var tokenOrder: [String] = []
@@ -1011,55 +1011,34 @@ public final class SmbMediaStreamProxy: @unchecked Sendable {
             return existing
         }
 
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
-
-        let nwListener = try NWListener(using: params)
-        let boundPort: UInt16 = try await withCheckedThrowingContinuation { cont in
-            let once = MarcoOnceFlag()
-            nwListener.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    guard once.tryClaim() else { return }
-                    if let p = nwListener.port?.rawValue, p > 0 {
-                        cont.resume(returning: p)
-                    } else {
-                        cont.resume(throwing: MarcoError.networkFailure("SMB 代理端口分配失败"))
-                    }
-                case .failed(let err):
-                    guard once.tryClaim() else { return }
-                    cont.resume(throwing: MarcoError.networkFailure("SMB 代理启动失败：\(err)"))
-                case .cancelled:
-                    guard once.tryClaim() else { return }
-                    cont.resume(throwing: MarcoError.cancelled)
-                default:
-                    break
-                }
-            }
-            nwListener.newConnectionHandler = { [weak self] conn in
-                self?.handleConnection(conn)
-            }
-            nwListener.start(queue: queue)
+        let startedListener = try await LoopbackTcpListener.start(
+            queue: queue,
+            loopbackOnly: true
+        ) { [weak self] conn in
+            self?.handleConnection(conn)
         }
+        let boundPort = startedListener.port
 
         lock.lock()
-        if let prev = listener, prev !== nwListener {
-            prev.cancel()
+        if listener != nil && port > 0 {
+            let existingPort = port
+            lock.unlock()
+            startedListener.cancel()
+            return existingPort
         }
-        listener = nwListener
+        listener = startedListener
         port = boundPort
         lock.unlock()
         return boundPort
     }
 
-    private func handleConnection(_ connection: NWConnection) {
+    private func handleConnection(_ connection: LoopbackTcpConnection) {
         connection.start(queue: queue)
         receiveHeaders(connection: connection, buffer: Data())
     }
 
-    private func receiveHeaders(connection: NWConnection, buffer: Data) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, isComplete, error in
+    private func receiveHeaders(connection: LoopbackTcpConnection, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, isComplete, error in
             guard let self = self else {
                 connection.cancel()
                 return
@@ -1085,14 +1064,9 @@ public final class SmbMediaStreamProxy: @unchecked Sendable {
                     self.removeActiveTask(taskId)
                 }
                 self.storeActiveTask(taskId, task: streamTask)
-                connection.stateUpdateHandler = { [weak self] state in
-                    switch state {
-                    case .failed, .cancelled:
-                        streamTask.cancel()
-                        self?.removeActiveTask(taskId)
-                    default:
-                        break
-                    }
+                connection.setDisconnectHandler { [weak self] in
+                    streamTask.cancel()
+                    self?.removeActiveTask(taskId)
                 }
                 return
             }
@@ -1104,7 +1078,7 @@ public final class SmbMediaStreamProxy: @unchecked Sendable {
         }
     }
 
-    private func processRequest(headerText: String, connection: NWConnection) async {
+    private func processRequest(headerText: String, connection: LoopbackTcpConnection) async {
         let lines = headerText.components(separatedBy: "\r\n")
         guard let firstLine = lines.first else {
             sendSimpleError(connection: connection, status: "400 Bad Request")
@@ -1208,9 +1182,9 @@ public final class SmbMediaStreamProxy: @unchecked Sendable {
 
         if method == "HEAD" || contentLen == 0 {
             _ = await sendData(headerData, on: connection)
-            connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in
+            connection.send(content: nil, isComplete: true) { _ in
                 connection.cancel()
-            })
+            }
             return
         }
 
@@ -1272,31 +1246,31 @@ public final class SmbMediaStreamProxy: @unchecked Sendable {
 
         await client.closeFile(handle)
         await client.close()
-        connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in
+        connection.send(content: nil, isComplete: true) { _ in
             connection.cancel()
-        })
-    }
-
-    private func sendData(_ data: Data, on connection: NWConnection) async -> Bool {
-        await withCheckedContinuation { cont in
-            connection.send(content: data, completion: .contentProcessed { err in
-                cont.resume(returning: err == nil)
-            })
         }
     }
 
-    private func sendSimpleError(connection: NWConnection, status: String) {
-        let raw = "HTTP/1.1 \(status)\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-        connection.send(content: Data(raw.utf8), completion: .contentProcessed { _ in
-            connection.cancel()
-        })
+    private func sendData(_ data: Data, on connection: LoopbackTcpConnection) async -> Bool {
+        await withCheckedContinuation { cont in
+            connection.send(content: data, isComplete: false) { err in
+                cont.resume(returning: err == nil)
+            }
+        }
     }
 
-    private func sendRangeNotSatisfiable(connection: NWConnection, total: Int64) {
-        let raw = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(total)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        connection.send(content: Data(raw.utf8), completion: .contentProcessed { _ in
+    private func sendSimpleError(connection: LoopbackTcpConnection, status: String) {
+        let raw = "HTTP/1.1 \(status)\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        connection.send(content: Data(raw.utf8), isComplete: true) { _ in
             connection.cancel()
-        })
+        }
+    }
+
+    private func sendRangeNotSatisfiable(connection: LoopbackTcpConnection, total: Int64) {
+        let raw = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(total)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        connection.send(content: Data(raw.utf8), isComplete: true) { _ in
+            connection.cancel()
+        }
     }
 
     private func storeActiveTask(_ id: UUID, task: Task<Void, Never>) {

@@ -434,8 +434,12 @@ public final class MarcoThemeManager {
     public private(set) var mode: MarcoThemeMode
 
     private init() {
-        let stored = UserDefaults.standard.integer(forKey: defaultsKey)
-        self.mode = MarcoThemeMode(rawValue: stored) ?? .system
+        if UserDefaults.standard.object(forKey: defaultsKey) == nil {
+            self.mode = .dark
+        } else {
+            let stored = UserDefaults.standard.integer(forKey: defaultsKey)
+            self.mode = MarcoThemeMode(rawValue: stored) ?? .dark
+        }
     }
 
     public var currentInterfaceStyle: UIUserInterfaceStyle {
@@ -503,11 +507,15 @@ public final class MarcoThemeManager {
             return true
         }
         let typeName = String(describing: type(of: vc))
-        return typeName.contains("StudioRibbonHelix")
+        return typeName.contains("VideoDetailViewController")
+            || typeName.contains("SplitMiniPlayerViewController")
+            || typeName.contains("CuratedDiscoveryViewController")
+            || typeName.contains("StudioRibbonHelix")
             || typeName.contains("CinemaPlayer")
             || typeName.contains("CinemaEpisodesSheet")
             || typeName.contains("CinemaDanmakuSettingsSheet")
             || typeName.contains("CinemaDlnaCastSheet")
+            || typeName.contains("CinemaCascadingRouteSheet")
     }
 
     private func propagateStyle(
@@ -871,10 +879,9 @@ public final class MarcoSecondaryGlassButton: UIButton, UIPointerInteractionDele
             return
         }
         if blurBackdropView == nil {
-            let blurStyle: UIBlurEffect.Style = (tone == .onDarkBackdrop)
-                ? .systemUltraThinMaterialDark
-                : .systemUltraThinMaterial
-            let effectView = UIVisualEffectView(effect: UIBlurEffect(style: blurStyle))
+            let effectView = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
+            effectView.overrideUserInterfaceStyle = .dark
+            effectView.backgroundColor = MarcoGlassSurfaceView.fallbackSmokedFillColor
             effectView.isUserInteractionEnabled = false
             effectView.layer.cornerCurve = .continuous
             effectView.clipsToBounds = true
@@ -948,10 +955,11 @@ public final class MarcoSecondaryGlassButton: UIButton, UIPointerInteractionDele
     }
 
     private func resolvedForeground() -> UIColor {
-        tone == .onDarkBackdrop ? .white : MarcoColors.primaryText
+        .white
     }
 
     private func rebuildAppearance() {
+        overrideUserInterfaceStyle = .dark
         let foreground = resolvedForeground()
         let symbol = currentSymbolName.flatMap {
             MarcoSymbols.image($0, pointSize: 15, weight: .semibold)
@@ -974,9 +982,7 @@ public final class MarcoSecondaryGlassButton: UIButton, UIPointerInteractionDele
                 cfg.image = symbol
                 cfg.imagePadding = isIconOnly ? 0 : 6
                 cfg.baseForegroundColor = foreground
-                if tone == .onDarkBackdrop {
-                    cfg.baseBackgroundColor = UIColor(white: 0.12, alpha: 0.28)
-                }
+                cfg.baseBackgroundColor = MarcoGlassSurfaceView.smokedTintColor
                 cfg.cornerStyle = pillCornerMode ? .capsule : .large
                 cfg.contentInsets = isIconOnly
                     ? NSDirectionalEdgeInsets(top: 11, leading: 11, bottom: 11, trailing: 11)
@@ -1000,10 +1006,7 @@ public final class MarcoSecondaryGlassButton: UIButton, UIPointerInteractionDele
                 ? NSDirectionalEdgeInsets(top: 11, leading: 11, bottom: 11, trailing: 11)
                 : NSDirectionalEdgeInsets(top: 11, leading: 14, bottom: 11, trailing: 14)
             self.configuration = cfg
-            let borderTint: UIColor = (tone == .onDarkBackdrop)
-                ? UIColor.white.withAlphaComponent(0.18)
-                : MarcoColors.elevatedHairline.resolvedColor(with: traitCollection)
-            applyHairlineBorder(color: borderTint)
+            applyHairlineBorder(color: MarcoGlassSurfaceView.fallbackHairlineBorderColor)
         } else {
             tintColor = foreground
             setTitleColor(foreground, for: .normal)
@@ -1022,10 +1025,7 @@ public final class MarcoSecondaryGlassButton: UIButton, UIPointerInteractionDele
                 imageEdgeInsets = .zero
                 titleEdgeInsets = .zero
             }
-            let borderTint: UIColor = (tone == .onDarkBackdrop)
-                ? UIColor.white.withAlphaComponent(0.18)
-                : MarcoColors.elevatedHairline.resolvedColor(with: traitCollection)
-            applyHairlineBorder(color: borderTint)
+            applyHairlineBorder(color: MarcoGlassSurfaceView.fallbackHairlineBorderColor)
         }
     }
 

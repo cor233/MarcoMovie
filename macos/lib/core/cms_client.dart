@@ -138,8 +138,12 @@ class CmsClient {
   static const int _maxSearchCacheEntries = 48;
   static const Duration _searchCacheTtl = Duration(minutes: 5);
   static const String tvBoxUserAgent = 'okhttp/3.15';
+  static const String mobileUserAgent =
+      'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
+  static const String tvBoxBrowserUserAgent =
+      'Mozilla/5.0 (Linux; Android 11; TVBox) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/114.0.0.0 Safari/537.36';
   static const String safariUserAgent =
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.15';
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
   static final Object _cancelKey = Object();
   static final Object _lifetimeCancelKey = Object();
 
@@ -419,24 +423,36 @@ class CmsClient {
        _pythonHost = pythonHost ?? PythonSourceHost.instance;
   static http.Client? _sharedDefaultClient;
   static http.Client? _sharedDirectClient;
-  static http.Client _createDefaultClient({bool directOnly = false}) {
+  static http.Client _createDefaultClient({
+    bool directOnly = false,
+    bool forceDoh = false,
+  }) {
     final ioHttp = HttpClient()
       ..connectionTimeout = const Duration(seconds: 5)
       ..idleTimeout = const Duration(seconds: 20)
       ..maxConnectionsPerHost = 12;
-    if (directOnly) {
+    if (directOnly || forceDoh) {
       ioHttp.findProxy = (_) => 'DIRECT';
     }
     if (HttpOverrides.current == null) {
-      ioHttp.connectionFactory = CmsDohResolver.shared.connect;
+      ioHttp.connectionFactory = forceDoh
+          ? CmsDohResolver.shared.connectViaDohOnly
+          : CmsDohResolver.shared.connect;
     }
     return IOClient(ioHttp);
   }
   static ({http.Client client, bool ephemeral}) _acquireDefaultTransport({
     required bool directOnly,
+    bool forceDoh = false,
   }) {
-    if (HttpOverrides.current != null) {
-      return (client: _createDefaultClient(directOnly: directOnly), ephemeral: true);
+    if (forceDoh || HttpOverrides.current != null) {
+      return (
+        client: _createDefaultClient(
+          directOnly: directOnly,
+          forceDoh: forceDoh,
+        ),
+        ephemeral: true,
+      );
     }
     final pooled = directOnly
         ? (_sharedDirectClient ??= _createDefaultClient(directOnly: true))
@@ -471,10 +487,11 @@ class CmsClient {
   Map<String, String> _buildHeaders(
     Map<String, String> custom, {
     String defaultUa = tvBoxUserAgent,
+    bool omitDefaultAccept = false,
   }) {
     final headers = <String, String>{
       'User-Agent': defaultUa,
-      'Accept': 'application/json, text/plain, */*',
+      if (!omitDefaultAccept) 'Accept': 'application/json, text/plain, */*',
     };
     custom.forEach((k, v) {
       final lower = k.toLowerCase();
@@ -495,17 +512,24 @@ class CmsClient {
     String defaultUa = tvBoxUserAgent,
     int byteLimit = maxResponseBytes,
     Map<String, String>? form,
+    bool forceDoh = false,
+    bool omitDefaultAccept = false,
+    int maxRedirects = 5,
     void Function(Uri, Map<String, String>)? onResponse,
   }) async {
     final normalized = CmsParser.normalizeUrl(url);
     final uri = Uri.parse(normalized);
-    var usedDirectFallback = LiveCatalogParser.isLoopbackHost(uri.host);
+    final isLoopback = LiveCatalogParser.isLoopbackHost(uri.host);
+    var usedDirectFallback = isLoopback;
     var ephemeralTransport = false;
     late http.Client transport;
     if (_http != null) {
       transport = _http;
     } else {
-      final acquired = _acquireDefaultTransport(directOnly: usedDirectFallback);
+      final acquired = _acquireDefaultTransport(
+        directOnly: usedDirectFallback,
+        forceDoh: forceDoh && !isLoopback,
+      );
       transport = acquired.client;
       ephemeralTransport = acquired.ephemeral;
     }
@@ -522,12 +546,18 @@ class CmsClient {
     sessionAbort?.future.then((_) => cancel());
     final deadline = Timer(requestTimeout ?? timeout, cancel);
     try {
-      final requestHeaders = _buildHeaders(headers, defaultUa: defaultUa);
+      final requestHeaders = _buildHeaders(
+        headers,
+        defaultUa: defaultUa,
+        omitDefaultAccept: omitDefaultAccept,
+      );
       if (uri.userInfo.isNotEmpty &&
           !requestHeaders.keys.any((name) => name.toLowerCase() == 'authorization')) {
         requestHeaders['Authorization'] = 'Basic ${base64Encode(utf8.encode(Uri.decodeComponent(uri.userInfo)))}';
       }
-      var current = uri.replace(userInfo: '').removeFragment();
+      var current = uri.userInfo.isNotEmpty
+          ? uri.replace(userInfo: '').removeFragment()
+          : (uri.hasFragment ? uri.removeFragment() : uri);
       var requestForm = form;
       http.AbortableRequest buildRequest() {
         final req = http.AbortableRequest(
@@ -603,10 +633,14 @@ class CmsClient {
             response.headers, current)) {
           redirectCookies['${c.domain}|${c.hostOnly}|${c.path}|${c.name}'] = c;
         }
-        final location = response.headers['location'];
-        if (![301, 302, 303, 307, 308].contains(response.statusCode) || location == null) break;
+        final location = response.headers['location']?.trim();
+        if (![301, 302, 303, 307, 308].contains(response.statusCode) ||
+            location == null ||
+            location.isEmpty) {
+          break;
+        }
         await response.stream.listen(null).cancel();
-        if (redirects >= 5) throw const FormatException('来源跳转次数过多');
+        if (redirects >= maxRedirects) throw const FormatException('来源跳转次数过多');
         final next = Uri.parse(CmsParser.normalizeUrl(current.resolve(location).toString())).removeFragment();
         if (!['http', 'https'].contains(next.scheme) || next.host.isEmpty || next.userInfo.isNotEmpty) {
           throw const FormatException('来源返回了不支持的跳转地址');
@@ -1040,29 +1074,95 @@ class CmsClient {
     return CmsParser.decodeConfigDocument(bytes);
   }
 
-  /// Fetches and unpacks a remote TVBox / Marco Movie config (supporting `okhttp/3.15` UA,
-  /// Safari UA fallback, `**`+Base64 steganography, `$#...#$` AES-128-CBC, and Base64).
+  /// Fetches and unpacks a remote TVBox / Marco Movie config (supporting Android-parity
+  /// `okhttp/3.15`, Mobile Chrome, TVBox WebView, and Safari UA fallbacks, Accept-less retry,
+  /// DoH bypass on poisoned DNS, `**`+Base64 steganography, `$#...#$` AES-128-CBC, and Base64).
   Future<String> fetchRawConfig(String url) async {
     final normalized = CmsParser.extractAndNormalizeUrl(url);
     if (normalized.isEmpty) {
       throw const FormatException('请输入有效的 HTTP(S) 配置地址');
     }
+    const candidateUas = <String>[
+      tvBoxUserAgent,
+      mobileUserAgent,
+      tvBoxBrowserUserAgent,
+      safariUserAgent,
+    ];
     Exception? firstError;
-    for (final ua in [tvBoxUserAgent, safariUserAgent]) {
-      try {
-        final bytes = await _getBytes(normalized, defaultUa: ua);
-        final unpacked = readSubscriptionFile(bytes, normalized);
-        final trimmed = unpacked.trimLeft();
-        if (trimmed.startsWith('<!DOCTYPE') ||
-            trimmed.toLowerCase().startsWith('<html')) {
-          firstError = const FormatException('服务器返回了网页而非 JSON 配置');
-          continue;
+    var sawRetryableHttpOrHtml = false;
+    var sawTransportFailure = false;
+
+    Future<String?> tryPass({
+      required List<String> uas,
+      required bool forceDoh,
+      required bool omitDefaultAccept,
+    }) async {
+      for (final ua in uas) {
+        try {
+          final bytes = await _getBytes(
+            normalized,
+            defaultUa: ua,
+            forceDoh: forceDoh,
+            omitDefaultAccept: omitDefaultAccept,
+            maxRedirects: 8,
+          );
+          final unpacked = readSubscriptionFile(bytes, normalized);
+          final trimmed = unpacked.trimLeft();
+          if (trimmed.startsWith('<!DOCTYPE') ||
+              trimmed.toLowerCase().startsWith('<html')) {
+            sawRetryableHttpOrHtml = true;
+            firstError ??= const FormatException('服务器返回了网页而非 JSON 配置');
+            continue;
+          }
+          return unpacked;
+        } on HttpException catch (e) {
+          firstError ??= e;
+          if (e.message.contains('HTTP 403') ||
+              e.message.contains('HTTP 404') ||
+              e.message.contains('HTTP 406')) {
+            sawRetryableHttpOrHtml = true;
+          }
+        } catch (e) {
+          sawTransportFailure = true;
+          firstError ??= e is Exception ? e : Exception(e.toString());
         }
-        return unpacked;
-      } catch (e) {
-        firstError = e is Exception ? e : Exception(e.toString());
       }
+      return null;
     }
+
+    final direct = await tryPass(
+      uas: candidateUas,
+      forceDoh: false,
+      omitDefaultAccept: false,
+    );
+    if (direct != null) return direct;
+
+    // Some TVBox / reverse-proxy config endpoints match Android HttpURLConnection's
+    // absence of an `Accept: application/json` header and return 404/406 otherwise.
+    if (sawRetryableHttpOrHtml) {
+      final withoutAccept = await tryPass(
+        uas: const [tvBoxUserAgent, mobileUserAgent, tvBoxBrowserUserAgent],
+        forceDoh: false,
+        omitDefaultAccept: true,
+      );
+      if (withoutAccept != null) return withoutAccept;
+    }
+
+    // Mirror Android Cms.fetchImport: when direct lookup yields poisoned-DNS 403/404/HTML
+    // or transport errors on a public host, bypass system DNS via DoH.
+    final parsedUri = Uri.tryParse(normalized);
+    if (_http == null &&
+        parsedUri != null &&
+        !LiveCatalogParser.isLoopbackHost(parsedUri.host) &&
+        (sawRetryableHttpOrHtml || sawTransportFailure)) {
+      final viaDoh = await tryPass(
+        uas: candidateUas,
+        forceDoh: true,
+        omitDefaultAccept: true,
+      );
+      if (viaDoh != null) return viaDoh;
+    }
+
     throw firstError ?? Exception('无法连接配置地址');
   }
   /// Resolves either a remote URL, multi-depot URL, or pasted JSON/Base64/M3U/VOD config into

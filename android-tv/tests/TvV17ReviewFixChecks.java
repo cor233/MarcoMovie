@@ -25,8 +25,10 @@ public final class TvV17ReviewFixChecks {
 
     public static void main(String[] args) throws Exception {
         File spaced = new File("测试 + file.py").getAbsoluteFile();
-        check(NativePythonEngine.localScriptFile(spaced.toURI().toASCIIString()
-                        .replaceFirst("^file:/+", "file:///")).equals(spaced),
+        check(
+                NativePythonEngine.localScriptFile(
+                                spaced.toURI().toASCIIString().replaceFirst("^file:/+", "file:///"))
+                        .equals(spaced),
                 "encoded Unicode, spaces and literal plus in local Python URI");
         PinyinKeyboardModel k = keyboard();
         TvSearchImeState d = new TvSearchImeState();

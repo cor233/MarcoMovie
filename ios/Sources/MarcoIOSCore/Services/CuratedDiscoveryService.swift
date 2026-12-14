@@ -91,7 +91,7 @@ private final class CuratedDiscoveryStateBox: @unchecked Sendable {
         let old = doubanSession
         doubanSession = Self.makeDoubanSession()
         lock.unlock()
-        old.invalidateAndCancel()
+        old.marcoCancelTasksAndGracefullyInvalidate()
     }
 
     func reset() {
@@ -2223,9 +2223,30 @@ public enum CuratedDiscoveryService {
         let b = normalizeMatchKey(candidateTitle)
         guard !a.isEmpty, !b.isEmpty else { return 0 }
         if a == b { return 100 }
+        if areZhiDeEquivalentTitles(a, b) { return 95 }
         if b.hasPrefix(a) || a.hasPrefix(b) { return 80 }
         if b.contains(a) || a.contains(b) { return 60 }
         return 0
+    }
+
+    /// Returns true when two normalized Chinese titles (especially 4-character titles such as
+    /// `神之乐团` vs `神的乐团`) have identical length (>= 3) and differ solely by `之` <-> `的`.
+    public static func areZhiDeEquivalentTitles(_ a: String, _ b: String) -> Bool {
+        let charsA = Array(a)
+        let charsB = Array(b)
+        guard charsA.count >= 3, charsA.count == charsB.count else { return false }
+        var sawZhiDeSwap = false
+        for idx in 0..<charsA.count {
+            let ca = charsA[idx]
+            let cb = charsB[idx]
+            if ca == cb { continue }
+            if (ca == "之" && cb == "的") || (ca == "的" && cb == "之") {
+                sawZhiDeSwap = true
+                continue
+            }
+            return false
+        }
+        return sawZhiDeSwap
     }
 
     // MARK: - Private Helpers

@@ -94,8 +94,7 @@ final class CastScreen {
                         });
 
         final String currentName = deviceName;
-        Button renameBtn =
-                a.navButton("更改设备名称", "cast-rename", () -> promptRename(currentName));
+        Button renameBtn = a.navButton("更改设备名称", "cast-rename", () -> promptRename(currentName));
 
         Button refreshBtn =
                 a.navButton(
@@ -165,8 +164,10 @@ final class CastScreen {
         guide.setPadding(0, a.dp(6), 0, 0);
         infoCard.addView(guide);
 
-        LinearLayout.LayoutParams leftLp = stacked ? new LinearLayout.LayoutParams(-1, -2)
-                : new LinearLayout.LayoutParams(0, -2, 1.15f);
+        LinearLayout.LayoutParams leftLp =
+                stacked
+                        ? new LinearLayout.LayoutParams(-1, -2)
+                        : new LinearLayout.LayoutParams(0, -2, 1.15f);
         if (stacked) leftLp.bottomMargin = a.dp(14);
         else leftLp.rightMargin = a.dp(18);
         columns.addView(infoCard, leftLp);
@@ -186,8 +187,10 @@ final class CastScreen {
         qrHostView.setGravity(Gravity.CENTER_HORIZONTAL);
         qrCard.addView(qrHostView, new LinearLayout.LayoutParams(-1, -2));
 
-        LinearLayout.LayoutParams rightLp = stacked ? new LinearLayout.LayoutParams(-1, -2)
-                : new LinearLayout.LayoutParams(0, -2, 0.85f);
+        LinearLayout.LayoutParams rightLp =
+                stacked
+                        ? new LinearLayout.LayoutParams(-1, -2)
+                        : new LinearLayout.LayoutParams(0, -2, 0.85f);
         columns.addView(qrCard, rightLp);
         a.body.addView(columns, new LinearLayout.LayoutParams(-1, -2));
 

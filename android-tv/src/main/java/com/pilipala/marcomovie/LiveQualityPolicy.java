@@ -83,6 +83,103 @@ public final class LiveQualityPolicy {
         }
     }
 
+    interface UrlRewriter {
+        String rewrite(String url);
+    }
+
+    static final class QualityLine {
+        final LiveCatalog.Stream stream;
+        final String url;
+
+        QualityLine(LiveCatalog.Stream stream, String url) {
+            this.stream = stream;
+            this.url = url;
+        }
+    }
+
+    static List<QualityLine> qualityLines(
+            List<LiveCatalog.Stream> streams, String udpxy, UrlRewriter rewriter) {
+        List<QualityLine> lines = new ArrayList<>();
+        List<QualityLine> webLines = new ArrayList<>();
+        for (LiveCatalog.Stream stream : streams) {
+            String effective = rewriteMulticastUrl(stream.url, udpxy);
+            if (effective.isEmpty() || isMulticastUrl(effective)) continue;
+            String url = isEmbyLiveUrl(effective) ? effective : rewriter.rewrite(effective);
+            if (isDirectQualityUrl(url)) lines.add(new QualityLine(stream, url));
+            else if (isWebLiveUrl(url)) webLines.add(new QualityLine(stream, url));
+        }
+        return lines.isEmpty() ? webLines : lines;
+    }
+
+    static boolean isDirectQualityUrl(String url) {
+        if (url == null || url.trim().isEmpty()) return false;
+        if (isEmbyLiveUrl(url)) return true;
+        String lower = url.trim().toLowerCase(Locale.ROOT);
+        return lower.startsWith("http://") || lower.startsWith("https://")
+                || lower.startsWith("rtsp://") || lower.startsWith("rtsps://")
+                || lower.startsWith("udp://") || lower.startsWith("rtp://");
+    }
+
+    static boolean isWebLiveUrl(String url) {
+        return url != null && url.regionMatches(true, 0, "webview://", 0, 10);
+    }
+
+    static int qualityIndex(List<QualityLine> lines, int requested, LiveCatalog.Stream preferred) {
+        if (lines.isEmpty()) return -1;
+        if (requested >= 0) return Math.min(requested, lines.size() - 1);
+        for (int index = 0; index < lines.size(); index++) {
+            if (lines.get(index).stream == preferred) return index;
+        }
+        return -1;
+    }
+
+    static int checkedQualityIndex(org.json.JSONObject media, int count) {
+        int selected = media == null ? -1 : media.optInt("_qualityIdx", -1);
+        return selected >= 0 && selected < count ? selected : -1;
+    }
+
+    static int nextUntriedQuality(org.json.JSONArray lines, int current, org.json.JSONArray tried) {
+        if (lines == null || lines.length() == 0) return -1;
+        int count = lines.length();
+        boolean known = current >= 0 && current < count;
+        int first = known ? current + 1 : 0;
+        int remaining = known ? count - 1 : count;
+        for (int offset = 0; offset < remaining; offset++) {
+            int candidate = (first + offset) % count;
+            org.json.JSONObject line = lines.optJSONObject(candidate);
+            if (line == null || line.optString("url", "").isEmpty()) continue;
+            boolean used = false;
+            if (tried != null) {
+                for (int i = 0; i < tried.length(); i++) {
+                    if (tried.optInt(i, -1) == candidate) {
+                        used = true;
+                        break;
+                    }
+                }
+            }
+            if (!used) return candidate;
+        }
+        return -1;
+    }
+
+    static int nextLiveQuality(org.json.JSONObject media) {
+        org.json.JSONArray lines = media.optJSONArray("qualities");
+        int current = checkedQualityIndex(media, lines == null ? 0 : lines.length());
+        org.json.JSONArray tried = media.optJSONArray("_liveTried");
+        if (media.optBoolean("_livePreferredStart") && current > 0) {
+            return nextUntriedQuality(lines, -1, new org.json.JSONArray().put(current));
+        }
+        return nextUntriedQuality(lines, current, tried);
+    }
+
+    static long liveStartupTimeout(org.json.JSONObject media) {
+        return nextLiveQuality(media) < 0 ? 15_000L : 7_500L;
+    }
+
+    static String lineNumberLabel(int index) {
+        return index < 0 ? "—" : Integer.toString(index + 1);
+    }
+
     public static final class CustomLiveSource {
         public final String name;
         public final String url;
@@ -96,10 +193,16 @@ public final class LiveQualityPolicy {
     public static final class NamedCatalog {
         public final String sourceName;
         public final LiveCatalog.Catalog catalog;
+        final Map<String, String> sourceHeaders;
 
         public NamedCatalog(String sourceName, LiveCatalog.Catalog catalog) {
+            this(sourceName, catalog, Collections.emptyMap());
+        }
+
+        NamedCatalog(String sourceName, LiveCatalog.Catalog catalog, Map<String, String> sourceHeaders) {
             this.sourceName = sourceName == null ? "" : sourceName.trim();
             this.catalog = catalog;
+            this.sourceHeaders = sourceHeaders;
         }
     }
 
@@ -671,9 +774,12 @@ public final class LiveQualityPolicy {
         if (inputs != null) {
             for (NamedCatalog named : inputs) {
                 if (named == null || named.catalog == null) continue;
-                if (!merged.options.containsKey("x-tvg-url")
-                        && named.catalog.options.containsKey("x-tvg-url")) {
-                    merged.options.put("x-tvg-url", named.catalog.options.get("x-tvg-url"));
+                if (!merged.options.containsKey("x-tvg-url")) {
+                    String epgUrl = LiveCatalog.declaredEpgUrl(named.catalog);
+                    if (!epgUrl.isEmpty()) {
+                        merged.options.put("x-tvg-url", epgUrl);
+                        merged.epgHeaders.putAll(named.sourceHeaders);
+                    }
                 }
                 for (LiveCatalog.Group srcGroup : named.catalog.groups) {
                     for (LiveCatalog.Channel srcCh : srcGroup.channels) {
@@ -865,6 +971,19 @@ public final class LiveQualityPolicy {
             sb.append(items.get(i));
         }
         return sb.toString();
+    }
+
+    static final class MetricsSnapshot {
+        private String json = "";
+        private Map<String, Metrics> parsed = Collections.emptyMap();
+
+        Map<String, Metrics> read(String rawJson) {
+            if (!java.util.Objects.equals(json, rawJson)) {
+                parsed = parseMetrics(rawJson);
+                json = rawJson;
+            }
+            return parsed;
+        }
     }
 
     public static Map<String, Metrics> parseMetrics(String rawJson) {

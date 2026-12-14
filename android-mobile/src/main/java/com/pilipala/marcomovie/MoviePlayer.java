@@ -942,6 +942,16 @@ public class MoviePlayer {
         return onMain(() -> unsupportedDvProfile5);
     }
 
+    /**
+     * Whether this backend passes native HDR PQ/HLG/DV buffers directly through its SurfaceView.
+     * Tone-mapped GLES renderers (such as {@link MpvPlayer} under {@code gpu-context=android}
+     * OpenGL ES) output sRGB/BT.709 and override this to {@code false} so the Activity window does
+     * not enter {@code COLOR_MODE_HDR} on top of already tone-mapped video.
+     */
+    public boolean outputsHdrSurface() {
+        return true;
+    }
+
     public String activeVideoMimeType() {
         if (exo == null) return "";
         return onMain(
@@ -1129,11 +1139,16 @@ public class MoviePlayer {
                     new DefaultDataSource.Factory(
                             context, new ChunkedProxyDataSource.Factory(http, startupState));
             mediaMime = resolvedMime;
+            boolean localTsFile =
+                    address != null
+                            && "file".equalsIgnoreCase(address.getScheme())
+                            && address.toString().toLowerCase(Locale.ROOT).endsWith(".ts");
             androidx.media3.extractor.DefaultExtractorsFactory extractors =
                     new androidx.media3.extractor.DefaultExtractorsFactory()
                             .setConstantBitrateSeekingEnabled(true)
-                            .setTsExtractorTimestampSearchBytes((ijkMode ? 3600 : 1500) * 188);
-            if (ijkMode) {
+                            .setTsExtractorTimestampSearchBytes(
+                                    ((ijkMode || localTsFile) ? 3600 : 1500) * 188);
+            if (ijkMode || localTsFile) {
                 extractors.setTsExtractorFlags(
                         androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
                                         .FLAG_ALLOW_NON_IDR_KEYFRAMES

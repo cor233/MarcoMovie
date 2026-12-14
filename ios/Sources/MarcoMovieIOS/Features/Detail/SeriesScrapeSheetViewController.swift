@@ -784,6 +784,58 @@ public final class SeriesScrapeSheetViewController: UIViewController, UISearchBa
             epMap[eKey] = episodeDraft
         }
         store.storage.saveEpisodeScrapeOverrides(epMap)
+
+        let scrapedPosterUrl = seriesDraft.posterUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !scrapedPosterUrl.isEmpty {
+            let targetTitle = video.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let matchedTitle = seriesDraft.matchedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveYear = seriesDraft.matchedYear.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? video.year
+                : seriesDraft.matchedYear
+            let animeDecision = AnimeContextResolver.resolve(
+                title: targetTitle,
+                tag: video.tag,
+                remarks: video.remarks,
+                wantMotionComic: seriesDraft.isMotionComic ? true : nil
+            )
+            let effectiveMotionComic = seriesDraft.isMotionComic || animeDecision.isMotionComic
+            let effectiveAnime = !effectiveMotionComic && animeDecision.isAnime
+            _ = PosterImageLoader.shared.loadImage(
+                urlString: scrapedPosterUrl,
+                headers: site.headers,
+                isPrivate: false,
+                title: targetTitle,
+                year: effectiveYear,
+                maxPixelDimension: 720,
+                preferPortrait: true,
+                wantMotionComic: effectiveMotionComic,
+                isAnime: effectiveAnime
+            ) { image in
+                guard let image = image else { return }
+                if !targetTitle.isEmpty {
+                    PosterImageLoader.shared.mirrorScrapedPortraitArtwork(
+                        image,
+                        resolvedUrl: scrapedPosterUrl,
+                        title: targetTitle,
+                        year: effectiveYear,
+                        wantMotionComic: effectiveMotionComic,
+                        isAnime: effectiveAnime,
+                        isPrivate: false
+                    )
+                }
+                if !matchedTitle.isEmpty && matchedTitle != targetTitle {
+                    PosterImageLoader.shared.mirrorScrapedPortraitArtwork(
+                        image,
+                        resolvedUrl: scrapedPosterUrl,
+                        title: matchedTitle,
+                        year: effectiveYear,
+                        wantMotionComic: effectiveMotionComic,
+                        isAnime: effectiveAnime,
+                        isPrivate: false
+                    )
+                }
+            }
+        }
     }
 
     @objc private func handleSaveAndClose() {

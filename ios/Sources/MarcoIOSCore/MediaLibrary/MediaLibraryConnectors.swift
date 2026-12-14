@@ -250,12 +250,20 @@ public enum ExternalMediaLibraryDispatcher {
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
+    /// Resolves the dynamic client version from `Bundle.main` (`CFBundleShortVersionString`),
+    /// falling back to `"0.8.12"` in CLI/unit-test environments without a host app bundle.
+    public static var clientAppVersion: String {
+        let bundled = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return bundled.isEmpty ? "0.8.12" : bundled
+    }
+
     public static func embyAuthorizationHeader(deviceId: String, token: String = "") -> String {
         let cleanDevice = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveDevice = cleanDevice.isEmpty ? "marco-ios-v12" : cleanDevice
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let tokenPart = cleanToken.isEmpty ? "" : ", Token=\"\(cleanToken)\""
-        return "MediaBrowser Client=\"Marco Movie\", Device=\"iOS\", DeviceId=\"\(effectiveDevice)\", Version=\"0.8.0\"\(tokenPart)"
+        return "MediaBrowser Client=\"Marco Movie\", Device=\"iOS\", DeviceId=\"\(effectiveDevice)\", Version=\"\(clientAppVersion)\"\(tokenPart)"
     }
 
     public static func isVideoFileName(_ name: String) -> Bool {
@@ -1497,7 +1505,7 @@ public enum ExternalMediaLibraryDispatcher {
         req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("Marco Movie", forHTTPHeaderField: "X-Plex-Product")
-        req.setValue("0.8.0", forHTTPHeaderField: "X-Plex-Version")
+        req.setValue(clientAppVersion, forHTTPHeaderField: "X-Plex-Version")
         req.setValue("iOS", forHTTPHeaderField: "X-Plex-Platform")
         req.setValue(clientIdentifier, forHTTPHeaderField: "X-Plex-Client-Identifier")
         let form = "user%5Blogin%5D=\(qEnc(cleanUser))&user%5Bpassword%5D=\(qEnc(password))"
@@ -1556,7 +1564,7 @@ public enum ExternalMediaLibraryDispatcher {
         req.setValue(cleanToken, forHTTPHeaderField: "X-Plex-Token")
         req.setValue(clientIdentifier, forHTTPHeaderField: "X-Plex-Client-Identifier")
         req.setValue("Marco Movie", forHTTPHeaderField: "X-Plex-Product")
-        req.setValue("0.8.0", forHTTPHeaderField: "X-Plex-Version")
+        req.setValue(clientAppVersion, forHTTPHeaderField: "X-Plex-Version")
         req.setValue("iOS", forHTTPHeaderField: "X-Plex-Platform")
 
         let (data, resp) = try await effectiveSession.marcoData(for: req)

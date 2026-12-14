@@ -591,7 +591,7 @@ final class CloudSync {
                 Collections.sort(names, (a, b) -> Long.compare(obj.optLong(b), obj.optLong(a)));
                 for (int i = 0; i < Math.min(MAX_TOMBSTONES, names.size()); i++) {
                     String k = names.get(i);
-                    long ts = obj.optLong(k, 0L);
+                    long ts = WatchHistory.normalizeEpochMs(obj.optLong(k, 0L));
                     if (!k.isEmpty() && ts > 0L) t.stamps.put(k, ts);
                 }
             } catch (Exception e) {
@@ -854,29 +854,19 @@ final class CloudSync {
                         tombs.merge(Tombstones.read(subOnlyTombs.toString()));
                     }
                 }
-                JSONArray hArr = root.optJSONArray("watch_history");
-                if (hArr == null) hArr = root.optJSONArray("history");
-                if (hArr == null) hArr = root.optJSONArray("watchHistory");
+                JSONArray hArr = optFlexibleJsonArray(root, "watch_history", "history", "watchHistory");
                 JSONObject prefsBag = root.optJSONObject("prefs");
                 if (prefsBag == null) prefsBag = root.optJSONObject("settings");
                 if (hArr == null && prefsBag != null) {
-                    Object rawH = prefsBag.opt("watch_history");
-                    if (rawH instanceof JSONArray) hArr = (JSONArray) rawH;
-                    else if (rawH instanceof String && !((String) rawH).isEmpty()) {
-                        hArr = new JSONArray((String) rawH);
-                    }
+                    hArr = optFlexibleJsonArray(prefsBag, "watch_history", "history", "watchHistory");
                 }
                 rawRemoteHistArray = hArr;
                 if (syncHistory && hArr != null) {
                     remoteHist = parseRemoteHistory(hArr);
                 }
-                JSONArray fArr = root.optJSONArray("favorites");
+                JSONArray fArr = optFlexibleJsonArray(root, "favorites");
                 if (fArr == null && prefsBag != null) {
-                    Object rawF = prefsBag.opt("favorites");
-                    if (rawF instanceof JSONArray) fArr = (JSONArray) rawF;
-                    else if (rawF instanceof String && !((String) rawF).isEmpty()) {
-                        fArr = new JSONArray((String) rawF);
-                    }
+                    fArr = optFlexibleJsonArray(prefsBag, "favorites");
                 }
                 rawRemoteFavsArray = fArr;
                 if (syncHistory && fArr != null) {
@@ -1163,29 +1153,51 @@ final class CloudSync {
                 + (s.rawContent == null ? 0 : s.rawContent.hashCode());
     }
 
+    private static JSONArray optFlexibleJsonArray(JSONObject obj, String... keys) {
+        if (obj == null || keys == null) return null;
+        for (String k : keys) {
+            if (k == null || !obj.has(k) || obj.isNull(k)) continue;
+            Object raw = obj.opt(k);
+            if (raw instanceof JSONArray) return (JSONArray) raw;
+            if (raw instanceof String) {
+                String t = ((String) raw).trim();
+                if (t.startsWith("[") && t.endsWith("]")) {
+                    try {
+                        return new JSONArray(t);
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
     private static List<WatchHistory.Entry> parseRemoteHistory(JSONArray arr) {
         List<WatchHistory.Entry> out = new ArrayList<>();
         for (int i = 0; i < arr.length(); i++) {
             JSONObject o = arr.optJSONObject(i);
             if (o == null) continue;
-            String site = o.optString("site", o.optString("siteKey", "")).trim();
-            String id = o.optString("id", o.optString("vodId", "")).trim();
+            String site = WatchHistory.optFirstSafeString(o, "site", "siteKey", "site_key");
+            String id = WatchHistory.optFirstSafeString(o, "id", "vodId", "vod_id");
             if (site.isEmpty() || id.isEmpty() || "live".equals(site)) continue;
             WatchHistory.Entry e = new WatchHistory.Entry();
             e.site = site;
             e.id = id;
-            e.title = o.optString("title", "").trim();
-            e.poster = o.optString("poster", "");
-            e.line = o.optString("line", o.optString("routeName", ""));
-            e.lineId = o.optString("lineId", o.optString("routeId", "")).trim();
-            e.driveKey = o.optString("driveKey", "").trim();
+            e.title = WatchHistory.optFirstSafeString(o, "title", "vodName", "vod_name", "name");
+            e.poster = WatchHistory.optFirstSafeString(o, "poster", "vodPic", "vod_pic", "pic");
+            e.line = WatchHistory.optFirstSafeString(o, "line", "routeName", "playFrom");
+            e.lineId = WatchHistory.optFirstSafeString(o, "lineId", "routeId");
+            e.driveKey = WatchHistory.optFirstSafeString(o, "driveKey", "drive_key");
             e.episode =
-                    o.optString(
-                            "episode", o.optString("episodeName", o.optString("episodeTitle", "")));
-            e.episodeKey = o.optString("episodeKey", "").trim();
+                    WatchHistory.optFirstSafeString(
+                            o, "episode", "episodeName", "episodeTitle", "ep");
+            e.episodeKey = WatchHistory.optFirstSafeString(o, "episodeKey", "episode_key");
             e.episodeMediaId =
-                    WatchHistory.sanitizeEpisodeMediaId(o.optString("episodeMediaId", ""));
-            String legacyRemoteUrl = o.optString("episodeUrl", "").trim();
+                    WatchHistory.sanitizeEpisodeMediaId(
+                            WatchHistory.optFirstSafeString(
+                                    o, "episodeMediaId", "episode_media_id"));
+            String legacyRemoteUrl =
+                    WatchHistory.optFirstSafeString(o, "episodeUrl", "episode_url");
             if (e.episodeKey.isEmpty() && !legacyRemoteUrl.isEmpty()) {
                 e.episodeKey = HistoryResumeMatcher.stableEpisodeKey(legacyRemoteUrl);
             }
@@ -1193,12 +1205,24 @@ final class CloudSync {
                 e.driveKey = NetdiskStore.detectDriveKeyFromEpisodeUrl(legacyRemoteUrl);
             }
             e.episodeUrl = "";
-            e.index = Math.max(0, o.optInt("index", o.optInt("episodeIndex", 0)));
-            long pos = o.has("position") ? o.optLong("position", 0L) : o.optLong("positionMs", 0L);
-            long dur = o.has("duration") ? o.optLong("duration", 0L) : o.optLong("durationMs", 0L);
+            String rawShare = WatchHistory.optFirstSafeString(o, "shareUrl", "share_url");
+            if (Cms.Site.looksLikeNetdiskShareId(rawShare)) {
+                e.shareUrl = rawShare;
+            } else if (Cms.Site.looksLikeNetdiskShareId(e.id)) {
+                e.shareUrl = e.id;
+            } else {
+                e.shareUrl = "";
+            }
+            long idx = WatchHistory.optNonNegativeLong(o, "index", "episodeIndex");
+            long pos = WatchHistory.optNonNegativeLong(o, "position", "positionMs", "position_ms");
+            long dur = WatchHistory.optNonNegativeLong(o, "duration", "durationMs", "duration_ms");
+            e.index = (int) Math.max(0L, Math.min(Integer.MAX_VALUE, idx));
             e.position = (int) Math.max(0L, Math.min(Integer.MAX_VALUE, pos));
             e.duration = (int) Math.max(0L, Math.min(Integer.MAX_VALUE, dur));
-            e.updated = Math.max(1L, o.optLong("updated", o.optLong("updatedAt", 1L)));
+            long upd =
+                    WatchHistory.parseEpochMs(
+                            o, "updated", "updatedAt", "updated_at", "timestamp", "time");
+            e.updated = Math.max(1L, upd);
             out.add(e);
         }
         return out;
@@ -1209,16 +1233,19 @@ final class CloudSync {
         for (int i = 0; i < arr.length(); i++) {
             JSONObject o = arr.optJSONObject(i);
             if (o == null) continue;
-            String site = o.optString("site", o.optString("siteKey", "")).trim();
-            String id = o.optString("id", o.optString("vodId", "")).trim();
+            String site = WatchHistory.optFirstSafeString(o, "site", "siteKey", "site_key");
+            String id = WatchHistory.optFirstSafeString(o, "id", "vodId", "vod_id");
             if (site.isEmpty() || id.isEmpty()) continue;
             Favorites.Entry f = new Favorites.Entry();
             f.site = site;
             f.id = id;
-            f.title = o.optString("title", "").trim();
-            f.poster = o.optString("poster", "");
+            f.title = WatchHistory.optFirstSafeString(o, "title", "vodName", "vod_name", "name");
+            f.poster = WatchHistory.optFirstSafeString(o, "poster", "vodPic", "vod_pic", "pic");
             out.add(f);
-            addedAtMap.put(f.key(), Math.max(1L, o.optLong("updated", o.optLong("addedAt", 1L))));
+            long added =
+                    WatchHistory.parseEpochMs(
+                            o, "updated", "addedAt", "updatedAt", "updated_at", "timestamp");
+            addedAtMap.put(f.key(), Math.max(1L, added));
         }
     }
 

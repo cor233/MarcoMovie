@@ -541,9 +541,178 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
         "ts", "m4s", "mp4", "m4a", "m4v", "aac", "mp3", "key", "vtt", "srt",
     ]
 
-    /// Computes a truthful loopback proxy leaf filename for `url` without fabricating a fake
-    /// `.m3u8` suffix on non-HLS direct media or extensionless streams.
-    public static func proxyLeafFileName(for url: URL) -> String {
+    private static let genericUpstreamMimeTypes: Set<String> = [
+        "application/octet-stream",
+        "binary/octet-stream",
+        "application/force-download",
+        "application/download",
+        "application/x-download",
+        "application/unknown",
+        "text/plain",
+    ]
+
+    private static func mediaExtensionFromContentTypeOrToken(_ raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let base = raw
+            .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
+            .first
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+        guard !base.isEmpty else { return nil }
+        switch base {
+        case "application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl", "audio/x-mpegurl",
+             "m3u8", "m3u", "hls":
+            return "m3u8"
+        case "video/mp4", "video/x-m4v", "mp4", "m4v":
+            return "mp4"
+        case "video/quicktime", "mov":
+            return "mov"
+        case "video/x-matroska", "video/matroska", "mkv":
+            return "mkv"
+        case "video/mp2t", "video/mpeg2-ts", "ts", "m2ts", "mts":
+            return "ts"
+        case "video/webm", "webm":
+            return "webm"
+        case "video/x-flv", "video/flv", "flv":
+            return "flv"
+        case "video/x-msvideo", "video/avi", "video/msvideo", "avi":
+            return "avi"
+        case "application/dash+xml", "mpd":
+            return "mpd"
+        case "audio/mpeg", "mp3":
+            return "mp3"
+        case "audio/mp4", "m4a":
+            return "m4a"
+        case "audio/aac", "aac":
+            return "aac"
+        case "audio/flac", "flac":
+            return "flac"
+        default:
+            let cleaned = base.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            if Self.knownMediaExtensions.contains(cleaned) {
+                return cleaned
+            }
+            return nil
+        }
+    }
+
+    private static func mimeTypeForMediaExtension(_ rawExt: String) -> String? {
+        let ext = rawExt.trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n")).lowercased()
+        switch ext {
+        case "m3u8", "m3u":
+            return "application/vnd.apple.mpegurl"
+        case "mp4", "m4v":
+            return "video/mp4"
+        case "mov":
+            return "video/quicktime"
+        case "mkv":
+            return "video/x-matroska"
+        case "ts", "m2ts", "mts":
+            return "video/mp2t"
+        case "webm":
+            return "video/webm"
+        case "flv":
+            return "video/x-flv"
+        case "avi":
+            return "video/x-msvideo"
+        case "mpd":
+            return "application/dash+xml"
+        case "mp3":
+            return "audio/mpeg"
+        case "m4a":
+            return "audio/mp4"
+        case "aac":
+            return "audio/aac"
+        case "flac":
+            return "audio/flac"
+        default:
+            return nil
+        }
+    }
+
+    private static func sniffMediaMimeFromMagicBytes(_ data: Data) -> String? {
+        guard !data.isEmpty else { return nil }
+        if startsWithExtM3u(data) {
+            return "application/vnd.apple.mpegurl"
+        }
+        let bytes = [UInt8](data.prefix(64))
+        if bytes.count >= 8 {
+            let box = String(bytes: bytes[4..<8], encoding: .isoLatin1) ?? ""
+            if box == "ftyp" {
+                if bytes.count >= 12 {
+                    let brand = String(bytes: bytes[8..<12], encoding: .isoLatin1) ?? ""
+                    if brand == "qt  " {
+                        return "video/quicktime"
+                    }
+                }
+                return "video/mp4"
+            }
+            if box == "styp" || box == "moof" || box == "moov" {
+                return "video/mp4"
+            }
+        }
+        if bytes.count >= 4 && bytes[0] == 0x1A && bytes[1] == 0x45 && bytes[2] == 0xDF && bytes[3] == 0xA3 {
+            let asciiHead = String(bytes: bytes, encoding: .isoLatin1)?.lowercased() ?? ""
+            if asciiHead.contains("webm") {
+                return "video/webm"
+            }
+            return "video/x-matroska"
+        }
+        if bytes.count >= 3 && bytes[0] == 0x46 && bytes[1] == 0x4C && bytes[2] == 0x56 {
+            return "video/x-flv"
+        }
+        if isLikelyMpegTsData(data) {
+            return "video/mp2t"
+        }
+        return nil
+    }
+
+    private static func extensionFromUrlQuery(_ url: URL) -> String? {
+        guard let queryItems = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else {
+            return nil
+        }
+        for item in queryItems {
+            let key = item.name.lowercased()
+            guard let rawVal = item.value?.trimmingCharacters(in: .whitespacesAndNewlines), !rawVal.isEmpty else {
+                continue
+            }
+            let decoded = rawVal.removingPercentEncoding ?? rawVal
+            if key == "format" || key == "ext" || key == "type" || key == "mime" {
+                if let ext = mediaExtensionFromContentTypeOrToken(decoded) {
+                    return ext
+                }
+            } else if key == "filename" || key == "name" || key == "fname" || key == "file_name" || key == "attname" {
+                let candidateExt = (decoded as NSString).pathExtension.lowercased()
+                if candidateExt == "m3u8" || candidateExt == "m3u" {
+                    return "m3u8"
+                }
+                if Self.knownMediaExtensions.contains(candidateExt) {
+                    return candidateExt
+                }
+            } else if key == "response-content-disposition" || key == "content-disposition" {
+                let inferred = NetdiskRangeProxyServer.inferMediaContentTypeAndExtension(
+                    contentTypeHint: nil,
+                    upstreamContentType: nil,
+                    contentDisposition: decoded,
+                    url: url
+                )
+                if let ext = inferred.fileExtension, !ext.isEmpty {
+                    return ext
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Computes a truthful loopback proxy leaf filename for `url`, honoring URL path extensions,
+    /// optional `contentTypeHint`/`fileNameHint`, and explicit format/filename query parameters
+    /// without fabricating a fake `.m3u8` suffix on opaque extensionless streams.
+    public static func proxyLeafFileName(
+        for url: URL,
+        contentTypeHint: String? = nil,
+        fileNameHint: String? = nil
+    ) -> String {
         let ext = url.pathExtension.lowercased()
         let lowerPath = url.path.lowercased()
         if ext == "m3u8" || ext == "m3u" || lowerPath.hasSuffix(".m3u8") {
@@ -552,7 +721,69 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
         if Self.knownMediaExtensions.contains(ext) {
             return "stream.\(ext)"
         }
+        if let fileName = fileNameHint?.trimmingCharacters(in: .whitespacesAndNewlines), !fileName.isEmpty {
+            let hintExt = (fileName as NSString).pathExtension.lowercased()
+            if hintExt == "m3u8" || hintExt == "m3u" {
+                return "master.m3u8"
+            }
+            if Self.knownMediaExtensions.contains(hintExt) {
+                return "stream.\(hintExt)"
+            }
+        }
+        if let ctExt = mediaExtensionFromContentTypeOrToken(contentTypeHint) {
+            return ctExt == "m3u8" ? "master.m3u8" : "stream.\(ctExt)"
+        }
+        if let queryExt = extensionFromUrlQuery(url) {
+            return queryExt == "m3u8" ? "master.m3u8" : "stream.\(queryExt)"
+        }
         return "stream"
+    }
+
+    /// Resolves an accurate media `Content-Type` for non-HLS 2xx responses whenever the upstream
+    /// omits `Content-Type` or sends a generic `application/octet-stream` / `text/plain` value.
+    public static func inferEffectiveMediaContentType(
+        statusCode: Int,
+        upstreamContentType: String?,
+        requestLeaf: String,
+        targetUrl: URL,
+        firstChunk: Data?,
+        contentTypeHint: String? = nil,
+        fileNameHint: String? = nil
+    ) -> String {
+        let trimmedUpstream = upstreamContentType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard (200...299).contains(statusCode) else {
+            return trimmedUpstream.isEmpty ? "application/octet-stream" : trimmedUpstream
+        }
+        let upstreamBase = trimmedUpstream
+            .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
+            .first
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+        let isGeneric = upstreamBase.isEmpty || genericUpstreamMimeTypes.contains(upstreamBase)
+        guard isGeneric else {
+            return trimmedUpstream
+        }
+
+        if let chunk = firstChunk, let magicMime = sniffMediaMimeFromMagicBytes(chunk) {
+            return magicMime
+        }
+        let leafExt = (requestLeaf as NSString).pathExtension.lowercased()
+        if !leafExt.isEmpty, let leafMime = mimeTypeForMediaExtension(leafExt) {
+            return leafMime
+        }
+        let inferred = NetdiskRangeProxyServer.inferMediaContentTypeAndExtension(
+            contentTypeHint: contentTypeHint,
+            upstreamContentType: nil,
+            contentDisposition: nil,
+            url: targetUrl,
+            originalFileName: fileNameHint
+        )
+        if inferred.mimeType != "application/octet-stream" {
+            return inferred.mimeType
+        }
+        if let queryExt = extensionFromUrlQuery(targetUrl), let queryMime = mimeTypeForMediaExtension(queryExt) {
+            return queryMime
+        }
+        return trimmedUpstream.isEmpty ? "application/octet-stream" : trimmedUpstream
     }
 
     private struct StreamSession: Sendable {
@@ -563,6 +794,8 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
         let stripHlsAds: Bool
         let adHosts: [String]
         let allowInvalidCert: Bool
+        let contentTypeHint: String?
+        let fileNameHint: String?
         let createdAt: Date
     }
 
@@ -587,7 +820,7 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
     private var cancelledRequestsTotal: Int = 0
     private var totalStreamedChunks: Int = 0
     private var totalStreamedBytes: Int64 = 0
-    private var listener: NWListener?
+    private var listener: LoopbackTcpListener?
     private(set) public var port: UInt16 = 0
     private let strictStreamingDelegate: LocalHeaderStreamingDelegate?
     private let strictUrlSession: URLSession?
@@ -642,48 +875,29 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
             return existingPort
         }
 
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
-
-        let nwListener = try NWListener(using: params)
-        nwListener.newConnectionHandler = { [weak self] connection in
+        let startedListener = try await LoopbackTcpListener.start(
+            queue: self.queue,
+            loopbackOnly: true
+        ) { [weak self] connection in
             self?.handleConnection(connection)
         }
 
-        let boundPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
-            let once = MarcoOnceFlag()
-            nwListener.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    guard once.tryClaim() else { return }
-                    if let p = nwListener.port?.rawValue, p > 0 {
-                        continuation.resume(returning: p)
-                    } else {
-                        continuation.resume(throwing: MarcoError.networkFailure("本地代理端口分配失败"))
-                    }
-                case .failed(let err):
-                    guard once.tryClaim() else { return }
-                    continuation.resume(throwing: MarcoError.networkFailure("本地代理启动失败：\(err)"))
-                case .cancelled:
-                    guard once.tryClaim() else { return }
-                    continuation.resume(throwing: MarcoError.networkFailure("本地代理已取消"))
-                default:
-                    break
-                }
+        var duplicateToCancel: LoopbackTcpListener?
+        let boundPort = withLock { () -> UInt16 in
+            if self.listener != nil && self.port > 0 {
+                duplicateToCancel = startedListener
+                return self.port
             }
-            nwListener.start(queue: self.queue)
+            self.listener = startedListener
+            self.port = startedListener.port
+            return startedListener.port
         }
-
-        withLock {
-            self.listener = nwListener
-            self.port = boundPort
-        }
+        duplicateToCancel?.cancel()
         return boundPort
     }
 
     public func stop() {
-        let (current, allHandles) = withLock { () -> (NWListener?, [ActiveRequestHandle]) in
+        let (current, allHandles) = withLock { () -> (LoopbackTcpListener?, [ActiveRequestHandle]) in
             let existing = listener
             listener = nil
             port = 0
@@ -1118,7 +1332,9 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
         isLive: Bool = false,
         stripHlsAds: Bool = true,
         adHosts: [String] = [],
-        allowInvalidCert: Bool = false
+        allowInvalidCert: Bool = false,
+        contentTypeHint: String? = nil,
+        fileNameHint: String? = nil
     ) async throws -> (sessionId: String, proxyUrl: URL) {
         let activePort = try await startIfNeeded()
         var tokenBytes = [UInt8](repeating: 0, count: 12)
@@ -1134,6 +1350,8 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
             stripHlsAds: stripHlsAds,
             adHosts: adHosts,
             allowInvalidCert: allowInvalidCert,
+            contentTypeHint: contentTypeHint,
+            fileNameHint: fileNameHint,
             createdAt: Date()
         )
 
@@ -1153,7 +1371,11 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
         }
         for h in evictedHandles { h.cancel() }
 
-        let leaf = Self.proxyLeafFileName(for: url)
+        let leaf = Self.proxyLeafFileName(
+            for: url,
+            contentTypeHint: contentTypeHint,
+            fileNameHint: fileNameHint
+        )
         guard let proxyUrl = URL(string: "http://127.0.0.1:\(activePort)/proxy/\(sessionId)/\(leaf)") else {
             throw MarcoError.networkFailure("无法构造本地代理播放地址")
         }
@@ -1166,7 +1388,9 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
         isLive: Bool = false,
         stripHlsAds: Bool = true,
         adHosts: [String] = [],
-        allowInvalidCert: Bool = false
+        allowInvalidCert: Bool = false,
+        contentTypeHint: String? = nil,
+        fileNameHint: String? = nil
     ) async throws -> (sessionId: String, proxyUrl: URL) {
         let host = (url.host ?? "").lowercased()
         let isLoopback = (host == "127.0.0.1" || host == "localhost" || host == "::1")
@@ -1189,24 +1413,42 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
             isLive: isLive,
             stripHlsAds: stripHlsAds,
             adHosts: adHosts,
-            allowInvalidCert: allowInvalidCert
+            allowInvalidCert: allowInvalidCert,
+            contentTypeHint: contentTypeHint,
+            fileNameHint: fileNameHint
         )
     }
 
     public func registerStream(
         url: URL,
         policy: NetdiskHeaderPolicy,
-        allowInvalidCert: Bool = false
+        allowInvalidCert: Bool = false,
+        contentTypeHint: String? = nil,
+        fileNameHint: String? = nil
     ) async throws -> URL {
-        try await registerStreamWithId(url: url, policy: policy, allowInvalidCert: allowInvalidCert).proxyUrl
+        try await registerStreamWithId(
+            url: url,
+            policy: policy,
+            allowInvalidCert: allowInvalidCert,
+            contentTypeHint: contentTypeHint,
+            fileNameHint: fileNameHint
+        ).proxyUrl
     }
 
     public func registerStream(
         url: URL,
         headers: [String: String],
-        allowInvalidCert: Bool = false
+        allowInvalidCert: Bool = false,
+        contentTypeHint: String? = nil,
+        fileNameHint: String? = nil
     ) async throws -> URL {
-        try await registerStreamWithId(url: url, headers: headers, allowInvalidCert: allowInvalidCert).proxyUrl
+        try await registerStreamWithId(
+            url: url,
+            headers: headers,
+            allowInvalidCert: allowInvalidCert,
+            contentTypeHint: contentTypeHint,
+            fileNameHint: fileNameHint
+        ).proxyUrl
     }
 
     // MARK: - Disguised MPEG-TS Header Stripping (`0x47` Sync Lock)
@@ -1656,13 +1898,13 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
 
     // MARK: - Loopback Connection Handling
 
-    private func handleConnection(_ connection: NWConnection) {
+    private func handleConnection(_ connection: LoopbackTcpConnection) {
         connection.start(queue: queue)
         receiveHttpRequest(connection: connection, accumulated: Data())
     }
 
-    private func receiveHttpRequest(connection: NWConnection, accumulated: Data) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 32_768) { [weak self] data, _, isComplete, error in
+    private func receiveHttpRequest(connection: LoopbackTcpConnection, accumulated: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 32_768) { [weak self] data, isComplete, error in
             guard let self = self else {
                 connection.cancel()
                 return
@@ -1688,7 +1930,7 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
         }
     }
 
-    private func processRequestHeader(_ headerData: Data, connection: NWConnection, clientHalfClosed: Bool = false) {
+    private func processRequestHeader(_ headerData: Data, connection: LoopbackTcpConnection, clientHalfClosed: Bool = false) {
         let headerText = String(decoding: headerData, as: UTF8.self)
         let lines = headerText.components(separatedBy: "\r\n")
         guard let requestLine = lines.first else {
@@ -1720,7 +1962,7 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
             return
         }
         let segments = comps.path.split(separator: "/").map(String.init)
-        guard segments.count >= 2, segments[0] == "proxy" else {
+        guard segments.count >= 2, (segments[0] == "proxy" || segments[0] == "stream") else {
             sendError(connection: connection, status: 404, message: "Not Found")
             return
         }
@@ -1845,16 +2087,11 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
             return
         }
 
-        connection.stateUpdateHandler = { state in
-            switch state {
-            case .failed, .cancelled:
-                requestTask.cancel()
-            default:
-                break
-            }
+        connection.setDisconnectHandler {
+            requestTask.cancel()
         }
         if !clientHalfClosed {
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, error in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, isComplete, error in
                 if error != nil && !isComplete {
                     requestTask.cancel()
                 }
@@ -1863,7 +2100,7 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
     }
 
     private func serveBufferedUpstreamResponse(
-        connection: NWConnection,
+        connection: LoopbackTcpConnection,
         method: String,
         requestLeaf: String,
         requestedRange: String?,
@@ -1931,6 +2168,16 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
             isHeadRequest: method == "HEAD"
         ) {
             outContentType = "video/mp2t"
+        } else {
+            outContentType = Self.inferEffectiveMediaContentType(
+                statusCode: upstream.statusCode,
+                upstreamContentType: outContentType,
+                requestLeaf: requestLeaf,
+                targetUrl: currentUrl,
+                firstChunk: method == "HEAD" ? nil : bodyOut,
+                contentTypeHint: streamSession.contentTypeHint,
+                fileNameHint: streamSession.fileNameHint
+            )
         }
         var respHeaders: [String: String] = [
             "Cache-Control": "no-store",
@@ -1968,7 +2215,7 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
     }
 
     private func serveStreamingRequest(
-        connection: NWConnection,
+        connection: LoopbackTcpConnection,
         targetUrl: URL,
         method: String,
         requestLeaf: String,
@@ -2010,12 +2257,18 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
                     isHeadRequest: true
                 ) {
                     headHeaders["Content-Type"] = "video/mp2t"
-                } else if let ct = upstreamCt, !ct.isEmpty {
-                    headHeaders["Content-Type"] = ct
                 } else if Self.isHlsManifestCandidate(url: currentUrl, response: opened) {
                     headHeaders["Content-Type"] = "application/vnd.apple.mpegurl; charset=utf-8"
                 } else {
-                    headHeaders["Content-Type"] = "application/octet-stream"
+                    headHeaders["Content-Type"] = Self.inferEffectiveMediaContentType(
+                        statusCode: opened.statusCode,
+                        upstreamContentType: upstreamCt,
+                        requestLeaf: requestLeaf,
+                        targetUrl: currentUrl,
+                        firstChunk: nil,
+                        contentTypeHint: streamSession.contentTypeHint,
+                        fileNameHint: streamSession.fileNameHint
+                    )
                 }
                 if let len = Self.headerValue(opened.headers, name: "content-length"), !len.isEmpty {
                     headHeaders["Content-Length"] = len
@@ -2151,6 +2404,16 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
                 isHeadRequest: false
             ) {
                 outContentType = "video/mp2t"
+            } else {
+                outContentType = Self.inferEffectiveMediaContentType(
+                    statusCode: opened.statusCode,
+                    upstreamContentType: outContentType,
+                    requestLeaf: requestLeaf,
+                    targetUrl: currentUrl,
+                    firstChunk: initialBuffer,
+                    contentTypeHint: streamSession.contentTypeHint,
+                    fileNameHint: streamSession.fileNameHint
+                )
             }
 
             let resolvedContentType = outContentType.flatMap { $0.isEmpty ? nil : $0 } ?? "application/octet-stream"
@@ -2211,7 +2474,7 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
         }
     }
 
-    private func sendBodyChunked(connection: NWConnection, data: Data) async throws {
+    private func sendBodyChunked(connection: LoopbackTcpConnection, data: Data) async throws {
         guard !data.isEmpty else { return }
         let chunkSize = Self.streamingChunkSizeBytes
         var offset = data.startIndex
@@ -2323,28 +2586,28 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
         return headerLines.joined(separator: "\r\n") + "\r\n\r\n"
     }
 
-    private static func sendPacket(connection: NWConnection, data: Data) async throws {
+    private static func sendPacket(connection: LoopbackTcpConnection, data: Data) async throws {
         try Task.checkCancellation()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                connection.send(content: data, completion: .contentProcessed { error in
+                connection.send(content: data) { error in
                     if let error = error {
                         continuation.resume(throwing: error)
                     } else {
                         continuation.resume(returning: ())
                     }
-                })
+                }
             }
         } onCancel: {
             connection.cancel()
         }
     }
 
-    private func closeConnectionAfterBody(_ connection: NWConnection) {
+    private func closeConnectionAfterBody(_ connection: LoopbackTcpConnection) {
         Self.finishConnectionCleanly(connection, finalData: nil, cleanupQueue: queue)
     }
 
-    private func sendError(connection: NWConnection, status: Int, message: String) {
+    private func sendError(connection: LoopbackTcpConnection, status: Int, message: String) {
         let body = Data(message.utf8)
         sendResponse(
             connection: connection,
@@ -2358,7 +2621,7 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
     }
 
     private func sendResponse(
-        connection: NWConnection,
+        connection: LoopbackTcpConnection,
         status: Int,
         headers: [String: String],
         body: Data
@@ -2370,29 +2633,55 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
     }
 
     private static func finishConnectionCleanly(
-        _ connection: NWConnection,
+        _ connection: LoopbackTcpConnection,
         finalData: Data? = nil,
         cleanupQueue: DispatchQueue
     ) {
         let cleaned = MarcoOnceFlag()
         connection.send(
             content: finalData,
-            contentContext: .finalMessage,
-            isComplete: true,
-            completion: .contentProcessed { error in
-                if error != nil {
-                    if cleaned.tryClaim() {
-                        connection.cancel()
-                    }
-                    return
+            isComplete: true
+        ) { error in
+            if error != nil {
+                if cleaned.tryClaim() {
+                    connection.cancel()
                 }
-                cleanupQueue.asyncAfter(deadline: .now() + 1.5) {
-                    if cleaned.tryClaim() {
-                        connection.cancel()
-                    }
+                return
+            }
+            cleanupQueue.asyncAfter(deadline: .now() + 1.5) {
+                if cleaned.tryClaim() {
+                    connection.cancel()
                 }
             }
-        )
+        }
+    }
+}
+
+private final class OfflineHlsLeaseBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var lease: OfflineHlsLease?
+    private var pending: [LoopbackTcpConnection] = []
+
+    func attach(_ lease: OfflineHlsLease) {
+        lock.lock()
+        self.lease = lease
+        let queued = pending
+        pending.removeAll()
+        lock.unlock()
+        for conn in queued {
+            lease.handleIncomingConnection(conn)
+        }
+    }
+
+    func receive(_ connection: LoopbackTcpConnection) {
+        lock.lock()
+        if let lease = lease {
+            lock.unlock()
+            lease.handleIncomingConnection(connection)
+            return
+        }
+        pending.append(connection)
+        lock.unlock()
     }
 }
 
@@ -2401,7 +2690,7 @@ public final class LocalHeaderProxyServer: @unchecked Sendable {
 public final class OfflineHlsLease: @unchecked Sendable {
     public let url: URL
     private let queue = DispatchQueue(label: "com.pilipala.marcoMovie.ios.offline-hls")
-    private let listener: NWListener
+    private let listener: LoopbackTcpListener
     private let capability: String
     private let masterFile: URL
     private let rootDirPath: String
@@ -2409,7 +2698,7 @@ public final class OfflineHlsLease: @unchecked Sendable {
     private var closed = false
 
     private init(
-        listener: NWListener,
+        listener: LoopbackTcpListener,
         port: UInt16,
         capability: String,
         masterFile: URL,
@@ -2457,46 +2746,23 @@ public final class OfflineHlsLease: @unchecked Sendable {
         for i in 0..<capBytes.count { capBytes[i] = UInt8.random(in: 0...255) }
         let capability = capBytes.map { String(format: "%02x", $0) }.joined()
 
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
-        let nwListener = try NWListener(using: params)
-        let queue = DispatchQueue(label: "com.pilipala.marcoMovie.ios.offline-hls.start")
-
-        let boundPort: UInt16 = try await withCheckedThrowingContinuation { cont in
-            let once = MarcoOnceFlag()
-            nwListener.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    guard once.tryClaim() else { return }
-                    if let p = nwListener.port?.rawValue, p > 0 {
-                        cont.resume(returning: p)
-                    } else {
-                        cont.resume(throwing: MarcoError.networkFailure("离线 HLS 端口分配失败"))
-                    }
-                case .failed(let err):
-                    guard once.tryClaim() else { return }
-                    cont.resume(throwing: MarcoError.networkFailure("离线 HLS 服务启动失败：\(err)"))
-                case .cancelled:
-                    guard once.tryClaim() else { return }
-                    cont.resume(throwing: MarcoError.networkFailure("离线 HLS 服务已关闭"))
-                default:
-                    break
-                }
-            }
-            nwListener.start(queue: queue)
+        let startQueue = DispatchQueue(label: "com.pilipala.marcoMovie.ios.offline-hls.start")
+        let leaseBox = OfflineHlsLeaseBox()
+        let startedListener = try await LoopbackTcpListener.start(
+            queue: startQueue,
+            loopbackOnly: true
+        ) { conn in
+            leaseBox.receive(conn)
         }
 
         let lease = OfflineHlsLease(
-            listener: nwListener,
-            port: boundPort,
+            listener: startedListener,
+            port: startedListener.port,
             capability: capability,
             masterFile: canonicalMaster,
             rootDirPath: canonicalRoot
         )
-        nwListener.newConnectionHandler = { [weak lease] conn in
-            lease?.handle(conn)
-        }
+        leaseBox.attach(lease)
         return lease
     }
 
@@ -2508,6 +2774,10 @@ public final class OfflineHlsLease: @unchecked Sendable {
         if !already {
             listener.cancel()
         }
+    }
+
+    internal func handleIncomingConnection(_ conn: LoopbackTcpConnection) {
+        handle(conn)
     }
 
     private func resolveTargetFile(requestPath: String) -> URL? {
@@ -2538,9 +2808,9 @@ public final class OfflineHlsLease: @unchecked Sendable {
         return "application/octet-stream"
     }
 
-    private func handle(_ conn: NWConnection) {
+    private func handle(_ conn: LoopbackTcpConnection) {
         conn.start(queue: queue)
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, _, err in
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, err in
             guard let self = self, err == nil, let data = data, !data.isEmpty else {
                 conn.cancel()
                 return
@@ -2583,28 +2853,26 @@ public final class OfflineHlsLease: @unchecked Sendable {
     }
 
     private static func finishConnectionCleanly(
-        _ connection: NWConnection,
+        _ connection: LoopbackTcpConnection,
         finalData: Data? = nil,
         cleanupQueue: DispatchQueue
     ) {
         let cleaned = MarcoOnceFlag()
         connection.send(
             content: finalData,
-            contentContext: .finalMessage,
-            isComplete: true,
-            completion: .contentProcessed { error in
-                if error != nil {
-                    if cleaned.tryClaim() {
-                        connection.cancel()
-                    }
-                    return
+            isComplete: true
+        ) { error in
+            if error != nil {
+                if cleaned.tryClaim() {
+                    connection.cancel()
                 }
-                cleanupQueue.asyncAfter(deadline: .now() + 1.5) {
-                    if cleaned.tryClaim() {
-                        connection.cancel()
-                    }
+                return
+            }
+            cleanupQueue.asyncAfter(deadline: .now() + 1.5) {
+                if cleaned.tryClaim() {
+                    connection.cancel()
                 }
             }
-        )
+        }
     }
 }

@@ -8,6 +8,8 @@ import android.provider.Settings;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.widget.TextView;
 import java.util.WeakHashMap;
 
@@ -350,34 +352,194 @@ final class MobileMotion {
         animatePageSwap(view, direction, slideDp);
     }
 
-    static void animatePageSwap(View view, int direction, float slideDp) {
+    static void animatePageSwap(final View view, int direction, float slideDp) {
         if (view == null) return;
         view.animate().cancel();
         boolean reduced = isReduced(view.getContext());
         if (reduced) {
             view.setTranslationX(0f);
-            view.setAlpha(0f);
+            view.setAlpha(0.15f);
             view.animate()
                     .alpha(1f)
                     .setDuration(MotionTokens.REDUCE_MOTION_TRANSITION_DURATION_MS)
                     .setInterpolator(MotionTokens.createLinearInterpolator())
+                    .withEndAction(null)
                     .start();
             return;
         }
-        float slidePx =
+        final float slidePx =
                 direction == 0 ? 0f : (direction > 0 ? dpPx(view, slideDp) : -dpPx(view, slideDp));
-        int dur =
+        final int dur =
                 Math.abs(direction) >= 2
                         ? MotionTokens.DURATION_MOBILE_SHARED_BOUNDS_MS
                         : MotionTokens.DURATION_STANDARD_MS;
-        view.setAlpha(0f);
+        view.setAlpha(0.04f);
         view.setTranslationX(slidePx);
-        view.animate()
-                .alpha(1f)
-                .translationX(0f)
-                .setDuration(dur)
-                .setInterpolator(MotionTokens.createStandardInterpolator())
-                .start();
+        final Runnable kick =
+                () ->
+                        view.animate()
+                                .alpha(1f)
+                                .translationX(0f)
+                                .setDuration(dur)
+                                .setInterpolator(MotionTokens.createStandardInterpolator())
+                                .withEndAction(null)
+                                .start();
+        if (view.getWidth() > 0 || !UiCompat.isAttached(view)) {
+            kick.run();
+        } else {
+            runOnFirstPreDraw(view, kick);
+        }
+    }
+
+    /**
+     * Simultaneous overlapping cross-fade + directional slide between {@code outgoing} and {@code
+     * incoming} inside {@code container} so tab and sub-page switches never flash an empty canvas.
+     */
+    static void animateCrossSwap(
+            final ViewGroup container,
+            final View outgoing,
+            final View incoming,
+            int direction,
+            float slideDp,
+            final Runnable onOutgoingFinished) {
+        if (incoming == null) return;
+        if (outgoing == null || outgoing == incoming || container == null) {
+            animatePageSwap(incoming, direction, slideDp);
+            return;
+        }
+        outgoing.animate().cancel();
+        incoming.animate().cancel();
+        outgoing.setClickable(false);
+        outgoing.setFocusable(false);
+
+        final Runnable cleanupOutgoing =
+                () -> {
+                    if (outgoing.getParent() == container) {
+                        container.removeView(outgoing);
+                    }
+                    outgoing.setAlpha(1f);
+                    outgoing.setTranslationX(0f);
+                    if (onOutgoingFinished != null) {
+                        onOutgoingFinished.run();
+                    }
+                };
+
+        if (isReduced(incoming.getContext())) {
+            cleanupOutgoing.run();
+            animatePageSwap(incoming, 0, 0f);
+            return;
+        }
+
+        final float slidePx =
+                direction == 0 ? 0f : (direction > 0 ? dpPx(incoming, slideDp) : -dpPx(incoming, slideDp));
+        final int inDur =
+                Math.abs(direction) >= 2
+                        ? MotionTokens.DURATION_MOBILE_SHARED_BOUNDS_MS
+                        : 210;
+        final int outDur = Math.abs(direction) >= 2 ? 180 : 155;
+
+        incoming.setAlpha(0.02f);
+        incoming.setTranslationX(slidePx);
+
+        final Runnable startBoth =
+                () -> {
+                    outgoing.animate()
+                            .alpha(0f)
+                            .translationX(-slidePx * 0.45f)
+                            .setDuration(outDur)
+                            .setInterpolator(MotionTokens.createDecelerateInterpolator())
+                            .withEndAction(cleanupOutgoing)
+                            .start();
+                    incoming.animate()
+                            .alpha(1f)
+                            .translationX(0f)
+                            .setDuration(inDur)
+                            .setInterpolator(MotionTokens.createStandardInterpolator())
+                            .withEndAction(null)
+                            .start();
+                };
+
+        if (incoming.getWidth() > 0) {
+            startBoth.run();
+        } else {
+            runOnFirstPreDraw(incoming, startBoth);
+        }
+    }
+
+    /** Subtle interruptible screen push/pop reveal for non-poster mobile route transitions. */
+    static void animateScreenReveal(final View root, boolean isBack) {
+        if (root == null) return;
+        root.animate().cancel();
+        if (isReduced(root.getContext())) {
+            root.setTranslationX(0f);
+            root.setAlpha(0.25f);
+            root.animate()
+                    .alpha(1f)
+                    .setDuration(MotionTokens.REDUCE_MOTION_TRANSITION_DURATION_MS)
+                    .setInterpolator(MotionTokens.createLinearInterpolator())
+                    .withEndAction(null)
+                    .start();
+            return;
+        }
+        final float startX = dpPx(root, isBack ? -12f : 20f);
+        final float startAlpha = isBack ? 0.86f : 0.10f;
+        final int dur = isBack ? 175 : 215;
+        root.setAlpha(startAlpha);
+        root.setTranslationX(startX);
+        final Runnable kick =
+                () ->
+                        root.animate()
+                                .alpha(1f)
+                                .translationX(0f)
+                                .setDuration(dur)
+                                .setInterpolator(
+                                        isBack
+                                                ? MotionTokens.createDecelerateInterpolator()
+                                                : MotionTokens.createStandardInterpolator())
+                                .withEndAction(null)
+                                .start();
+        if (root.getWidth() > 0) {
+            kick.run();
+        } else {
+            runOnFirstPreDraw(root, kick);
+        }
+    }
+
+    private static void runOnFirstPreDraw(final View view, final Runnable action) {
+        final ViewTreeObserver vto = view.getViewTreeObserver();
+        if (vto == null || !vto.isAlive()) {
+            action.run();
+            return;
+        }
+        final boolean[] fired = {false};
+        final ViewTreeObserver.OnPreDrawListener listener =
+                new ViewTreeObserver.OnPreDrawListener() {
+                    @Override
+                    public boolean onPreDraw() {
+                        ViewTreeObserver cur = view.getViewTreeObserver();
+                        if (cur != null && cur.isAlive()) {
+                            cur.removeOnPreDrawListener(this);
+                        }
+                        if (!fired[0]) {
+                            fired[0] = true;
+                            action.run();
+                        }
+                        return true;
+                    }
+                };
+        vto.addOnPreDrawListener(listener);
+        view.postDelayed(
+                () -> {
+                    if (!fired[0]) {
+                        fired[0] = true;
+                        ViewTreeObserver cur = view.getViewTreeObserver();
+                        if (cur != null && cur.isAlive()) {
+                            cur.removeOnPreDrawListener(listener);
+                        }
+                        action.run();
+                    }
+                },
+                48L);
     }
 
     /** Smooth 100ms crossfade text update when content actually changes (instant if unchanged or reduced). */

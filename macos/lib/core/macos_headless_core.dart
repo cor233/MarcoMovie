@@ -659,6 +659,7 @@ class MacosHeadlessCoreBridge {
       case 'updateSubscription':
         return _rpcUpdateSubscription(args);
       case 'deleteSubscription':
+      case 'deleteSubscriptions':
         return _rpcDeleteSubscription(args);
       case 'selectSite':
         return _rpcSelectSite(args);
@@ -1432,18 +1433,103 @@ class MacosHeadlessCoreBridge {
     if (id.isEmpty) {
       throw const _RpcException('invalid_args', '订阅 ID 不能为空');
     }
+    final existing = storage
+        .getSubscriptions()
+        .cast<SubscriptionEntry?>()
+        .firstWhere((s) => s?.id == id, orElse: () => null);
+    if (existing == null) {
+      throw _RpcException('not_found', '找不到订阅：$id');
+    }
+
     final enabled = _optBool(args, 'enabled');
     final group = _optStr(args, 'group');
     final isPrivate = _optBool(args, 'isPrivate');
+    final nameArg = _optStr(args, 'name');
+    final urlArg = _optStr(args, 'url');
 
-    if (enabled != null) {
-      await storage.toggleSubscriptionEnabled(id, enabled);
-    }
-    if (group != null) {
-      await storage.updateSubscriptionGroup(id, group);
-    }
-    if (isPrivate != null) {
-      await storage.toggleSubscriptionPrivacy(id, isPrivate);
+    final targetEnabled = enabled ?? existing.enabled;
+    final targetGroup =
+        (group != null && group.trim().isNotEmpty) ? group.trim() : existing.group;
+    final targetPrivate = isPrivate ?? existing.isPrivate;
+    final targetName =
+        (nameArg != null && nameArg.trim().isNotEmpty) ? nameArg.trim() : existing.name;
+
+    final currentSourceUrl =
+        existing.warehouseUrl.isNotEmpty ? existing.warehouseUrl : existing.url;
+    final trimmedUrlArg = urlArg?.trim() ?? '';
+    final normalizedNewUrl = trimmedUrlArg.isNotEmpty
+        ? CmsParser.extractAndNormalizeUrl(trimmedUrlArg)
+        : '';
+    final normalizedCurrentUrl = currentSourceUrl.isNotEmpty
+        ? CmsParser.extractAndNormalizeUrl(currentSourceUrl)
+        : '';
+    final urlChanged =
+        urlArg != null && trimmedUrlArg.isNotEmpty && normalizedNewUrl != normalizedCurrentUrl;
+
+    if (urlChanged) {
+      if (existing.format == 'Emby') {
+        throw const _RpcException(
+          'unsupported_operation',
+          'Emby 媒体库不支持直接修改订阅链接，请重新连接媒体库',
+        );
+      }
+      if (!normalizedNewUrl.startsWith('http://') &&
+          !normalizedNewUrl.startsWith('https://')) {
+        throw const _RpcException('invalid_args', '请输入有效的 HTTP / HTTPS 订阅链接');
+      }
+      final resolved = await client.resolveConfigInput(
+        urlInput: normalizedNewUrl,
+        defaultGroup: targetGroup,
+        isPrivate: targetPrivate,
+        subscriptionId: existing.id,
+        defaultName: targetName,
+      );
+      final fmt = CmsParser.detectSubscriptionFormat(
+        resolved.rawConfig,
+        origin: resolved.origin,
+      );
+      final resolvedName = targetName.isNotEmpty
+          ? targetName
+          : (resolved.activeDepotName.isNotEmpty
+              ? resolved.activeDepotName
+              : (resolved.config.sites.length == 1
+                  ? resolved.config.sites.first.name
+                  : (Uri.tryParse(resolved.origin)?.host ?? existing.name)));
+      final nextEntry = existing.copyWith(
+        name: resolvedName,
+        url: resolved.origin,
+        warehouseUrl: resolved.depots.isEmpty ? '' : normalizedNewUrl,
+        activeDepotName: resolved.activeDepotName,
+        depots: resolved.depots,
+        group: targetGroup,
+        format: resolved.depots.isNotEmpty ? '多仓' : fmt,
+        isPrivate: targetPrivate,
+        enabled: targetEnabled,
+        rawContent: resolved.rawConfig,
+        siteCount: resolved.config.supportedSites.length,
+        liveCount: resolved.config.lives.length,
+        updatedAt: DateTime.now().millisecondsSinceEpoch,
+      );
+      await storage.updateSubscriptionEntry(nextEntry);
+    } else if (nameArg != null) {
+      final nextEntry = existing.copyWith(
+        name: targetName,
+        group: targetGroup,
+        isPrivate: targetPrivate,
+        enabled: targetEnabled,
+        updatedAt: DateTime.now().millisecondsSinceEpoch,
+      );
+      await storage.updateSubscriptionEntry(nextEntry);
+    } else {
+      if (enabled != null) {
+        await storage.toggleSubscriptionEnabled(id, enabled);
+      }
+      if (group != null) {
+        await storage.updateSubscriptionGroup(id, group);
+      }
+      if (isPrivate != null) {
+        await storage.toggleSubscriptionPrivacy(id, isPrivate);
+      }
     }
     if (storage.getConfiguredNetdiskCredentials().isNotEmpty) {
       await storage.syncNetdiskCredentialsToAllSources();
@@ -1455,11 +1541,21 @@ class MacosHeadlessCoreBridge {
   Future<Map<String, dynamic>> _rpcDeleteSubscription(
     Map<String, dynamic> args,
   ) async {
+    final ids = _strList(args, 'ids')
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList(growable: false);
+    if (ids.isNotEmpty) {
+      await storage.deleteSubscriptions(ids);
+      _reloadConfigFromStorage();
+      return _buildAppSnapshot();
+    }
     final id = _str(args, 'id').trim();
     if (id.isEmpty) {
       throw const _RpcException('invalid_args', '订阅 ID 不能为空');
     }
     await storage.deleteSubscription(id);
+    _reloadConfigFromStorage();
     return _buildAppSnapshot();
   }
 
@@ -5251,6 +5347,8 @@ class MacosHeadlessCoreBridge {
     if (drive.isEmpty) {
       throw const _RpcException('invalid_args', '缺少网盘类型 drive');
     }
+    _activeQrSessions.remove(drive);
+    _netdiskService.resetDriveSession(drive);
     final info = NetdiskDriveInfo.byKey(drive);
     final session = await _netdiskService.startQrSession(drive);
     _activeQrSessions[drive] = session;
@@ -5299,14 +5397,30 @@ class MacosHeadlessCoreBridge {
 
     final result = await _netdiskService.pollQrSession(session);
     Map<String, dynamic>? syncResult;
-    if (result.state == NetdiskPollState.confirmed &&
-        result.credential.isNotEmpty) {
-      await storage.setNetdiskCred(session.driveKey, result.credential);
-      syncResult = await storage.syncNetdiskCredentialsToAllSources();
-      _reloadConfigFromStorage();
+    var effectiveState = result.state;
+    var effectiveMessage = result.message;
+    var effectiveCredential = result.credential.trim();
+
+    if (effectiveState == NetdiskPollState.confirmed) {
+      if (effectiveCredential.isEmpty) {
+        effectiveState = NetdiskPollState.error;
+        effectiveMessage = '未取得有效登录凭据，请刷新二维码重新扫码';
+      } else {
+        await storage.setNetdiskCred(session.driveKey, effectiveCredential);
+        if (!storage.isNetdiskLoggedIn(session.driveKey)) {
+          await storage.setNetdiskCred(session.driveKey, '');
+          effectiveState = NetdiskPollState.error;
+          effectiveMessage = '扫码凭据校验未通过，请刷新二维码重新扫码';
+          effectiveCredential = '';
+        } else {
+          _activeQrSessions.remove(session.driveKey);
+          syncResult = await storage.syncNetdiskCredentialsToAllSources();
+          _reloadConfigFromStorage();
+        }
+      }
     }
 
-    final mappedStatus = switch (result.state) {
+    final mappedStatus = switch (effectiveState) {
       NetdiskPollState.waiting => 'pending',
       NetdiskPollState.scanned => 'scanned',
       NetdiskPollState.confirmed => 'confirmed',
@@ -5316,9 +5430,9 @@ class MacosHeadlessCoreBridge {
 
     return <String, dynamic>{
       'status': mappedStatus,
-      'message': result.message,
-      'credential': result.credential,
-      if (result.state == NetdiskPollState.confirmed) ...<String, dynamic>{
+      'message': effectiveMessage,
+      'credential': effectiveCredential,
+      if (effectiveState == NetdiskPollState.confirmed) ...<String, dynamic>{
         'netdiskStatus': _serializeNetdiskStatus(),
         'driveOrder': storage.driveOrder,
         if (syncResult != null) 'syncResult': syncResult,
@@ -5483,6 +5597,8 @@ class MacosHeadlessCoreBridge {
     if (drive.isEmpty) {
       throw const _RpcException('invalid_args', '缺少网盘类型 drive');
     }
+    _activeQrSessions.remove(drive);
+    _netdiskService.resetDriveSession(drive);
     await storage.setNetdiskCred(drive, '');
     final syncResult = await storage.syncNetdiskCredentialsToAllSources();
     _reloadConfigFromStorage();

@@ -282,6 +282,9 @@ public class MainActivity extends android.app.Activity {
     public Screen current;
     public int generation;
     public int fullscreenPlaybackSession;
+    public PlaybackController.InlineReturn fullscreenInlineReturn;
+    public PlaybackController.LivePlayerHandoff pendingLiveHandoff;
+    public String inlineReturnLeaseId = "";
     public MobileInlinePlayer inlinePlayer;
     public TvMarkerHost markerHost;
     public PlayerChrome playerChrome;
@@ -776,6 +779,19 @@ public class MainActivity extends android.app.Activity {
     public TvMarkerHost markerHost;
     public PlayerChrome playerChrome;
     public PlaybackControls playbackControls;
+    public PlaybackController.InlineReturn fullscreenInlineReturn;
+    public PlaybackController.LivePlayerHandoff pendingLiveHandoff;
+    public String inlineReturnLeaseId = "";
+    public int biliAuthRequest;
+    public int biliGuestGeneration = -1;
+    public java.lang.ref.WeakReference<Cms.Line> biliGuestLine = new java.lang.ref.WeakReference<>(null);
+    public WatchHistory.Entry historyFallbackBookmark;
+    public boolean historyFallbackInFlight;
+    public String migratingHistoryOldKey;
+    public final java.util.Map<String, SourceEngine> engines = new java.util.LinkedHashMap<>();
+    public SourceEngine engineAwaitingAccountRefresh;
+    public boolean playerLocked;
+    public boolean controlsVisible;
     public MobileInlinePlayer inlinePlayer;
     public TouchPlayerGesture touchPlayerGesture;
     public MobilePlayerOverlay mobilePlayerOverlay;
@@ -788,7 +804,10 @@ public class MainActivity extends android.app.Activity {
     public final AtomicInteger openPlayerCount = new AtomicInteger();
     public final List<String> recordedHistoryEpisodes = new ArrayList<>();
 
-    MainActivity() { current.player = true; }
+    MainActivity() {
+        current.player = true;
+        engines.put("fixture", engine(null));
+    }
     void toast(String s) {}
     void notice(String s) {}
     void clearLiveNumber() {}

@@ -23,6 +23,25 @@ public final class PlaybackFailureChecks {
         if (!PlaybackFailure.message(4004, 0).contains("解码"))
             throw new AssertionError("Missing format guidance");
         checks++;
+        for (String reason : new String[] {"请先扫码登录夸克网盘", "尚未登录", "Cookie 已过期", "Login required"}) {
+            if (!PlaybackFailure.requiresNetdiskLogin(reason))
+                throw new AssertionError("Explicit account action should stop automatic retries");
+            checks++;
+        }
+        for (String reason :
+                new String[] {"", "分享已失效", "未找到视频", "扫码登录成功", "get token endpoint timed out"}) {
+            if (PlaybackFailure.requiresNetdiskLogin(reason))
+                throw new AssertionError("No account action requested: " + reason);
+            checks++;
+        }
+        for (boolean emptyUrl : new boolean[] {true, false}) {
+            String unresolved = PlaybackFailure.unresolvedAddress(true, emptyUrl);
+            if (unresolved.contains("扫码")
+                    || unresolved.contains("登录")
+                    || unresolved.contains("已失效"))
+                throw new AssertionError("An unresolved address cannot establish login or expiry");
+            checks++;
+        }
         System.out.println("PASS " + checks + " playback error categorization checks");
     }
 }

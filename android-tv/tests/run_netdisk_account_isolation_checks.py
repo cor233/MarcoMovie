@@ -20,12 +20,12 @@ package android.content;
 import java.util.*;
 public final class SharedPreferences {
     private final Map<String, Object> values = new HashMap<>();
-    public Map<String, ?> getAll() { return new HashMap<>(values); }
-    public boolean contains(String key) { return values.containsKey(key); }
-    public String getString(String key, String fallback) {
+    public synchronized Map<String, ?> getAll() { return new HashMap<>(values); }
+    public synchronized boolean contains(String key) { return values.containsKey(key); }
+    public synchronized String getString(String key, String fallback) {
         return (String) values.getOrDefault(key, fallback);
     }
-    public long getLong(String key, long fallback) {
+    public synchronized long getLong(String key, long fallback) {
         return (Long) values.getOrDefault(key, fallback);
     }
     public Editor edit() { return new Editor(); }
@@ -35,9 +35,11 @@ public final class SharedPreferences {
         public Editor putLong(String key, long value) { changes.put(key, value); return this; }
         public Editor remove(String key) { changes.put(key, null); return this; }
         public void apply() {
-            changes.forEach((key, value) -> {
-                if (value == null) values.remove(key); else values.put(key, value);
-            });
+            synchronized (SharedPreferences.this) {
+                changes.forEach((key, value) -> {
+                    if (value == null) values.remove(key); else values.put(key, value);
+                });
+            }
         }
     }
 }
@@ -50,10 +52,15 @@ public class Context {
     public static final int MODE_PRIVATE = 0;
     private final Map<String, SharedPreferences> prefs = new HashMap<>();
     public Context getApplicationContext() { return this; }
-    public SharedPreferences getSharedPreferences(String name, int mode) {
+    public synchronized SharedPreferences getSharedPreferences(String name, int mode) {
         return prefs.computeIfAbsent(name, n -> new SharedPreferences());
     }
-    public File getFilesDir() { return new File(System.getProperty("fixture.root"), "files"); }
+    public static final ThreadLocal<Runnable> beforeFilesDir = new ThreadLocal<>();
+    public File getFilesDir() {
+        Runnable hook = beforeFilesDir.get();
+        if (hook != null) { beforeFilesDir.remove(); hook.run(); }
+        return new File(System.getProperty("fixture.root"), "files");
+    }
     public File getCacheDir() { return null; }
     public File getExternalFilesDir(String type) { return null; }
     public File getExternalCacheDir() { return null; }
@@ -70,7 +77,10 @@ public interface DialogInterface {
 package android.os;
 import java.io.File;
 public class Environment {
+    public static final ThreadLocal<Runnable> beforeExternalRoot = new ThreadLocal<>();
     public static File getExternalStorageDirectory() {
+        Runnable hook = beforeExternalRoot.get();
+        if (hook != null) { beforeExternalRoot.remove(); hook.run(); }
         return new File(System.getProperty("fixture.root"), "external");
     }
 }
@@ -82,6 +92,10 @@ import java.util.*;
 import java.util.concurrent.Executor;
 class MainActivity extends Context {
     Cms.Config config = new Cms.Config();
+    Cms.Site center;
+    final List<String> loggedDrives = new ArrayList<>();
+    final SourceEngine configEngine = new SourceEngine();
+    SourceEngine engine(Cms.Site site) { return configEngine; }
     Executor worker = Runnable::run;
     Ui ui = new Ui();
     boolean isFinishing() { return false; }
@@ -94,11 +108,16 @@ class Cms {
     static class Site {
         String key, name, api, jar;
         Object ext;
+        String primaryJar(Config config) { return jar == null || jar.isEmpty() ? config.spider : jar; }
     }
 }
 class JsEngine { static boolean eligible(Cms.Site site) { return site.api.endsWith(".js"); } }
+class SourceEngine { boolean verified; }
 class ProxyAddress { static int port = 45678; }
 class AccountPanel {
+    static Cms.Site findConfigCenterSite(MainActivity a) { return a.center; }
+    static List<String> scopedPanLogins(MainActivity a, Cms.Site center) { return new ArrayList<>(a.loggedDrives); }
+    static boolean isVerifiedPanEngine(SourceEngine engine) { return engine.verified; }
     static void promoteGlobalVaultLogin(MainActivity a, String drive) {}
     static void notifyLiveRefreshIfShowing() {}
     static void markDriveLoggedIn(MainActivity a, String drive, boolean state) {}

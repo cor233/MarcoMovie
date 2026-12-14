@@ -37,6 +37,16 @@ public final class EmbyChecks {
         JSONObject direct = client.resolve(stream, false);
         if (!direct.getString("url").contains("PlaySessionId=session-m1"))
             throw new AssertionError("server playback session");
+        java.net.HttpURLConnection media = (java.net.HttpURLConnection)
+                new java.net.URL(direct.getString("url")).openConnection();
+        try {
+            media.setRequestProperty("X-Emby-Token", direct.getJSONObject("header").getString("X-Emby-Token"));
+            media.setRequestProperty("Range", "bytes=0-1");
+            if (media.getResponseCode() != 206 || media.getInputStream().read() != 42)
+                throw new AssertionError("authenticated media range");
+        } finally {
+            media.disconnect();
+        }
         JSONObject metadata = direct.getJSONObject("embySession");
         client.report(metadata, "Start", 0, false, false);
         client.report(metadata, "Pause", 12500, true, false);

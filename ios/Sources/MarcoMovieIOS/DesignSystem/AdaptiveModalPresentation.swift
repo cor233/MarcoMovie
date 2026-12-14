@@ -213,10 +213,14 @@ public enum MarcoModalPresenter {
         animated: Bool = true,
         completion: (() -> Void)? = nil
     ) -> UIViewController {
-        let host = topPresenter(from: presenter)
+        var host = topPresenter(from: presenter)
+        while host.isBeingDismissed, let parentPresenter = host.presentingViewController {
+            host = parentPresenter
+        }
         let target: UIViewController
         if options.wrapInNavigationController && !(viewController is UINavigationController) {
             let nav = UINavigationController(rootViewController: viewController)
+            MarcoInteractivePopCoordinator.install(on: nav)
             target = nav
         } else {
             target = viewController
@@ -245,7 +249,7 @@ public enum MarcoModalPresenter {
                 preferredSize: options.preferredFormSheetSize,
                 forwardingDelegate: options.presentationDelegate
             )
-            host.present(target, animated: animated, completion: completion)
+            presentSafely(target, on: host, animated: animated, completion: completion)
             return target
         }
 
@@ -275,7 +279,7 @@ public enum MarcoModalPresenter {
             if let delegate = options.presentationDelegate {
                 target.presentationController?.delegate = delegate
             }
-            host.present(target, animated: animated, completion: completion)
+            presentSafely(target, on: host, animated: animated, completion: completion)
             return target
         }
 
@@ -317,8 +321,60 @@ public enum MarcoModalPresenter {
             target.presentationController?.delegate = delegate
         }
 
-        host.present(target, animated: animated, completion: completion)
+        presentSafely(target, on: host, animated: animated, completion: completion)
         return target
+    }
+
+    private static func presentSafely(
+        _ target: UIViewController,
+        on presenter: UIViewController,
+        animated: Bool,
+        retriesRemaining: Int = 25,
+        completion: (() -> Void)?
+    ) {
+        var host = topPresenter(from: presenter)
+        while host.isBeingDismissed, let parentPresenter = host.presentingViewController {
+            host = parentPresenter
+        }
+        if let dismissing = host.presentedViewController, dismissing.isBeingDismissed {
+            if let coordinator = dismissing.transitionCoordinator {
+                coordinator.animate(alongsideTransition: nil) { _ in
+                    DispatchQueue.main.async {
+                        presentSafely(
+                            target,
+                            on: host,
+                            animated: animated,
+                            retriesRemaining: max(0, retriesRemaining - 1),
+                            completion: completion
+                        )
+                    }
+                }
+                return
+            }
+            if retriesRemaining > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+                    presentSafely(
+                        target,
+                        on: host,
+                        animated: animated,
+                        retriesRemaining: retriesRemaining - 1,
+                        completion: completion
+                    )
+                }
+                return
+            }
+        }
+        guard target.presentingViewController == nil else {
+            completion?()
+            return
+        }
+        if let alreadyPresented = host.presentedViewController {
+            if !alreadyPresented.isBeingDismissed {
+                alreadyPresented.present(target, animated: animated, completion: completion)
+            }
+            return
+        }
+        host.present(target, animated: animated, completion: completion)
     }
 
     @available(iOS 15.0, *)

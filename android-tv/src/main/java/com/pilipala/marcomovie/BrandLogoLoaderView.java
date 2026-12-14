@@ -14,8 +14,7 @@ import android.graphics.Shader;
 import android.view.View;
 
 /**
- * F8 metallic film-ribbon {@code M} brand loader matching {@code logo_mark.png}, {@code
- * StartupIntro.BrandView}, and Flutter {@code BrandLogoLoader}.
+ * F8 metallic film-ribbon {@code M} brand loader matching {@code logo_mark.png} and Flutter {@code BrandLogoLoader}.
  *
  * <ul>
  *   <li>Cycle period: {@code 1600ms} ({@link MotionTokens#DURATION_LOGO_LOOP_MS}). First half

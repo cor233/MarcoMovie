@@ -463,11 +463,7 @@ final class TvSourceHealthTools {
         }
         List<String> toRemove = collectCleanableSiteKeys(a, includeEmpty, includeUnsupported);
         if (toRemove.isEmpty()) {
-            return new CleanResult(
-                    0,
-                    a.config.sites.size(),
-                    0L,
-                    "未发现可清理的失效/不可用线路（可先执行一键核验）");
+            return new CleanResult(0, a.config.sites.size(), 0L, "未发现可清理的失效/不可用线路（可先执行一键核验）");
         }
         int removed = SourcePicker.removeSitesProgrammatic(a, toRemove);
         int remaining = a.config != null ? a.config.sites.size() : 0;
@@ -485,7 +481,8 @@ final class TvSourceHealthTools {
     }
 
     static CleanResult cleanAllCaches(MainActivity a) {
-        TvCacheManager.CleanOutcome out = TvCacheManager.cleanManual(a, TvCacheManager.CATEGORY_ALL);
+        TvCacheManager.CleanOutcome out =
+                TvCacheManager.cleanManual(a, TvCacheManager.CATEGORY_ALL);
         return new CleanResult(out.deletedFiles, 0, out.freedBytes, out.message);
     }
 
@@ -563,8 +560,7 @@ final class TvSourceHealthTools {
                         listBox.addView(row, rlp);
                     }
                     if (s.checked > 36) {
-                        TextView more =
-                                a.text("（仅展示前 36 条，手机扫码可查看完整明细并筛选）", 11.5f, 0xff94a3b8);
+                        TextView more = a.text("（仅展示前 36 条，手机扫码可查看完整明细并筛选）", 11.5f, 0xff94a3b8);
                         more.setPadding(a.dp(4), a.dp(4), 0, 0);
                         listBox.addView(more);
                     }
@@ -584,8 +580,7 @@ final class TvSourceHealthTools {
                                     if (onChanged != null) onChanged.run();
                                 })
                         .setNeutralButton(
-                                "手机扫码看明细",
-                                (d, w) -> TvRemoteConfigDialog.show(a, onChanged))
+                                "手机扫码看明细", (d, w) -> TvRemoteConfigDialog.show(a, onChanged))
                         .setNegativeButton(
                                 "关闭",
                                 (d, w) -> {

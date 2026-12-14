@@ -20,8 +20,8 @@ final class TvPageSurface {
     private TvPageSurface() {}
 
     static GradientDrawable gradient(MainActivity a, int radius, int top, int bottom, int rim) {
-        GradientDrawable d = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[] {top, bottom});
+        GradientDrawable d =
+                new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[] {top, bottom});
         d.setCornerRadius(a.dp(radius));
         if (rim != 0) d.setStroke(Math.max(1, a.dp(0.7f)), rim);
         return d;
@@ -33,31 +33,48 @@ final class TvPageSurface {
             root.setBackgroundColor(0xff0d0f14);
             return;
         }
-        root.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[] {0xff293044, 0xff161922, 0xff0c0d12}));
+        root.setBackground(
+                new GradientDrawable(
+                        GradientDrawable.Orientation.TL_BR,
+                        new int[] {0xff293044, 0xff161922, 0xff0c0d12}));
     }
 
     static Drawable panel(MainActivity a) {
         boolean opaque = a.prefs.getBoolean(Prefs.REDUCED_TRANSPARENCY, false);
-        return gradient(a, 22, opaque ? 0xff30343f : 0xe239404e,
-                opaque ? 0xff252935 : 0xe0232733, 0x37ffffff);
+        return gradient(
+                a,
+                22,
+                opaque ? 0xff30343f : 0xe239404e,
+                opaque ? 0xff252935 : 0xe0232733,
+                0x37ffffff);
     }
 
     static Drawable controls(MainActivity a, int radius, boolean bare) {
         StateListDrawable d = new StateListDrawable();
         d.addState(STATES[0], gradient(a, radius, 0xffffffff, 0xffdae1eb, 0xfff8fbff));
         d.addState(STATES[1], gradient(a, radius, 0xffedf2f9, 0xffcfd7e3, 0));
-        d.addState(STATES[2], gradient(a, radius, bare ? 0x30ffffff : 0xff295149,
-                bare ? 0x20ffffff : 0xff233b38, 0x30ffffff));
-        d.addState(STATES[3], gradient(a, radius, bare ? 0 : 0xff424854,
-                bare ? 0 : 0xff303540, bare ? 0 : 0x30ffffff));
+        d.addState(
+                STATES[2],
+                gradient(
+                        a,
+                        radius,
+                        bare ? 0x30ffffff : 0xff295149,
+                        bare ? 0x20ffffff : 0xff233b38,
+                        0x30ffffff));
+        d.addState(
+                STATES[3],
+                gradient(
+                        a,
+                        radius,
+                        bare ? 0 : 0xff424854,
+                        bare ? 0 : 0xff303540,
+                        bare ? 0 : 0x30ffffff));
         return d;
     }
 
     static void button(MainActivity a, Button b, int radius) {
         b.setBackground(controls(a, radius, false));
-        b.setTextColor(new ColorStateList(STATES,
-                new int[] {INK, INK, 0xffe6fff6, 0xfff0f2f7}));
+        b.setTextColor(new ColorStateList(STATES, new int[] {INK, INK, 0xffe6fff6, 0xfff0f2f7}));
         b.setOnFocusChangeListener(null);
     }
 

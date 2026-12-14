@@ -152,8 +152,7 @@ final class CatalogScreen {
                         pill.setClickable(true);
                         UiCompat.setDefaultFocusHighlightEnabled(pill, false);
                         final GradientDrawable bg =
-                                TvV17Surface.rounded(
-                                        TvV17Theme.SURFACE_CARD, a.dp(14), 0, 0);
+                                TvV17Surface.rounded(TvV17Theme.SURFACE_CARD, a.dp(14), 0, 0);
                         pill.setBackground(bg);
                         pill.setTextColor(TvV17Theme.TEXT);
                         a.pressFeedback(pill);
@@ -161,10 +160,7 @@ final class CatalogScreen {
                                 v ->
                                         a.open(
                                                 new MainActivity.Screen(
-                                                        () ->
-                                                                videos(
-                                                                        a, s, c.id, c.name, 1,
-                                                                        null)),
+                                                        () -> videos(a, s, c.id, c.name, 1, null)),
                                                 true));
                         final FocusMotion.SpringHandle spring =
                                 FocusMotion.bindCustomSpring(
@@ -267,6 +263,10 @@ final class CatalogScreen {
                             a.body.addView(cards);
                         }
                         Cms.Video v = list.videos.get(i);
+                        boolean alistFolder =
+                                s.api != null
+                                        && s.api.startsWith(AlistEngine.PREFIX)
+                                        && "folder".equalsIgnoreCase(v.tag);
                         LinearLayout card = a.vertical();
                         card.setPadding(cardPadH, a.dp(5), cardPadH, a.dp(10));
                         card.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -280,24 +280,40 @@ final class CatalogScreen {
                         TvV17PosterCard.artwork(a, img);
                         FrameLayout art =
                                 TvV17PosterCard.wrapArtworkWithDoubanBadge(a, img, v, false);
-                        if (!SourceController.isConfigOrNetdiskActionCard(s, v)) {
+                        if (!alistFolder && !SourceController.isConfigOrNetdiskActionCard(s, v)) {
                             TvV17PosterCard.attachDoubanBadge(a, art, v);
                         }
-                        card.addView(art, new LinearLayout.LayoutParams(posterWPx, posterHPx));
-                        a.poster(v.poster, img);
+                        card.addView(
+                                art,
+                                new LinearLayout.LayoutParams(
+                                        posterWPx,
+                                        alistFolder
+                                                ? Math.max(a.dp(80), posterWPx / 2)
+                                                : posterHPx));
+                        if (!alistFolder || !TextUtils.isEmpty(v.poster)) a.poster(v.poster, img);
 
                         TextView label = a.text(v.title, 15, TvV17Theme.TEXT);
                         label.setTypeface(null, Typeface.BOLD);
                         label.setPadding(a.dp(3), a.dp(9), a.dp(3), 0);
                         label.setMaxLines(2);
                         label.setEllipsize(TextUtils.TruncateAt.END);
-                        card.addView(label, new LinearLayout.LayoutParams(-1, -2));
-
-                        TextView remark = a.text(v.remarks, 11.5f, TvV17Theme.MUTED);
-                        remark.setMaxLines(1);
-                        remark.setEllipsize(TextUtils.TruncateAt.END);
-                        remark.setPadding(a.dp(3), a.dp(2), a.dp(3), 0);
-                        card.addView(remark, new LinearLayout.LayoutParams(-1, -2));
+                        if (alistFolder) {
+                            label.setGravity(Gravity.CENTER_VERTICAL);
+                            label.setPadding(a.dp(10), a.dp(4), a.dp(12), a.dp(4));
+                            label.setBackgroundColor(
+                                    TextUtils.isEmpty(v.poster)
+                                            ? TvV17Theme.SURFACE_CARD
+                                            : 0xba10131a);
+                            art.addView(label, new FrameLayout.LayoutParams(-1, -1));
+                            card.setContentDescription(v.title);
+                        } else {
+                            card.addView(label, new LinearLayout.LayoutParams(-1, -2));
+                            TextView remark = a.text(v.remarks, 11.5f, TvV17Theme.MUTED);
+                            remark.setMaxLines(1);
+                            remark.setEllipsize(TextUtils.TruncateAt.END);
+                            remark.setPadding(a.dp(3), a.dp(2), a.dp(3), 0);
+                            card.addView(remark, new LinearLayout.LayoutParams(-1, -2));
+                        }
 
                         card.setFocusable(a.isTvDevice());
                         card.setFocusableInTouchMode(a.isTvDevice());
@@ -398,15 +414,10 @@ final class CatalogScreen {
         if (a == null || a.config == null || a.config.sites == null) {
             return java.util.Collections.emptyList();
         }
-        List<Cms.Site> pool = new ArrayList<>();
-        for (Cms.Site s : SourcePreferences.prioritized(a, a.config.sites)) {
-            if (s == null || !s.searchable || !a.available(s)) continue;
-            if (SourceController.isConfigOrNetdiskSite(s)) continue;
-            pool.add(s);
-        }
-        String selectedKey = a.prefs != null ? a.prefs.getString(Prefs.SELECTED_SITE, "") : "";
-        return HistoryResumeMatcher.rankAlternativeSites(
-                pool, failedSiteKey, selectedKey, a.isTvDevice() ? 8 : 12);
+        String selectedKey = a.prefs.getString(Prefs.SELECTED_SITE, "");
+        List<Cms.Site> pool = TvDetailHost.cardSearchSites(
+                a, TvDetailHost.collectUserSearchableSites(a), selectedKey);
+        return TvDetailHost.selectPreSearchSources(pool, selectedKey, failedSiteKey, pool.size());
     }
 
     static boolean hasAlternativeHistorySources(MainActivity a, String failedSiteKey) {
@@ -885,12 +896,7 @@ final class CatalogScreen {
         // Always bypass stale detail cache when resuming from Watch History so expired token URLs
         // are refreshed live from the source.
         String staleCacheKey =
-                a.engineEpoch
-                        + ":"
-                        + resolvedSite.key.length()
-                        + ":"
-                        + resolvedSite.key
-                        + targetId;
+                a.engineEpoch + ":" + resolvedSite.key.length() + ":" + resolvedSite.key + targetId;
         a.detailCache.remove(staleCacheKey);
         SourceController.invalidateDetailDiskCache(a, resolvedSite, targetId);
         SourceController.loadDetail(
@@ -941,6 +947,10 @@ final class CatalogScreen {
         a.open(new MainActivity.Screen(() -> a.detail(selected, listing)), true);
     }
 
+    private interface HistoryDetailResult {
+        void accept(Cms.Video detail);
+    }
+
     private static final class AltHistoryHit {
         final Cms.Site site;
         final Cms.Video video;
@@ -967,6 +977,8 @@ final class CatalogScreen {
             a.notice("该观看记录缺少片名，无法自动匹配其他片源。");
             return;
         }
+        final Cms.Video work = new Cms.Video();
+        work.title = title;
         final List<Cms.Site> candidates = collectAlternativeHistorySites(a, failedSiteKey);
         if (candidates.isEmpty()) {
             a.historyFallbackInFlight = false;
@@ -981,6 +993,7 @@ final class CatalogScreen {
 
         a.historyFallbackInFlight = true;
         final TvSearchContext ctx = new TvSearchContext(a.config, a.privateMode, a.engineEpoch);
+        final int ticket = a.generation;
         final java.util.concurrent.atomic.AtomicBoolean cancelled =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
         final java.util.concurrent.atomic.AtomicBoolean resolvedOk =
@@ -1005,7 +1018,7 @@ final class CatalogScreen {
                                     if (coordRef[0] != null) coordRef[0].close();
                                 })
                         .create();
-        progressDialog.setOnCancelListener(
+        progressDialog.setOnDismissListener(
                 d -> {
                     cancelled.set(true);
                     a.historyFallbackInFlight = false;
@@ -1016,7 +1029,6 @@ final class CatalogScreen {
         final List<AltHistoryHit> hits = new ArrayList<>();
         final int[] finishedCount = {0};
         final boolean[] detailChecking = {false};
-        final boolean[] allDone = {false};
         final Runnable[] tryNextHitRef = new Runnable[1];
 
         final Runnable handleAllExhausted =
@@ -1043,209 +1055,148 @@ final class CatalogScreen {
                         return;
                     }
                     if (hits.isEmpty()) {
-                        if (allDone[0]) handleAllExhausted.run();
+                        if (finishedCount[0] >= candidates.size()) handleAllExhausted.run();
                         return;
                     }
                     detailChecking[0] = true;
                     final AltHistoryHit hit = hits.remove(0);
                     statusText.setText("已匹配到「" + hit.site.name + "」，正在拉取剧集并恢复上次进度…");
-                    a.details.execute(
-                            () -> {
-                                Cms.Video detailVideo = null;
-                                try {
-                                    boolean hasLines =
-                                            hit.video.lines != null && !hit.video.lines.isEmpty();
-                                    if (hasLines) {
-                                        detailVideo = hit.video;
-                                    } else {
-                                        SourceEngine eng =
-                                                SourceController.engine(a, hit.site, ctx);
-                                        Cms.Listing list = Cms.listing(eng.detail(hit.video.id));
-                                        if (!list.videos.isEmpty()) {
-                                            detailVideo = list.videos.get(0);
-                                        }
-                                    }
-                                    if (detailVideo != null) {
-                                        if (detailVideo.id == null
-                                                || detailVideo.id.trim().isEmpty()) {
-                                            detailVideo.id = hit.video.id;
-                                        }
-                                        if (detailVideo.title == null
-                                                || detailVideo.title.isEmpty()) {
-                                            detailVideo.title =
-                                                    hit.video.title != null
-                                                                    && !hit.video.title.isEmpty()
-                                                            ? hit.video.title
-                                                            : title;
-                                        }
-                                        if (detailVideo.poster == null
-                                                || detailVideo.poster.isEmpty()) {
-                                            detailVideo.poster =
-                                                    hit.video.poster != null
-                                                                    && !hit.video.poster.isEmpty()
-                                                            ? hit.video.poster
-                                                            : bookmark.poster;
-                                        }
-                                    }
-                                } catch (Throwable ignored) {
-                                    detailVideo = null;
+                    final HistoryDetailResult verifyDetail =
+                            detail -> {
+                                detailChecking[0] = false;
+                                if (cancelled.get() || resolvedOk.get() || a.isFinishing()) return;
+                                if (ticket != a.generation
+                                        || !ctx.matches(a.config, a.privateMode, a.engineEpoch)) {
+                                    progressDialog.dismiss();
+                                    return;
                                 }
-                                final Cms.Video readyVideo = detailVideo;
-                                final HistoryResumeMatcher.EpisodeMatch matched =
-                                        readyVideo != null
-                                                ? HistoryResumeMatcher.matchEpisode(
-                                                        readyVideo, bookmark)
-                                                : null;
-                                a.ui.post(
-                                        () -> {
-                                            detailChecking[0] = false;
-                                            if (cancelled.get()
-                                                    || resolvedOk.get()
-                                                    || a.isFinishing()
-                                                    || !ctx.matches(
-                                                            a.config, a.privateMode, a.engineEpoch))
-                                                return;
-                                            if (readyVideo != null && matched != null) {
-                                                resolvedOk.set(true);
-                                                if (coordRef[0] != null) coordRef[0].close();
-                                                if (progressDialog.isShowing()) {
-                                                    progressDialog.dismiss();
-                                                }
-                                                int resumePos = bookmark.resume();
-                                                String oldKey = bookmark.key();
-                                                WatchHistory.PendingMigration migration =
-                                                        new WatchHistory.PendingMigration(
-                                                                oldKey,
-                                                                hit.site.key,
-                                                                readyVideo.id);
-                                                a.pendingHistoryMigration =
-                                                        migration.matchesTarget(
-                                                                        hit.site.key, readyVideo.id)
-                                                                ? migration
-                                                                : null;
-                                                a.historyFallbackBookmark = null;
-                                                a.resumeAt = resumePos;
-                                                if (replaceCurrentScreen
-                                                        && a.current != null
-                                                        && !a.current.player) {
-                                                    a.open(
-                                                            new MainActivity.Screen(
-                                                                    () ->
-                                                                            a.detail(
-                                                                                    hit.site,
-                                                                                    readyVideo,
-                                                                                    readyVideo)),
-                                                            false);
-                                                } else if (a.current == null || !a.current.player) {
-                                                    a.open(
-                                                            new MainActivity.Screen(
-                                                                    () ->
-                                                                            a.detail(
-                                                                                    hit.site,
-                                                                                    readyVideo,
-                                                                                    readyVideo)),
-                                                            true);
-                                                }
-                                                String epHint =
-                                                        matched.episode.name != null
-                                                                        && !matched.episode
-                                                                                .name
-                                                                                .trim()
-                                                                                .isEmpty()
-                                                                ? " · "
-                                                                        + matched.episode.name
-                                                                                .trim()
-                                                                : "";
-                                                String posHint =
-                                                        resumePos > 0
-                                                                ? "（续播 "
-                                                                        + PlaybackController
-                                                                                .formatTime(
-                                                                                        resumePos)
-                                                                        + "）"
-                                                                : "";
-                                                a.toast(
-                                                        "原源已失效，已自动切换至「"
-                                                                + hit.site.name
-                                                                + "」"
-                                                                + epHint
-                                                                + posHint);
-                                                a.resolvePlayer(
-                                                        hit.site,
-                                                        readyVideo,
-                                                        matched.line,
-                                                        matched.episode);
-                                            } else {
-                                                tryNextHitRef[0].run();
-                                            }
-                                        });
-                            });
+                                boolean sameWork = TvDetailHost.detailMatchesListing(hit.video, detail)
+                                        && TvDetailHost.sameEdition(work, detail);
+                                final Cms.Video readyVideo = sameWork ? detail : null;
+                                final HistoryResumeMatcher.EpisodeMatch matched = sameWork
+                                        ? HistoryResumeMatcher.matchAlternativeEpisode(detail, bookmark)
+                                        : null;
+                                if (readyVideo != null && matched != null) {
+                                    if (readyVideo.poster == null || readyVideo.poster.isEmpty()) {
+                                        readyVideo.poster = hit.video.poster == null
+                                                || hit.video.poster.isEmpty()
+                                                ? bookmark.poster : hit.video.poster;
+                                    }
+                                    resolvedOk.set(true);
+                                    if (coordRef[0] != null) coordRef[0].close();
+                                    if (progressDialog.isShowing()) {
+                                        progressDialog.dismiss();
+                                    }
+                                    int resumePos = bookmark.resume();
+                                    String oldKey = bookmark.key();
+                                    WatchHistory.PendingMigration migration =
+                                            new WatchHistory.PendingMigration(
+                                                    oldKey,
+                                                    hit.site.key,
+                                                    readyVideo.id);
+                                    a.pendingHistoryMigration =
+                                            migration.matchesTarget(
+                                                            hit.site.key, readyVideo.id)
+                                                    ? migration
+                                                    : null;
+                                    a.historyFallbackBookmark = null;
+                                    a.resumeAt = resumePos;
+                                    if (replaceCurrentScreen
+                                            && a.current != null
+                                            && !a.current.player) {
+                                        a.open(
+                                                new MainActivity.Screen(
+                                                        () ->
+                                                                a.detail(
+                                                                        hit.site,
+                                                                        readyVideo,
+                                                                        readyVideo)),
+                                                false);
+                                    } else if (a.current == null || !a.current.player) {
+                                        a.open(
+                                                new MainActivity.Screen(
+                                                        () ->
+                                                                a.detail(
+                                                                        hit.site,
+                                                                        readyVideo,
+                                                                        readyVideo)),
+                                                true);
+                                    }
+                                    String epHint =
+                                            matched.episode.name != null
+                                                            && !matched.episode
+                                                                    .name
+                                                                    .trim()
+                                                                    .isEmpty()
+                                                    ? " · "
+                                                            + matched.episode.name
+                                                                    .trim()
+                                                    : "";
+                                    String posHint =
+                                            resumePos > 0
+                                                    ? "（续播 "
+                                                            + PlaybackController
+                                                                    .formatTime(
+                                                                            resumePos)
+                                                            + "）"
+                                                    : "";
+                                    a.toast(
+                                            "原源已失效，已自动切换至「"
+                                                    + hit.site.name
+                                                    + "」"
+                                                    + epHint
+                                                    + posHint);
+                                    a.resolvePlayer(
+                                            hit.site,
+                                            readyVideo,
+                                            matched.line,
+                                            matched.episode);
+                                } else {
+                                    a.ui.post(tryNextHitRef[0]);
+                                }
+                            };
+                    if (HistoryResumeMatcher.matchAlternativeEpisode(hit.video, bookmark) != null) {
+                        verifyDetail.accept(hit.video);
+                    } else {
+                        a.loadDetail(hit.site, hit.video.id, verifyDetail::accept,
+                                error -> verifyDetail.accept(null));
+                    }
                 };
 
-        int maxConc = a.isTvDevice() ? 1 : 2;
+        int maxConc = Math.max(2, Math.min(4, a.prefs.getInt(Prefs.SEARCH_THREADS, 6)));
         SearchCoordinator.configureThreads(a.prefs.getInt(Prefs.SEARCH_THREADS, 6));
+        long requestMs = TvDetailHost.cardSearchRequestMs(a, candidates.size());
         SearchCoordinator coordinator =
                 new SearchCoordinator(
-                        (site, q) -> {
-                            SourceEngine eng = SourceController.engine(a, site, ctx);
-                            return Cms.listing(eng.search(q, 1)).videos;
-                        },
+                        (site, q) -> TvDetailHost.searchCardMatches(a, ctx, site, work, q),
                         (site, videos, outcome) ->
                                 a.ui.post(
                                         () -> {
-                                            if (cancelled.get()
-                                                    || resolvedOk.get()
-                                                    || a.isFinishing()) return;
-                                            finishedCount[0]++;
-                                            if (videos != null && !videos.isEmpty()) {
-                                                Cms.Video bestCand = null;
-                                                int bestScore = 54;
-                                                for (Cms.Video cand : videos) {
-                                                    int sc =
-                                                            HistoryResumeMatcher.scoreTitleMatch(
-                                                                    bookmark, cand);
-                                                    if (sc > bestScore) {
-                                                        bestScore = sc;
-                                                        bestCand = cand;
-                                                    }
-                                                }
-                                                if (bestCand != null) {
-                                                    hits.add(
-                                                            new AltHistoryHit(
-                                                                    site, bestCand, bestScore));
-                                                    java.util.Collections.sort(
-                                                            hits,
-                                                            (x, y) ->
-                                                                    Integer.compare(
-                                                                            y.score, x.score));
-                                                    if (!detailChecking[0]) {
-                                                        tryNextHitRef[0].run();
-                                                        return;
-                                                    }
-                                                }
+                                            if (cancelled.get() || resolvedOk.get() || a.isFinishing())
+                                                return;
+                                            if (ticket != a.generation || !ctx.matches(
+                                                    a.config, a.privateMode, a.engineEpoch)) {
+                                                progressDialog.dismiss();
+                                                return;
                                             }
+                                            finishedCount[0]++;
+                                            for (Cms.Video candidate : videos) {
+                                                hits.add(new AltHistoryHit(site, candidate,
+                                                        HistoryResumeMatcher.scoreTitleMatch(
+                                                                bookmark, candidate)));
+                                            }
+                                            java.util.Collections.sort(hits, (x, y) -> Integer.compare(y.score, x.score));
                                             if (!detailChecking[0]) {
                                                 statusText.setText(
-                                                        reason
-                                                                + "，正在匹配《"
-                                                                + title
-                                                                + "》其他片源（"
-                                                                + finishedCount[0]
-                                                                + "/"
-                                                                + candidates.size()
-                                                                + "）…");
-                                            }
-                                            if (finishedCount[0] >= candidates.size()) {
-                                                allDone[0] = true;
-                                                if (!detailChecking[0]) {
-                                                    tryNextHitRef[0].run();
-                                                }
+                                                        "正在匹配《" + title + "》其他片源（"
+                                                        + finishedCount[0] + "/" + candidates.size()
+                                                        + "）…");
+                                                tryNextHitRef[0].run();
                                             }
                                         }),
-                        6000,
-                        15000,
-                        8,
-                        maxConc);
+                        requestMs,
+                        SearchCoordinator.computeSessionTimeoutMs(candidates.size(), requestMs, maxConc),
+                        8, maxConc);
         coordRef[0] = coordinator;
         coordinator.start(candidates, title);
     }
@@ -1591,7 +1542,9 @@ final class CatalogScreen {
     private static int historyColumns(MainActivity a) {
         int available = Math.max(1, a.windowWidth() - a.dp(92));
         int preferred = a.prefs.getInt(Prefs.HOME_COLUMNS, 5);
-        return Math.max(1, Math.min(Math.min(8, Math.max(4, preferred)), available / Math.max(1, a.dp(132))));
+        return Math.max(
+                1,
+                Math.min(Math.min(8, Math.max(4, preferred)), available / Math.max(1, a.dp(132))));
     }
 
     static void prewarmTvHistoryThemeAsync(final MainActivity a) {
@@ -1609,10 +1562,8 @@ final class CatalogScreen {
                                     Class.forName(TvHistoryCardView.class.getName());
                                     Class.forName(TvHistoryCardHolder.class.getName());
                                     Class.forName(TvHistoryGridAdapter.class.getName());
-                                    final int columns =
-                                            historyColumns(a);
-                                    final int availPx =
-                                            Math.max(1, a.windowWidth() - a.dp(92));
+                                    final int columns = historyColumns(a);
+                                    final int availPx = Math.max(1, a.windowWidth() - a.dp(92));
                                     final int cellPx = Math.max(a.dp(116), availPx / columns);
                                     final int sideMargin = a.dp(4);
                                     final int padH = a.dp(5);
@@ -1854,7 +1805,8 @@ final class CatalogScreen {
         hostBody.addView(headerBox, hbLp);
 
         // Dedicated clipping viewport ensures scrolled history rows clip cleanly beneath the
-        // sticky header title & action buttons while preserving 12dp inner focus-halo breathing room.
+        // sticky header title & action buttons while preserving 12dp inner focus-halo breathing
+        // room.
         FrameLayout gridViewport = new FrameLayout(a);
         gridViewport.setTag("history-tv-grid-viewport");
         gridViewport.setClipChildren(true);
@@ -2044,8 +1996,7 @@ final class CatalogScreen {
                             return;
                         }
                         try {
-                            final int columns =
-                                    historyColumns(a);
+                            final int columns = historyColumns(a);
                             final int availPx = Math.max(1, a.windowWidth() - a.dp(92));
                             final int cellPx = Math.max(a.dp(116), availPx / columns);
                             final int sideMargin = a.dp(4);
@@ -2198,7 +2149,11 @@ final class CatalogScreen {
             if (oldHost != null) oldHost.lastFingerprint = "";
             a.renderPage("", "");
             a.body.setPadding(a.dp(48), a.dp(24), a.dp(48), a.dp(36));
-            addModernHeader(a, "观看历史", "暂无记录", buildHeaderPill(a, "‹ 返回", "history-back", a::onBackPressed));
+            addModernHeader(
+                    a,
+                    "观看历史",
+                    "暂无记录",
+                    buildHeaderPill(a, "‹ 返回", "history-back", a::onBackPressed));
             boolean corrupted =
                     WatchHistory.isCorrupted()
                             || a.prefs.getBoolean(WatchHistory.CORRUPTED_PREF, false);

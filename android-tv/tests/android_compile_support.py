@@ -27,18 +27,10 @@ def resolve_jdk_bin() -> Path:
 
 
 def ensure_android_jar() -> Path:
-    env_jar = os.environ.get("MARCOMOVIE_ANDROID_JAR")
-    if env_jar and Path(env_jar).is_file():
-        return Path(env_jar)
-    for env_key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
-        sdk_root = os.environ.get(env_key)
-        if sdk_root:
-            candidate = Path(sdk_root) / "platforms/android-35/android.jar"
-            if candidate.is_file():
-                return candidate
-    if str(ROOT) not in sys.path:
-        sys.path.insert(0, str(ROOT))
-    from scripts.prepare_android_platform import prepare
+    scripts = str(ROOT / "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    from prepare_android_tv_platform import prepare
 
     return prepare()
 

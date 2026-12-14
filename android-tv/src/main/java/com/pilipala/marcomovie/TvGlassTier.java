@@ -118,7 +118,9 @@ final class TvGlassTier {
     }
 
     static void frostWindow(MainActivity a, android.view.Window window) {
-        if (window == null || !a.isTvDevice() || Build.VERSION.SDK_INT < 31
+        if (window == null
+                || !a.isTvDevice()
+                || Build.VERSION.SDK_INT < 31
                 || currentTier(a) != TIER_CINEMA) return;
         FrostApi31.apply(a, window);
     }

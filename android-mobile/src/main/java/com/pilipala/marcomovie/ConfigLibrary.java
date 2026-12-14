@@ -166,6 +166,60 @@ final class ConfigLibrary {
         }
     }
 
+    Entry rename(String id, String newName) throws Exception {
+        if (id == null || id.isEmpty()) return null;
+        String clean = newName == null ? "" : newName.trim();
+        if (clean.isEmpty()) return null;
+        synchronized (LOCK) {
+            JSONArray items = index();
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject obj = items.getJSONObject(i);
+                Entry cur = new Entry(obj);
+                if (id.equals(cur.id)) {
+                    obj.put("name", clean);
+                    obj.put("updated", Math.max(System.currentTimeMillis(), cur.updated + 1L));
+                    Entry updated = new Entry(obj);
+                    items.put(i, obj);
+                    write(new File(directory, "index.json"), items.toString());
+                    return updated;
+                }
+            }
+            return null;
+        }
+    }
+
+    int removeBatch(Collection<String> ids) throws Exception {
+        if (ids == null || ids.isEmpty()) return 0;
+        Set<String> targetIds = new HashSet<>();
+        for (String id : ids) {
+            if (id != null && !id.isEmpty()) targetIds.add(id);
+        }
+        if (targetIds.isEmpty()) return 0;
+        synchronized (LOCK) {
+            JSONArray items = index();
+            JSONArray kept = new JSONArray();
+            List<Entry> removed = new ArrayList<>();
+            Set<String> activeFiles = new HashSet<>();
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject obj = items.getJSONObject(i);
+                Entry entry = new Entry(obj);
+                if (targetIds.contains(entry.id)) {
+                    removed.add(entry);
+                } else {
+                    kept.put(obj);
+                    activeFiles.add(content(entry).getName());
+                }
+            }
+            if (removed.isEmpty()) return 0;
+            write(new File(directory, "index.json"), kept.toString());
+            for (Entry r : removed) {
+                File f = content(r);
+                if (!activeFiles.contains(f.getName())) f.delete();
+            }
+            return removed.size();
+        }
+    }
+
     boolean remove(String id) throws Exception {
         if (id == null || id.isEmpty()) return false;
         synchronized (LOCK) {

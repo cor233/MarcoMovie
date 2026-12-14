@@ -185,8 +185,11 @@ public final class SystemPlayer extends MoviePlayer {
     public void setSurface(Surface surface) {
         onMain(
                 () -> {
-                    check();
-                    nativePlayer.setSurface(surface);
+                    if (released || nativePlayer == null) return null;
+                    try {
+                        nativePlayer.setSurface(surface);
+                    } catch (Throwable ignored) {
+                    }
                     return null;
                 });
     }

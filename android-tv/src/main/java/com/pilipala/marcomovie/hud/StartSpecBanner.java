@@ -718,7 +718,8 @@ public final class StartSpecBanner extends LinearLayout {
         }
         if (controlsVisible) {
             if (activeDisplay) {
-                // Immediately yield top-left space to PlayerChrome's back button & inline badge row.
+                // Immediately yield top-left space to PlayerChrome's back button & inline badge
+                // row.
                 cancel();
             } else if (scheduledReveal) {
                 removeCallbacks(showRunnable);
@@ -727,7 +728,10 @@ public final class StartSpecBanner extends LinearLayout {
             }
         } else {
             applyLayoutMargins();
-            if (!controlsVisible && pendingReveal && !miniModeSuppressed && !latestBadges.isEmpty()) {
+            if (!controlsVisible
+                    && pendingReveal
+                    && !miniModeSuppressed
+                    && !latestBadges.isEmpty()) {
                 pendingReveal = false;
                 renderPills(latestBadges);
                 removeCallbacks(showRunnable);

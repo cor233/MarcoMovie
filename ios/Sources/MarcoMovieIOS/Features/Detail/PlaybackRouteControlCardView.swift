@@ -343,6 +343,24 @@ public final class PlaybackRouteControlCardView: UIView {
 
     // MARK: - Public Configuration
 
+    private var lastDrawerRenderSignature: String = ""
+
+    private func computeDrawerRenderSignature(for segment: Segment) -> String {
+        switch segment {
+        case .depot:
+            let optSig = depotOptions.prefix(40).map { "\($0.id):\($0.title)" }.joined(separator: "|")
+            let legSig = visibleDepots.prefix(40).map { "\($0.name):\($0.url)" }.joined(separator: "|")
+            return "depot|\(isOverDarkBackdrop)|\(isSwitchingDepot)|\(selectedDepotOptionId)|\(activeDepotName)|\(optSig)|\(legSig)"
+        case .source:
+            let srcSig = sources.prefix(40).map { "\($0.id):\($0.sourceLabel):\(sourceLineCounts[$0.id] ?? -1)" }.joined(separator: "|")
+            return "source|\(isOverDarkBackdrop)|\(isDiscoveringSources)|\(activeSourceId)|\(srcSig)"
+        case .line:
+            let lineSig = lines.prefix(40).map { "\($0.id):\($0.name):\($0.episodes.count):\($0.netdiskDriveKey ?? "")" }.joined(separator: "|")
+            let drvSig = loggedInDrives.sorted().joined(separator: ",")
+            return "line|\(isOverDarkBackdrop)|\(selectedLineIndex)|\(isLoadingSelectedSourceLines)|\(isResolvingLines)|\(loadingSourceName ?? "")|\(placeholderLineTitle ?? "")|\(drvSig)|\(lineSig)"
+        }
+    }
+
     public func setOverDarkBackdrop(_ overDark: Bool) {
         guard isOverDarkBackdrop != overDark else { return }
         isOverDarkBackdrop = overDark
@@ -351,6 +369,7 @@ public final class PlaybackRouteControlCardView: UIView {
         sourceSegmentControl.setOverDarkBackdrop(overDark)
         lineSegmentControl.setOverDarkBackdrop(overDark)
         if activeExpandedSegment != nil {
+            lastDrawerRenderSignature = ""
             rebuildDrawerPills()
         }
     }
@@ -416,8 +435,12 @@ public final class PlaybackRouteControlCardView: UIView {
         self.loggedInDrives = loggedInDrives
 
         refreshHeaderSummaries()
-        if activeExpandedSegment != nil {
-            rebuildDrawerPills()
+        if let expanded = activeExpandedSegment {
+            let nextSig = computeDrawerRenderSignature(for: expanded)
+            if nextSig != lastDrawerRenderSignature {
+                lastDrawerRenderSignature = nextSig
+                rebuildDrawerPills()
+            }
         }
     }
 
@@ -755,9 +778,15 @@ public final class PlaybackRouteControlCardView: UIView {
     }
 
     private func handleSourceSelected(_ ref: WorkSourceRef, animated: Bool) {
+        let isDifferentSource = (activeSourceId != ref.id)
         activeSourceId = ref.id
         activeSiteName = ref.sourceLabel
-        loadingSourceName = ref.sourceLabel
+        if isDifferentSource {
+            lines = ref.video.lines
+            selectedLineIndex = 0
+            isLoadingSelectedSourceLines = ref.video.lines.isEmpty
+            loadingSourceName = ref.video.lines.isEmpty ? ref.sourceLabel : nil
+        }
         refreshHeaderSummaries()
         // Smoothly cascade Level 2 (.source) -> Level 3 (.line) instead of collapsing!
         setExpandedSegment(.line, animated: animated)
@@ -782,7 +811,8 @@ public final class PlaybackRouteControlCardView: UIView {
         sourceSegmentControl.setExpanded(next == .source, animated: animated)
         lineSegmentControl.setExpanded(next == .line, animated: animated)
 
-        if willExpand {
+        if let nextSegment = next {
+            lastDrawerRenderSignature = computeDrawerRenderSignature(for: nextSegment)
             rebuildDrawerPills()
             if segmentChanged {
                 drawerScrollView.setContentOffset(.zero, animated: false)
@@ -791,6 +821,7 @@ public final class PlaybackRouteControlCardView: UIView {
             drawerCollapsedHeightConstraint.isActive = false
             drawerExpandedHeightConstraint.isActive = true
         } else {
+            lastDrawerRenderSignature = ""
             drawerExpandedHeightConstraint.isActive = false
             drawerCollapsedHeightConstraint.isActive = true
         }

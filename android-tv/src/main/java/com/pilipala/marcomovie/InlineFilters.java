@@ -128,8 +128,8 @@ final class InlineFilters extends LinearLayout {
                 TextView hint =
                         a.text(
                                 remoteBacked
-                                        ? "  点选下方条件实时刷新 · 下滑后连按3下上键回到筛选"
-                                        : "  自动匹配子分类或本地资料 · 下滑后连按3下上键回到筛选",
+                                        ? "  点选下方条件实时刷新 · 片单中连按三次上键回到分类"
+                                        : "  自动匹配子分类或本地资料 · 片单中连按三次上键回到分类",
                                 11f * home.navScale,
                                 0xb8cbd5e1);
                 hint.setSingleLine(true);

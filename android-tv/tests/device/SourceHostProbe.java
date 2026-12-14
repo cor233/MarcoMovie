@@ -29,10 +29,12 @@ public final class SourceHostProbe extends Instrumentation {
     final List<JsEngine> engines = new ArrayList<>();
     File folder;
     int checks;
+    boolean localBatchOnly;
 
     @Override
     public void onCreate(Bundle args) {
         super.onCreate(args);
+        localBatchOnly = args != null && "1".equals(args.getString("local_batch_only"));
         start();
     }
 
@@ -1079,6 +1081,25 @@ public final class SourceHostProbe extends Instrumentation {
         } finally {
             queued.close();
         }
+        source.plugin.api = "csp_MutableDetailFixture";
+        QueuedSourceEngine detailEngine =
+                new QueuedSourceEngine(new CspEngine(app, new Cms.Config(), source.plugin));
+        try {
+            check(
+                    "jar_read_only_detail",
+                    detailId(detailEngine.detail("read-only")).equals("read-only"));
+            check(
+                    "jar_mutable_detail",
+                    detailId(detailEngine.detail("folder-a")).equals("folder-a"));
+            check(
+                    "jar_mutable_detail_action",
+                    detailId(detailEngine.detailAction("folder-b")).equals("folder-b"));
+            check(
+                    "jar_repeated_detail",
+                    detailId(detailEngine.detail("folder-a")).equals("folder-a"));
+        } finally {
+            detailEngine.close();
+        }
         boolean rejected = false;
         Cms.Site plain = new Cms.Site();
         plain.type = 1;
@@ -1091,8 +1112,130 @@ public final class SourceHostProbe extends Instrumentation {
         check("live_api_missing_method_explicit", rejected);
     }
 
+    private static String detailId(String result) throws Exception {
+        return new JSONObject(result).getJSONArray("list").getJSONObject(0).getString("vod_id");
+    }
+
+    private byte[] localZip(String marker) throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (java.util.zip.ZipOutputStream zip = new java.util.zip.ZipOutputStream(out)) {
+            String[] entries = {
+                "main.py",
+                "from helper import NAME\nclass Spider:\n"
+                        + " def homeContent(self, filter):\n  from lazy import NAME as other\n"
+                        + "  return {'list':[{'vod_id': NAME + other}]}",
+                "helper.py",
+                "NAME='" + marker + "'",
+                "lazy.py",
+                "NAME='" + marker + "'"
+            };
+            for (int i = 0; i < entries.length; i += 2) {
+                zip.putNextEntry(new java.util.zip.ZipEntry(entries[i]));
+                zip.write(entries[i + 1].getBytes("UTF-8"));
+                zip.closeEntry();
+            }
+        }
+        return out.toByteArray();
+    }
+
+    private static void removeFixture(File file) {
+        File[] children = file.listFiles();
+        if (children != null) for (File child : children) removeFixture(child);
+        file.delete();
+    }
+
+    private void runLocalBatch() {
+        File fixture =
+                new File(
+                        getTargetContext().getCacheDir(), "local-batch-probe-" + System.nanoTime());
+        List<NativePythonEngine> hosts = new ArrayList<>();
+        try {
+            if (!fixture.mkdir()) throw new IOException("fixture directory unavailable");
+            File db = new File(fixture, "fixture-config");
+            if (!db.mkdir()) throw new IOException("fixture config unavailable");
+            TvMultiSourceStore store = new TvMultiSourceStore(db);
+            ConfigLibrary library = new ConfigLibrary(db);
+            String[] names = {"本地包.zip", "本地包.zip", "独立.py", "坏包.zip", "独立.py"};
+            byte[] loose =
+                    ("class Spider:\n def homeContent(self, filter):"
+                                    + "\n  return {'list':[{'vod_id':'loose'}]}")
+                            .getBytes("UTF-8");
+            byte[][] data = {localZip("a"), localZip("b"), loose, new byte[] {1, 2}, loose};
+            int failed = 0;
+            for (int i = 0; i < names.length; i++) {
+                LocalSourcePackage source;
+                try {
+                    source = LocalSourcePackage.fromDocument(fixture, names[i], data[i], "", false);
+                } catch (IOException error) {
+                    if (i != 3) throw error;
+                    failed++;
+                    continue;
+                }
+                store.importSubscriptionAtomic(
+                        library,
+                        source.config.raw,
+                        source.origin,
+                        names[i],
+                        true,
+                        false,
+                        System.currentTimeMillis());
+            }
+            TvMultiSourceStore reopened = new TvMultiSourceStore(db);
+            check(
+                    "bad_document_skipped_good_documents_committed",
+                    failed == 1 && reopened.readState().subscriptions.size() == 3);
+            Cms.Config config =
+                    reopened.buildEffectiveConfig(
+                                    new ConfigLibrary(db),
+                                    "",
+                                    (cfg, site) -> NativePythonEngine.eligible(site))
+                            .config;
+            check("reopen_with_scoped_sites", config != null && config.sites.size() == 3);
+            Application app = (Application) getTargetContext().getApplicationContext();
+            report.put("target_native_lib_dir", app.getApplicationInfo().nativeLibraryDir);
+            if (!NativePythonEngine.isAvailable()) {
+                // Surface the linker's original reason when the production eligibility check
+                // failed.
+                System.loadLibrary("python3.11");
+                System.loadLibrary("marco_python");
+                throw new IOException(
+                        "NativePythonEngine reports unavailable after probe loads succeeded");
+            }
+            List<String> markers = new ArrayList<>();
+            for (Cms.Site site : config.sites) {
+                NativePythonEngine engine = new NativePythonEngine(app, config, site);
+                hosts.add(engine);
+                markers.add(first(engine.home()).getString("vod_id"));
+            }
+            check(
+                    "native_python_zip_pair_and_loose",
+                    markers.containsAll(Arrays.asList("aa", "bb", "loose")));
+            for (int i = hosts.size() - 1; i >= 0; i--)
+                check(
+                        "native_python_interleaved_" + i,
+                        first(hosts.get(i).home()).getString("vod_id").equals(markers.get(i)));
+            report.put("passed", true);
+        } catch (Throwable e) {
+            try {
+                report.put("passed", false).put("error", e.toString());
+            } catch (Exception ignored) {
+            }
+        } finally {
+            for (NativePythonEngine engine : hosts) engine.close();
+            removeFixture(fixture);
+        }
+        Bundle result = new Bundle();
+        result.putString("result", report.toString());
+        sendStatus(0, result);
+        finish(android.app.Activity.RESULT_OK, result);
+    }
+
     @Override
     public void onStart() {
+        if (localBatchOnly) {
+            runLocalBatch();
+            return;
+        }
         try {
             folder =
                     new File(

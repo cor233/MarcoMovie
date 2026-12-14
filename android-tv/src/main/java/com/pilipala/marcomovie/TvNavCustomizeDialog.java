@@ -150,7 +150,8 @@ final class TvNavCustomizeDialog {
         qrCol.addView(qrStatusTv, new LinearLayout.LayoutParams(-2, -2));
 
         columns.addView(
-                qrCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.94f));
+                qrCol,
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.94f));
         root.addView(columns, new LinearLayout.LayoutParams(-1, -2));
 
         final Runnable renderPreview =
@@ -278,7 +279,8 @@ final class TvNavCustomizeDialog {
                         row.addView(moveBtn, mbLp);
                         moveFocusViews.add(moveBtn);
 
-                        // Column 2: iOS capsule toggle switch (or aligned "常驻" badge for locked items)
+                        // Column 2: iOS capsule toggle switch (or aligned "常驻" badge for locked
+                        // items)
                         final boolean locked = TvNavConfig.isAlwaysVisible(m.key);
                         FrameLayout visWrap = null;
                         if (!locked) {
@@ -335,7 +337,8 @@ final class TvNavCustomizeDialog {
                             lockBadge.setGravity(Gravity.CENTER);
                             lockBadge.setSingleLine(true);
                             lockBadge.setPadding(a.dp(8), a.dp(2), a.dp(8), a.dp(2));
-                            lockBadge.setBackground(TvV17Surface.rounded(0x1cffffff, a.dp(99), 0, 0));
+                            lockBadge.setBackground(
+                                    TvV17Surface.rounded(0x1cffffff, a.dp(99), 0, 0));
                             lockSlot.addView(
                                     lockBadge,
                                     new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
@@ -368,7 +371,8 @@ final class TvNavCustomizeDialog {
                                                 renderAllRef[0].run();
                                             });
                                 });
-                        row.addView(editBtn, new LinearLayout.LayoutParams(editBtnSize, rowHeightPx));
+                        row.addView(
+                                editBtn, new LinearLayout.LayoutParams(editBtnSize, rowHeightPx));
                         editFocusViews.add(editBtn);
 
                         if (visWrap != null) {
@@ -383,7 +387,8 @@ final class TvNavCustomizeDialog {
                         rowsHost.addView(row, rlp);
                     }
 
-                    // Wire vertical 2D D-pad continuity along each column (skipping locked badges in switch rail)
+                    // Wire vertical 2D D-pad continuity along each column (skipping locked badges
+                    // in switch rail)
                     for (int i = 0; i < mods.size(); i++) {
                         View mv = moveFocusViews.get(i);
                         View ed = editFocusViews.get(i);
@@ -666,20 +671,10 @@ final class TvNavCustomizeDialog {
             c.drawPath(pencilPath, iconPaint);
 
             // Pencil collar detail line
-            c.drawLine(
-                    cx + u * 0.18f,
-                    cy - u * 0.64f,
-                    cx + u * 0.64f,
-                    cy - u * 0.18f,
-                    iconPaint);
+            c.drawLine(cx + u * 0.18f, cy - u * 0.64f, cx + u * 0.64f, cy - u * 0.18f, iconPaint);
 
             // Subtle edit baseline under the nib
-            c.drawLine(
-                    cx + u * 0.12f,
-                    cy + u * 0.86f,
-                    cx + u * 0.92f,
-                    cy + u * 0.86f,
-                    iconPaint);
+            c.drawLine(cx + u * 0.12f, cy + u * 0.86f, cx + u * 0.92f, cy + u * 0.86f, iconPaint);
         }
     }
 }

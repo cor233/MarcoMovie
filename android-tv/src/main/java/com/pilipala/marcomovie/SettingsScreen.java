@@ -123,8 +123,7 @@ final class SettingsScreen {
     private final java.util.List<Runnable> tvCategoryRefreshers = new java.util.ArrayList<>();
     private final android.util.SparseArray<View> tvCategoryViews = new android.util.SparseArray<>();
 
-    static int computeLeftRailViewportHeightPx(
-            int columnsHeightPx, int footerHeightPx, int gapPx) {
+    static int computeLeftRailViewportHeightPx(int columnsHeightPx, int footerHeightPx, int gapPx) {
         return Math.max(0, columnsHeightPx - Math.max(0, footerHeightPx) - Math.max(0, gapPx));
     }
 
@@ -779,10 +778,6 @@ final class SettingsScreen {
                         + " · github.com/Pilipala9919/MarcoMovie。本产品仅为工具，不含任何影视资源；内容与配置请自行合法获取。播放能力取决于服务授权和设备支持。");
     }
 
-    private void tvUpdateInlineRows() {
-        tvUpdatesDiagRows();
-    }
-
     void link(String title, String detail, String key, Runnable action) {
         boolean tv = a.isTvDevice();
         LinearLayout row = a.row();
@@ -834,7 +829,10 @@ final class SettingsScreen {
                         : 0xbf1a1f29;
         final int strokePx = Math.max(1, a.dp(1));
         final android.graphics.drawable.GradientDrawable rowBg =
-                tv ? TvV17Surface.rounded(surface, a.dp(14), android.graphics.Color.TRANSPARENT, 0) : null;
+                tv
+                        ? TvV17Surface.rounded(
+                                surface, a.dp(14), android.graphics.Color.TRANSPARENT, 0)
+                        : null;
         row.setBackground(tv ? rowBg : a.bg(0xff222226, 14));
         final FocusMotion.SpringHandle tvRowSpring =
                 tv
@@ -955,7 +953,17 @@ final class SettingsScreen {
             link("导入订阅", "手机扫码、遥控输入或本地包（首次使用请先导入配置源）", "settings-import", a::importDialog);
             link("管理订阅", "切换订阅、多源合并自动分组或管理线路", "settings-source-manager", a::chooseOrImport);
         }
-        link("搜索源核验", "一键核验全部可搜索源，自动跳过异常和重复项", "settings-source-check",
+        if (!a.privateMode) {
+            link(
+                    "片库视图",
+                    "浏览已连接的媒体库，或切换到订阅片源",
+                    "settings-library-view",
+                    () -> TvMediaLibraryPicker.chooseView(a));
+        }
+        link(
+                "搜索源核验",
+                "一键核验全部可搜索源，自动跳过异常和重复项",
+                "settings-source-check",
                 () -> TvSourceCheckDialog.show(a));
         link(
                 "手机扫码全能配置（导航 / 多仓 / 源管理 / 核验清理 / 全部设置）",
@@ -1097,7 +1105,12 @@ final class SettingsScreen {
     }
 
     private void tvPlaybackRows() {
-        toggle("MPV · HDMI 音频直通", "仅透传 HDMI 设备声明支持的音轨；关闭后由电视解码", Prefs.TV_MPV_PASSTHROUGH, false, null);
+        toggle(
+                "MPV · HDMI 音频直通",
+                "仅透传 HDMI 设备声明支持的音轨；关闭后由电视解码",
+                Prefs.TV_MPV_PASSTHROUGH,
+                false,
+                null);
         // Row 1: 默认倍速（电视端按剧集连播会话保持，返回主页或切换其他剧集自动重置 1.0×）
         if (a.prefs != null && Math.abs(a.prefs.getFloat(Prefs.PLAY_SPEED, 1f) - 1f) > 0.001f) {
             a.prefs.edit().putFloat(Prefs.PLAY_SPEED, 1f).apply();
@@ -1120,6 +1133,25 @@ final class SettingsScreen {
                             .show();
                 });
         toggle("自动播放下一集", Prefs.AUTO_NEXT, true, null);
+        toggle("常显片名艺术字", "点播时在画面角落显示本片已有的艺术字", Prefs.TV_PLAYBACK_TITLE_LOGO_ENABLED, false, null);
+        ints(
+                "艺术字位置",
+                Prefs.TV_PLAYBACK_TITLE_LOGO_POSITION,
+                PlayerChrome.LOGO_POSITIONS,
+                new int[] {0, 1, 2},
+                0);
+        ints(
+                "艺术字大小",
+                Prefs.TV_PLAYBACK_TITLE_LOGO_SIZE,
+                PlayerChrome.LOGO_SIZES,
+                new int[] {0, 1, 2},
+                1);
+        toggle(
+                "暂停时允许屏保",
+                "开启后，暂停画面可由系统或桌面屏保接管；关闭后暂停时保持亮屏。",
+                Prefs.TV_PAUSE_SCREENSAVER,
+                true,
+                null);
         ints(
                 "画面比例",
                 Prefs.ASPECT,
@@ -1302,49 +1334,96 @@ final class SettingsScreen {
     private void tmdbArtworkDialog() {
         LinearLayout form = a.vertical();
         form.setPadding(a.dp(12), a.dp(8), a.dp(12), a.dp(8));
-        form.addView(a.text("可用遥控器输入，也可用手机扫描输入框旁的二维码。填入 TMDB API Key 或 API Read Access Token 后，选择「保存」。", 14, MainActivity.WHITE));
+        form.addView(
+                a.text(
+                        "可用遥控器输入，也可用手机扫描输入框旁的二维码。填入 TMDB API Key 或 API Read Access Token 后，选择「保存」。",
+                        14,
+                        MainActivity.WHITE));
         android.widget.EditText input = new android.widget.EditText(a, null, 0);
         input.setSingleLine(true);
         input.setTextColor(MainActivity.WHITE);
         input.setHintTextColor(MainActivity.MUTED);
         input.setHint(TmdbArtwork.configured(a) ? "已配置 · 输入新凭据可替换" : "API Key / Read Access Token");
-        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        form.addView(TvQrInputHelper.wrap(a, input, "TMDB 凭据", false, true, false, null),
+        input.setInputType(
+                android.text.InputType.TYPE_CLASS_TEXT
+                        | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        form.addView(
+                TvQrInputHelper.wrap(a, input, "TMDB 凭据", false, true, false, null),
                 new LinearLayout.LayoutParams(-1, a.dp(48)));
         android.widget.ImageView logo = new android.widget.ImageView(a);
         logo.setImageResource(R.drawable.tmdb_attribution);
         logo.setContentDescription("TMDB");
         logo.setScaleType(android.widget.ImageView.ScaleType.FIT_START);
         form.addView(logo, new LinearLayout.LayoutParams(a.dp(84), a.dp(20)));
-        form.addView(a.text("This product uses the TMDB API but is not endorsed or certified by TMDB.", 12, MainActivity.MUTED));
-        new AppDialog.Builder(a).setTitle("TMDB 海报来源与致谢").setView(form)
-                .setPositiveButton("保存", (d, w) -> {
-                    String value = input.getText().toString().trim();
-                    if (!value.isEmpty()) saveTmdbCredential(value);
-                }).setNeutralButton("移除凭据", (d, w) -> saveTmdbCredential(""))
-                .setNegativeButton("返回", null).show();
+        form.addView(
+                a.text(
+                        "This product uses the TMDB API but is not endorsed or certified by TMDB.",
+                        12,
+                        MainActivity.MUTED));
+        new AppDialog.Builder(a)
+                .setTitle("TMDB 海报来源与致谢")
+                .setView(form)
+                .setPositiveButton(
+                        "保存",
+                        (d, w) -> {
+                            String value = input.getText().toString().trim();
+                            if (!value.isEmpty()) saveTmdbCredential(value);
+                        })
+                .setNeutralButton("移除凭据", (d, w) -> saveTmdbCredential(""))
+                .setNegativeButton("返回", null)
+                .show();
     }
 
     private void saveTmdbCredential(String value) {
-        a.worker.execute(() -> {
-            try {
-                TmdbArtwork.configure(a, value);
-                TvTmdbArtworkClient.saveConfig(
-                        a,
-                        value == null ? "" : value.trim(),
-                        TvTmdbArtworkClient.getApiProxy(a),
-                        TvTmdbArtworkClient.getImageProxy(a));
-                TvTmdbArtworkClient.clearCache();
-                ImmersivePoster.trimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE);
-                a.ui.post(() -> a.toast(value.isEmpty() ? "已移除 TMDB 凭据" : "已保存 TMDB 凭据"));
-            } catch (Exception invalid) {
-                a.ui.post(() -> a.toast("未能保存，请检查凭据格式及设备安全存储"));
-            }
-        });
+        a.worker.execute(
+                () -> {
+                    try {
+                        TmdbArtwork.configure(a, value);
+                        TvTmdbArtworkClient.saveConfig(
+                                a,
+                                value == null ? "" : value.trim(),
+                                TvTmdbArtworkClient.getApiProxy(a),
+                                TvTmdbArtworkClient.getImageProxy(a));
+                        TvTmdbArtworkClient.clearCache();
+                        ImmersivePoster.trimMemory(
+                                android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE);
+                        a.ui.post(() -> a.toast(value.isEmpty() ? "已移除 TMDB 凭据" : "已保存 TMDB 凭据"));
+                    } catch (Exception invalid) {
+                        a.ui.post(() -> a.toast("未能保存，请检查凭据格式及设备安全存储"));
+                    }
+                });
     }
 
     private void tvAppearanceRemoteRows() {
+        addTvHomeSectionsCapsuleCard();
+        toggle("选集详情卡", "显示每集剧照和小结，关闭后使用原版集数按钮", Prefs.TV_EPISODE_CARDS, true, null);
+        toggle("快进预览小窗", "移动进度时在节点上方预览画面，关闭后使用原版进度提示", Prefs.TV_SEEK_PREVIEW, true, null);
         link("TMDB 高清横版海报", "配置海报来源与致谢", "setting-tmdb-artwork", this::tmdbArtworkDialog);
+        toggle(
+                "在线补充分集资料",
+                "公开剧集缺少资料时，查询 TMDB 或 TVmaze；个人媒体库沿用自身资料",
+                Prefs.TV_EPISODE_METADATA,
+                true,
+                null);
+        link(
+                "分集资料来源",
+                "TVmaze · CC BY-SA，查看来源与授权",
+                "setting-episode-credits",
+                () -> {
+                    try {
+                        a.startActivity(
+                                new android.content.Intent(
+                                        android.content.Intent.ACTION_VIEW,
+                                        Uri.parse("https://www.tvmaze.com/api#licensing")));
+                    } catch (android.content.ActivityNotFoundException noBrowser) {
+                        new AppDialog.Builder(a)
+                                .setTitle("TVmaze · CC BY-SA")
+                                .setMessage(
+                                        "分集原文及剧照来源于 TVmaze。资料授权与归属：https://www.tvmaze.com/api#licensing")
+                                .setPositiveButton("关闭", null)
+                                .show();
+                    }
+                });
         toggle("详情页海报背景", "关闭后直接显示剧集信息和播放操作", Prefs.TV_DETAIL_ARTWORK, true, null);
         int currentDockStyle = a.useLeftDock() ? 1 : 0;
         String[] dockLabels = new String[] {"顶部极简顶栏（推荐）", "左侧悬浮图标轨"};
@@ -1355,7 +1434,8 @@ final class SettingsScreen {
                 () ->
                         new AppDialog.Builder(a)
                                 .setTitle("首页导航栏位置")
-                                .setMessage("顶部极简无框顶栏在下滚时自动渐隐，按上键瞬间唤出；左侧悬浮图标轨未聚焦时仅展示极窄线性图标，按左键丝滑展开。")
+                                .setMessage(
+                                        "顶部极简无框顶栏在下滚时自动渐隐，按上键瞬间唤出；左侧悬浮图标轨未聚焦时仅展示极窄线性图标，按左键丝滑展开。")
                                 .setSingleChoiceItems(
                                         dockLabels,
                                         currentDockStyle,
@@ -1603,6 +1683,7 @@ final class SettingsScreen {
                                     edit.apply();
                                     resetTvNavigationMemory();
                                     TvNavConfig.reset(a);
+                                    TvHomeSections.reset(a);
                                     a.reduced = false;
                                     a.recreate();
                                 }));
@@ -2210,7 +2291,8 @@ final class SettingsScreen {
                     () ->
                             new AppDialog.Builder(a)
                                     .setTitle("首页导航栏位置")
-                                    .setMessage("顶部极简无框顶栏在下滚时自动渐隐，按上键瞬间唤出；左侧悬浮图标轨未聚焦时仅展示极窄线性图标，按左键丝滑展开。")
+                                    .setMessage(
+                                            "顶部极简无框顶栏在下滚时自动渐隐，按上键瞬间唤出；左侧悬浮图标轨未聚焦时仅展示极窄线性图标，按左键丝滑展开。")
                                     .setSingleChoiceItems(
                                             dockLabels,
                                             currentDockStyle,
@@ -2339,6 +2421,141 @@ final class SettingsScreen {
                         });
         b.setOnFocusChangeListener((v, focused) -> pillSpring.setFocused(focused));
         return b;
+    }
+
+    private void addTvHomeSectionsCapsuleCard() {
+        boolean reducedTrans = a.prefs.getBoolean(Prefs.REDUCED_TRANSPARENCY, false);
+        LinearLayout card = a.vertical();
+        card.setTag(TvHomeSections.SETTINGS_GROUP_TAG);
+        card.setClipChildren(false);
+        card.setClipToPadding(false);
+        card.setPadding(a.dp(18), a.dp(16), a.dp(18), a.dp(16));
+        card.setBackground(
+                TvV17Surface.rounded(
+                        reducedTrans ? 0xee1c212b : 0x991a1f29, a.dp(18), 0x24ffffff, a.dp(1)));
+
+        LinearLayout head = a.row();
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView titleView = a.text("首页展示板块", 15.5f, MainActivity.WHITE);
+        titleView.setTypeface(null, Typeface.BOLD);
+        head.addView(titleView, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        final TextView countBadge = a.text(TvHomeSections.summaryLabel(a), 11.5f, 0xd8d8e6ff);
+        countBadge.setTypeface(null, Typeface.BOLD);
+        countBadge.setSingleLine(true);
+        countBadge.setPadding(a.dp(10), a.dp(4), a.dp(10), a.dp(4));
+        countBadge.setBackground(TvV17Surface.rounded(0x24ffffff, a.dp(999), 0x30ffffff, a.dp(1)));
+        head.addView(countBadge, new LinearLayout.LayoutParams(-2, -2));
+        card.addView(head, new LinearLayout.LayoutParams(-1, -2));
+
+        TextView subView =
+                a.text("自由控制首页各板块的显示与收起（关闭「近期热剧」并保留「未完待续」时，未完待续将自动铺满整行）", 12f, 0xa6ebebf5);
+        subView.setPadding(0, a.dp(5), 0, a.dp(14));
+        card.addView(subView, new LinearLayout.LayoutParams(-1, -2));
+
+        java.util.List<TvHomeSections.SectionSpec> specs = TvHomeSections.ALL_SPECS;
+        int cols = 2;
+        int totalRows = (specs.size() + cols - 1) / cols;
+        final int idleStrokePx = Math.max(1, a.dp(1));
+        for (int r = 0; r < totalRows; r++) {
+            LinearLayout row = a.row();
+            row.setClipChildren(false);
+            row.setClipToPadding(false);
+            LinearLayout prevCapsule = null;
+            for (int c = 0; c < cols; c++) {
+                int idx = r * cols + c;
+                if (idx >= specs.size()) {
+                    LinearLayout.LayoutParams blankLp = new LinearLayout.LayoutParams(0, 1, 1f);
+                    if (c > 0) blankLp.leftMargin = a.dp(12);
+                    row.addView(new View(a), blankLp);
+                    continue;
+                }
+                final TvHomeSections.SectionSpec spec = specs.get(idx);
+                final boolean[] enabled = {TvHomeSections.isVisible(a, spec.id)};
+
+                final LinearLayout capsule = a.row();
+                capsule.setTag(TvHomeSections.TOGGLE_TAG_PREFIX + spec.id);
+                capsule.setId(View.generateViewId());
+                capsule.setGravity(Gravity.CENTER_VERTICAL);
+                capsule.setPadding(a.dp(18), a.dp(10), a.dp(12), a.dp(10));
+                capsule.setFocusable(true);
+                capsule.setFocusableInTouchMode(true);
+                capsule.setClickable(true);
+                capsule.setContentDescription(spec.title + "，" + (enabled[0] ? "已开启" : "已关闭"));
+
+                final TextView nameTv =
+                        a.text(spec.title, 14f, enabled[0] ? MainActivity.WHITE : 0x99d0d6e4);
+                nameTv.setTypeface(null, Typeface.BOLD);
+                nameTv.setSingleLine(true);
+                nameTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                capsule.addView(nameTv, new LinearLayout.LayoutParams(0, -2, 1f));
+
+                final MobileShell.IosSwitchView capsuleSwitch =
+                        new MobileShell.IosSwitchView(a, enabled[0]);
+                LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(a.dp(44), a.dp(26));
+                swLp.leftMargin = a.dp(10);
+                capsule.addView(capsuleSwitch, swLp);
+
+                final android.graphics.drawable.GradientDrawable capBg =
+                        TvV17Surface.rounded(
+                                enabled[0] ? 0x2a80c2ff : 0x16ffffff,
+                                a.dp(999),
+                                enabled[0] ? 0x5880c2ff : 0x22ffffff,
+                                idleStrokePx);
+                capsule.setBackground(capBg);
+
+                final FocusMotion.SpringHandle capSpring =
+                        FocusMotion.bindCustomSpring(
+                                a,
+                                capsule,
+                                1.032f,
+                                p -> {
+                                    int baseFill = enabled[0] ? 0x2a80c2ff : 0x16ffffff;
+                                    int baseStroke = enabled[0] ? 0x5880c2ff : 0x22ffffff;
+                                    int baseText = enabled[0] ? MainActivity.WHITE : 0x99d0d6e4;
+                                    capBg.setColor(FocusMotion.lerpColor(baseFill, 0xfff5f5f7, p));
+                                    capBg.setStroke(
+                                            idleStrokePx,
+                                            FocusMotion.lerpColor(baseStroke, 0xffffffff, p));
+                                    nameTv.setTextColor(
+                                            FocusMotion.lerpColor(baseText, 0xff101013, p));
+                                });
+                capsule.setOnFocusChangeListener((v, f) -> capSpring.setFocused(f));
+                a.pressFeedback(capsule);
+                capsule.setOnClickListener(
+                        v -> {
+                            boolean next = !enabled[0];
+                            if (!TvHomeSections.setVisible(a, spec.id, next)) {
+                                a.toast("至少保留 1 个首页展示板块");
+                                return;
+                            }
+                            enabled[0] = next;
+                            capsuleSwitch.setChecked(next, !a.reduced);
+                            capsule.setContentDescription(
+                                    spec.title + "，" + (next ? "已开启" : "已关闭"));
+                            capSpring.refresh();
+                            countBadge.setText(TvHomeSections.summaryLabel(a));
+                        });
+
+                LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, a.dp(46), 1f);
+                if (c > 0) cLp.leftMargin = a.dp(12);
+                row.addView(capsule, cLp);
+                if (c == 0) {
+                    registerTvRightControl(capsule);
+                } else if (prevCapsule != null) {
+                    prevCapsule.setNextFocusRightId(capsule.getId());
+                    capsule.setNextFocusLeftId(prevCapsule.getId());
+                }
+                prevCapsule = capsule;
+            }
+            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(-1, -2);
+            if (r + 1 < totalRows) rowLp.bottomMargin = a.dp(10);
+            card.addView(row, rowLp);
+        }
+
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(-1, -2);
+        cardLp.bottomMargin = a.dp(18);
+        a.body.addView(card, cardLp);
     }
 
     private void addTvBackgroundStudioInline(boolean compact) {
@@ -3059,9 +3276,13 @@ final class SettingsScreen {
     }
 
     void showTvToolbarOrderDialog() {
-        new AppDialog.Builder(a).setTitle("播放工具栏排列")
-                .setItems(new String[] {"点播工具栏", "直播工具栏"},
-                        (d, which) -> showTvToolbarOrderDialogInternal(false, which == 1, null, null)).show();
+        new AppDialog.Builder(a)
+                .setTitle("播放工具栏排列")
+                .setItems(
+                        new String[] {"点播工具栏", "直播工具栏"},
+                        (d, which) ->
+                                showTvToolbarOrderDialogInternal(false, which == 1, null, null))
+                .show();
     }
 
     void showTvToolbarOrderDialogForPlayer(Runnable onApplied, Runnable onBackToMore) {
@@ -3069,7 +3290,10 @@ final class SettingsScreen {
     }
 
     private void showTvToolbarOrderDialogInternal(
-            final boolean fromPlayer, final boolean live, final Runnable onApplied, final Runnable onBackToMore) {
+            final boolean fromPlayer,
+            final boolean live,
+            final Runnable onApplied,
+            final Runnable onBackToMore) {
         final boolean modernStyle = a.prefs.getInt(Prefs.TV_PLAYER_STYLE, 0) == 0;
         final boolean reducedTrans = a.prefs.getBoolean(Prefs.REDUCED_TRANSPARENCY, false);
         final String orderKey = live ? Prefs.TV_LIVE_TOOLBAR_ORDER : Prefs.TV_PLAYER_TOOLBAR_ORDER;
@@ -3091,8 +3315,7 @@ final class SettingsScreen {
         panel.setClipChildren(false);
         panel.setClipToPadding(false);
         panel.setPadding(a.dp(24), a.dp(20), a.dp(24), a.dp(18));
-        panel.setBackground(
-                TvGlassTier.createLiquidPanel(a, a.dp(24), TvGlassTier.currentTier(a)));
+        panel.setBackground(TvGlassTier.createLiquidPanel(a, a.dp(24), TvGlassTier.currentTier(a)));
 
         LinearLayout titleRow = a.row();
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -3413,45 +3636,57 @@ final class SettingsScreen {
                         "toolbar-order-toggle-actions",
                         () -> {
                             grabbedKey[0] = null;
-                            final java.util.List<String> pool = TvPlayerToolbarOrder.editableKeys(modernStyle, live);
+                            final java.util.List<String> pool =
+                                    TvPlayerToolbarOrder.editableKeys(modernStyle, live);
                             LinearLayout choices = a.vertical();
                             for (String chosen : pool) {
-                                final Button choice = a.navButton("", "toolbar-choice-" + chosen, () -> {});
-                                Runnable update = () -> choice.setText((order.contains(chosen) ? "已显示 · " : "添加 · ")
-                                        + TvPlayerToolbarOrder.settingsLabel(chosen));
+                                final Button choice =
+                                        a.navButton("", "toolbar-choice-" + chosen, () -> {});
+                                Runnable update =
+                                        () ->
+                                                choice.setText(
+                                                        (order.contains(chosen)
+                                                                        ? "已显示 · "
+                                                                        : "添加 · ")
+                                                                + TvPlayerToolbarOrder
+                                                                        .settingsLabel(chosen));
                                 update.run();
                                 choices.addView(choice);
-                                choice.setOnClickListener(button -> {
-                                                if (order.contains(chosen)) {
-                                                    if (order.size() <= 2) {
-                                                        a.toast("主栏至少需保留 2 个按钮");
-                                                        return;
-                                                    }
-                                                    order.remove(chosen);
-                                                } else {
-                                                    if (order.size()
-                                                            >= TvPlayerToolbarOrder
-                                                                    .MAX_CUSTOM_TOOLBAR_ITEMS) {
-                                                        a.toast("主栏最多显示 12 个按钮，请先移除不常用项");
-                                                        return;
-                                                    }
-                                                    int moreIdx =
-                                                            order.indexOf(
-                                                                    TvPlayerToolbarOrder.KEY_MORE);
-                                                    if (moreIdx >= 0) order.add(moreIdx, chosen);
-                                                    else order.add(chosen);
+                                choice.setOnClickListener(
+                                        button -> {
+                                            if (order.contains(chosen)) {
+                                                if (order.size() <= 2) {
+                                                    a.toast("主栏至少需保留 2 个按钮");
+                                                    return;
                                                 }
-                                                persistOrder.run();
-                                                focusedSlot[0] =
-                                                        Math.min(
-                                                                focusedSlot[0],
-                                                                Math.max(0, order.size() - 1));
-                                    rebuildSlots.run();
-                                    update.run();
-                                });
+                                                order.remove(chosen);
+                                            } else {
+                                                if (order.size()
+                                                        >= TvPlayerToolbarOrder
+                                                                .MAX_CUSTOM_TOOLBAR_ITEMS) {
+                                                    a.toast("主栏最多显示 12 个按钮，请先移除不常用项");
+                                                    return;
+                                                }
+                                                int moreIdx =
+                                                        order.indexOf(
+                                                                TvPlayerToolbarOrder.KEY_MORE);
+                                                if (moreIdx >= 0) order.add(moreIdx, chosen);
+                                                else order.add(chosen);
+                                            }
+                                            persistOrder.run();
+                                            focusedSlot[0] =
+                                                    Math.min(
+                                                            focusedSlot[0],
+                                                            Math.max(0, order.size() - 1));
+                                            rebuildSlots.run();
+                                            update.run();
+                                        });
                             }
-                            new AppDialog.Builder(a).setTitle("添加或移除主栏按钮")
-                                    .setView(choices).setPositiveButton("完成", null).show();
+                            new AppDialog.Builder(a)
+                                    .setTitle("添加或移除主栏按钮")
+                                    .setView(choices)
+                                    .setPositiveButton("完成", null)
+                                    .show();
                         });
         final Button resetBtn =
                 a.navButton(
@@ -3463,7 +3698,9 @@ final class SettingsScreen {
                             order.addAll(TvPlayerToolbarOrder.resolveOrder("", modernStyle, live));
                             android.content.SharedPreferences.Editor edit = a.prefs.edit();
                             if (!live && !a.prefs.contains(Prefs.TV_LIVE_TOOLBAR_ORDER)) {
-                                edit.putString(Prefs.TV_LIVE_TOOLBAR_ORDER, TvPlayerToolbarOrder.saved(a.prefs, false));
+                                edit.putString(
+                                        Prefs.TV_LIVE_TOOLBAR_ORDER,
+                                        TvPlayerToolbarOrder.saved(a.prefs, false));
                             }
                             edit.putString(orderKey, "").apply();
                             changed[0] = true;
@@ -3872,6 +4109,7 @@ final class SettingsScreen {
                                     edit.remove(Prefs.TV_PLAYER_TOOLBAR_ORDER);
                                     edit.apply();
                                     TvNavConfig.reset(a);
+                                    TvHomeSections.reset(a);
                                     a.reduced = false;
                                     a.recreate();
                                 }));
@@ -3954,6 +4192,20 @@ final class SettingsScreen {
         row.addView(toggleSwitch, switchLp);
 
         row.setTag("setting-" + key);
+        if (tv && (Prefs.TV_EPISODE_CARDS.equals(key) || Prefs.TV_SEEK_PREVIEW.equals(key))) {
+            row.setAccessibilityDelegate(
+                    new View.AccessibilityDelegate() {
+                        @Override
+                        public void onInitializeAccessibilityNodeInfo(
+                                View v, android.view.accessibility.AccessibilityNodeInfo info) {
+                            super.onInitializeAccessibilityNodeInfo(v, info);
+                            info.setClassName("android.widget.Switch");
+                            info.setContentDescription(title);
+                            info.setCheckable(true);
+                            info.setChecked(a.prefs.getBoolean(key, defaultValue));
+                        }
+                    });
+        }
         row.setId(View.generateViewId());
         row.setFocusable(tv);
         row.setFocusableInTouchMode(tv);
@@ -3963,7 +4215,10 @@ final class SettingsScreen {
                         ? 0xee1c212b
                         : 0xbf1a1f29;
         final android.graphics.drawable.GradientDrawable rowBg =
-                tv ? TvV17Surface.rounded(surface, a.dp(14), android.graphics.Color.TRANSPARENT, 0) : null;
+                tv
+                        ? TvV17Surface.rounded(
+                                surface, a.dp(14), android.graphics.Color.TRANSPARENT, 0)
+                        : null;
         row.setBackground(tv ? rowBg : a.bg(0xff222226, 14));
         final FocusMotion.SpringHandle tvRowSpring =
                 tv

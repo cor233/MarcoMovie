@@ -192,7 +192,8 @@ final class AppDialog extends Dialog {
         if (spec.title != null) {
             titleView = a.text(spec.title, tv ? 22 : 19, tv ? MainActivity.WHITE : p.textPrimary);
             titleView.setTypeface(null, Typeface.BOLD);
-            panel.addView(titleView);
+            titleView.setHorizontallyScrolling(false);
+            panel.addView(titleView, new LinearLayout.LayoutParams(-1, -2));
             a.gap(panel, 12);
         }
         LinearLayout content = a.vertical();
@@ -201,10 +202,16 @@ final class AppDialog extends Dialog {
         content.setPadding(a.dp(tv ? 6 : 2), a.dp(4), a.dp(tv ? 6 : 2), a.dp(4));
         if (spec.message != null) {
             TextView message =
-                    a.text(spec.message, tv ? 15 : 14.5f, tv ? 0xffd0d0d5 : p.textSecondary);
+                    a.text(
+                            spec.message.replace('\u00A0', ' '),
+                            tv ? 15 : 14.5f,
+                            tv ? 0xffd0d0d5 : p.textSecondary);
+            message.setHorizontallyScrolling(false);
+            message.setMaxLines(Integer.MAX_VALUE);
+            message.setEllipsize(null);
             message.setLineSpacing(a.dp(4), 1);
             message.setFocusable(tv);
-            content.addView(message);
+            content.addView(message, new LinearLayout.LayoutParams(-1, -2));
             a.gap(content, 10);
         }
         if (spec.view != null) {
@@ -246,10 +253,15 @@ final class AppDialog extends Dialog {
                 if (checked || selected == null) selected = item;
             }
         int marginH = tv ? a.dp(72) : a.dp(32);
+        int dmW = a.getResources().getDisplayMetrics().widthPixels;
+        int liveWinW =
+                a.windowWidth() > 0 && dmW > 0
+                        ? Math.min(a.windowWidth(), dmW)
+                        : Math.max(a.windowWidth(), dmW);
         int width =
                 Math.min(
                         a.dp(spec.wide ? 840 : (spec.view == null ? 520 : 660)),
-                        a.windowWidth() - marginH);
+                        Math.max(a.dp(240), liveWinW - marginH));
         int innerWidth = Math.max(a.dp(200), width - padH * 2);
 
         LinearLayout footer = a.row();
@@ -305,6 +317,7 @@ final class AppDialog extends Dialog {
                 View.MeasureSpec.makeMeasureSpec(innerWidth, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
         ScrollView scroller = new TvScrollView(a);
+        scroller.setFillViewport(true);
         scroller.setVerticalScrollBarEnabled(false);
         scroller.addView(content, new ScrollView.LayoutParams(-1, -2));
         final FrameLayout clip =
@@ -356,15 +369,13 @@ final class AppDialog extends Dialog {
         w.setBackgroundDrawableResource(android.R.color.transparent);
         w.getDecorView().setTag("app-dialog");
         w.getDecorView().setMinimumWidth(0);
+        w.getDecorView().setPadding(0, 0, 0, 0);
         w.setLayout(width, -2);
         w.setGravity(Gravity.CENTER);
         w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
         WindowManager.LayoutParams attrs = w.getAttributes();
         attrs.dimAmount = tv ? .5f : (p.isDark ? .62f : .42f);
         w.setAttributes(attrs);
-        if (!tv) {
-            MobileTheme.applyWindowBlurIfSupported(w, a.isReducedTransparency(), 24);
-        }
         if (tv) {
             w.getDecorView().setSystemUiVisibility(5894);
             w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);

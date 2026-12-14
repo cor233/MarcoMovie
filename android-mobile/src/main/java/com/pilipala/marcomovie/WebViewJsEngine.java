@@ -486,7 +486,12 @@ public final class WebViewJsEngine implements SourceEngine {
 
     @Override
     public String search(String keyword, int page) throws Exception {
-        return invoke("search", keyword, false, String.valueOf(page));
+        return search(keyword, page, false);
+    }
+
+    @Override
+    public String search(String keyword, int page, boolean quick) throws Exception {
+        return invoke("search", keyword, quick, String.valueOf(page));
     }
 
     @Override

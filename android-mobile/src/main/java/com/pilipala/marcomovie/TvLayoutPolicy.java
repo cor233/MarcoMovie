@@ -10,7 +10,7 @@ final class TvLayoutPolicy {
     static final int FORM_PHONE = 2;
 
     static int percent(int value) {
-        return value == 110 || value == 120 ? value : 100;
+        return value >= 90 && value <= 120 ? value : 100;
     }
 
     static int formFactor(boolean televisionMode, boolean hasTouchscreen, int smallestWidthDp) {

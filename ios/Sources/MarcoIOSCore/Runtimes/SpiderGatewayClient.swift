@@ -96,7 +96,7 @@ public final class SpiderGatewayClient: @unchecked Sendable {
         let old = sessionStorage
         sessionStorage = Self.makeSession()
         sessionLock.unlock()
-        old.invalidateAndCancel()
+        old.marcoCancelTasksAndGracefullyInvalidate()
     }
 
     public func checkHealth(config: SpiderGatewayConfig) async -> SpiderGatewayHealth {

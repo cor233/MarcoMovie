@@ -223,7 +223,13 @@ public final class MediaDiskCache {
         Meta meta = loadMeta(entryDir);
         Meta detectedMeta = null;
         if (meta == null) {
-            detectedMeta = probeUpstream(session, entryDir);
+            try {
+                detectedMeta = probeUpstream(session, entryDir);
+            } catch (IOException e) {
+                AppLog.w("MediaDiskCache", "Upstream media probe failed", e);
+                LocalProxy.simple(out, 502, "Upstream media probe failed");
+                return false;
+            }
             meta = detectedMeta;
         }
         touchMeta(entryDir);
@@ -843,16 +849,33 @@ public final class MediaDiskCache {
     private boolean passthroughStream(
             Session session, Meta meta, String method, String rangeHeader, OutputStream out)
             throws IOException {
-        UpstreamCall up =
-                openUpstreamCall(
-                        effectiveUrl(session, meta), effectiveHeaders(session, meta), rangeHeader);
+        UpstreamCall up;
+        try {
+            up =
+                    openUpstreamCall(
+                            effectiveUrl(session, meta),
+                            effectiveHeaders(session, meta),
+                            rangeHeader);
+        } catch (IOException e) {
+            AppLog.w("MediaDiskCache", "Upstream media connect failed", e);
+            LocalProxy.simple(out, 502, "Upstream media unavailable");
+            return false;
+        }
         try {
             int code = up.response.code();
             if (code == 416 && rangeHeader != null) {
                 up.close();
-                up =
-                        openUpstreamCall(
-                                effectiveUrl(session, meta), effectiveHeaders(session, meta), null);
+                try {
+                    up =
+                            openUpstreamCall(
+                                    effectiveUrl(session, meta),
+                                    effectiveHeaders(session, meta),
+                                    null);
+                } catch (IOException e) {
+                    AppLog.w("MediaDiskCache", "Upstream media retry failed", e);
+                    LocalProxy.simple(out, 502, "Upstream media unavailable");
+                    return false;
+                }
                 code = up.response.code();
             }
             if (code >= 400) {

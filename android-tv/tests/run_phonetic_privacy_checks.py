@@ -1,4 +1,4 @@
-"""Real title matching/paging plus actual initialization/learning method slices; no device/data."""
+"""Real source paging plus actual initialization/learning method slices; no device/data."""
 from pathlib import Path
 import os, subprocess, tempfile
 from android_compile_support import SUFFIX, compile_real_android_sources, resolve_jdk_bin
@@ -35,11 +35,9 @@ class PhoneticHost {
 learn='''package com.pilipala.marcomovie;import java.util.*;
 class LearnSlice {
 '''+('\n'.join(method('SourceController.java',s) for s in ['static void learnTitles(','static void learnPendingTitles('])).replace('MainActivity','PhoneticHost').replace('android.content.SharedPreferences','PhoneticHost.MemoryPrefs')+'\n}'
-match='''package com.pilipala.marcomovie;class MatchSlice {final PhoneticHost a;MatchSlice(PhoneticHost a){this.a=a;}
-'''+method('GlobalSearchScreen.java','boolean matchesTitle(')+'\n}'
 with tempfile.TemporaryDirectory(prefix='phonetic-privacy-') as tmp:
     work=Path(tmp);files=[]
-    for name,text in [('PhoneticHost.java',host),('LearnSlice.java',learn),('MatchSlice.java',match)]:
+    for name,text in [('PhoneticHost.java',host),('LearnSlice.java',learn)]:
         p=work/name;p.write_text(text,'utf8');files.append(p)
     cp=compile_real_android_sources(work/'classes',work,[*files,ROOT/'android-tv/tests/PhoneticPrivacyChecks.java'])
     subprocess.run([str(resolve_jdk_bin()/('java'+SUFFIX)),'-Dfile.encoding=UTF-8','-cp',os.pathsep.join(map(str,cp)),

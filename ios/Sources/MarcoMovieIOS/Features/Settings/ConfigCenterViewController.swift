@@ -160,9 +160,11 @@ private final class ExpandableNetdiskCardView: UIView {
 
     private let detailStack = UIStackView()
     private let divider = UIView()
+    private let ucDualQrRow = UIStackView()
     private let actionRowPrimary = UIStackView()
     private let openAppAuthButton = UIButton(type: .system)
     private let qrAuthButton = UIButton(type: .system)
+    private let ucTvQrAuthButton = UIButton(type: .system)
     private let webAuthButton = UIButton(type: .system)
 
     private let actionRowSecondary = UIStackView()
@@ -193,6 +195,8 @@ private final class ExpandableNetdiskCardView: UIView {
     var onOpenAppAuth: (() -> Void)?
     var onWebAuth: (() -> Void)?
     var onStartQr: (() -> Void)?
+    var onStartUcTvQr: (() -> Void)?
+    var onRefreshQr: (() -> Void)?
     var onCancelQr: (() -> Void)?
     var onOpenQrApp: (() -> Void)?
     var onShareQr: ((UIView) -> Void)?
@@ -267,7 +271,7 @@ private final class ExpandableNetdiskCardView: UIView {
         subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
         subtitleLabel.font = MarcoTypography.caption
         subtitleLabel.textColor = MarcoColors.secondaryText
-        subtitleLabel.numberOfLines = 1
+        subtitleLabel.numberOfLines = (provider == .uc) ? 2 : 1
         subtitleLabel.lineBreakMode = .byTruncatingTail
 
         statusPill.translatesAutoresizingMaskIntoConstraints = false
@@ -344,8 +348,8 @@ private final class ExpandableNetdiskCardView: UIView {
             openAppAuthButton,
             title: "打开 App 授权",
             symbol: "arrow.up.forward.app",
-            fillColor: brand.colorStart,
-            foreground: .white
+            fillColor: provider == .uc ? MarcoColors.subtleFill : brand.colorStart,
+            foreground: provider == .uc ? MarcoColors.primaryText : .white
         )
         openAppAuthButton.accessibilityIdentifier = "marco.config_center.open_app.\(provider.rawValue)"
         openAppAuthButton.titleLabel?.minimumScaleFactor = 0.72
@@ -355,23 +359,38 @@ private final class ExpandableNetdiskCardView: UIView {
 
         styleActionPill(
             qrAuthButton,
-            title: "扫码登录",
+            title: provider == .uc ? "扫码① Cookie" : "扫码登录",
             symbol: "qrcode",
-            fillColor: MarcoColors.subtleFill,
-            foreground: MarcoColors.primaryText
+            fillColor: provider == .uc ? brand.colorStart : MarcoColors.subtleFill,
+            foreground: provider == .uc ? .white : MarcoColors.primaryText
         )
-        qrAuthButton.accessibilityIdentifier = "marco.config_center.qr_auth.\(provider.rawValue)"
+        qrAuthButton.accessibilityIdentifier = provider == .uc
+            ? "marco.config.uc.qr_cookie"
+            : "marco.config_center.qr_auth.\(provider.rawValue)"
         qrAuthButton.titleLabel?.minimumScaleFactor = 0.75
         qrAuthButton.contentEdgeInsets = UIEdgeInsets(top: 6, left: 6, bottom: 6, right: 6)
         qrAuthButton.addTarget(self, action: #selector(handleStartQr), for: .touchUpInside)
         qrAuthButton.isHidden = !brand.supportsNativeQr
 
         styleActionPill(
+            ucTvQrAuthButton,
+            title: "扫码② TV原画",
+            symbol: "tv",
+            fillColor: MarcoColors.accentTint,
+            foreground: .white
+        )
+        ucTvQrAuthButton.accessibilityIdentifier = "marco.config.uc.qr_tv_token"
+        ucTvQrAuthButton.titleLabel?.minimumScaleFactor = 0.75
+        ucTvQrAuthButton.contentEdgeInsets = UIEdgeInsets(top: 6, left: 6, bottom: 6, right: 6)
+        ucTvQrAuthButton.addTarget(self, action: #selector(handleStartUcTvQr), for: .touchUpInside)
+        ucTvQrAuthButton.isHidden = (provider != .uc)
+
+        styleActionPill(
             webAuthButton,
             title: "网页登录",
             symbol: "safari.fill",
-            fillColor: supportsNativeApp ? MarcoColors.subtleFill : brand.colorStart,
-            foreground: supportsNativeApp ? MarcoColors.primaryText : .white
+            fillColor: (supportsNativeApp || provider == .uc) ? MarcoColors.subtleFill : brand.colorStart,
+            foreground: (supportsNativeApp || provider == .uc) ? MarcoColors.primaryText : .white
         )
         webAuthButton.accessibilityIdentifier = "marco.config_center.web_auth.\(provider.rawValue)"
         webAuthButton.titleLabel?.minimumScaleFactor = 0.75
@@ -380,7 +399,20 @@ private final class ExpandableNetdiskCardView: UIView {
 
         actionRowPrimary.axis = .horizontal
         actionRowPrimary.spacing = 8
-        if supportsNativeApp && brand.supportsNativeQr {
+        if provider == .uc {
+            ucDualQrRow.axis = .horizontal
+            ucDualQrRow.spacing = 8
+            ucDualQrRow.distribution = .fillEqually
+            ucDualQrRow.addArrangedSubview(qrAuthButton)
+            ucDualQrRow.addArrangedSubview(ucTvQrAuthButton)
+            detailStack.addArrangedSubview(ucDualQrRow)
+
+            actionRowPrimary.distribution = .fillEqually
+            if supportsNativeApp {
+                actionRowPrimary.addArrangedSubview(openAppAuthButton)
+            }
+            actionRowPrimary.addArrangedSubview(webAuthButton)
+        } else if supportsNativeApp && brand.supportsNativeQr {
             actionRowPrimary.distribution = .fillProportionally
             actionRowPrimary.addArrangedSubview(openAppAuthButton)
             actionRowPrimary.addArrangedSubview(qrAuthButton)
@@ -474,7 +506,7 @@ private final class ExpandableNetdiskCardView: UIView {
         qrShareButton.addTarget(self, action: #selector(handleShareQr), for: .touchUpInside)
 
         styleCompactPill(qrRefreshButton, title: "刷新码", symbol: "arrow.clockwise")
-        qrRefreshButton.addTarget(self, action: #selector(handleStartQr), for: .touchUpInside)
+        qrRefreshButton.addTarget(self, action: #selector(handleRefreshQr), for: .touchUpInside)
 
         styleCompactPill(qrCancelButton, title: "关闭", symbol: "xmark")
         qrCancelButton.addTarget(self, action: #selector(handleCancelQr), for: .touchUpInside)
@@ -623,25 +655,54 @@ private final class ExpandableNetdiskCardView: UIView {
         detailStack.isHidden = !expanded
         chevronView.transform = expanded ? CGAffineTransform(rotationAngle: .pi) : .identity
 
-        if isLoggedIn && isUsable {
-            statusPill.text = "  已授权  "
-            statusPill.textColor = MarcoColors.success
-            statusPill.backgroundColor = MarcoColors.success.withAlphaComponent(0.15)
-        } else if isLoggedIn {
-            statusPill.text = "  待校验  "
-            statusPill.textColor = MarcoColors.ratingGold
-            statusPill.backgroundColor = MarcoColors.ratingGold.withAlphaComponent(0.16)
+        if provider == .uc {
+            let dual = NetdiskService.parseUcDualCredential(existingCredential)
+            if dual.isDualReady {
+                statusPill.text = "  双凭据原画  "
+                statusPill.textColor = MarcoColors.success
+                statusPill.backgroundColor = MarcoColors.success.withAlphaComponent(0.15)
+                subtitleLabel.text = "PC Cookie ✓ · TV 原画 Token ✓（免会员满速原画已就绪）"
+            } else if dual.hasPcCookie && !dual.hasTvToken {
+                statusPill.text = "  已授权  "
+                statusPill.textColor = MarcoColors.success
+                statusPill.backgroundColor = MarcoColors.success.withAlphaComponent(0.15)
+                subtitleLabel.text = "PC Cookie ✓ · 未扫②（补扫 TV Token 解锁免会员满速原画）"
+            } else if !dual.hasPcCookie && dual.hasTvToken {
+                statusPill.text = "  仅 TV 令牌  "
+                statusPill.textColor = MarcoColors.ratingGold
+                statusPill.backgroundColor = MarcoColors.ratingGold.withAlphaComponent(0.16)
+                subtitleLabel.text = "TV Token ✓ · 未扫①（补扫网页 Cookie 支持分享转存）"
+            } else {
+                statusPill.text = "  未登录  "
+                statusPill.textColor = MarcoColors.tertiaryText
+                statusPill.backgroundColor = MarcoColors.subtleFill
+                subtitleLabel.text = "支持扫码①（网页 Cookie）+ 扫码②（TV 原画 Token）免会员满速"
+            }
+            actionRowSecondary.isHidden = !(isLoggedIn || dual.hasPcCookie || dual.hasTvToken)
         } else {
-            statusPill.text = "  未登录  "
-            statusPill.textColor = MarcoColors.tertiaryText
-            statusPill.backgroundColor = MarcoColors.subtleFill
+            if isLoggedIn && isUsable {
+                statusPill.text = "  已授权  "
+                statusPill.textColor = MarcoColors.success
+                statusPill.backgroundColor = MarcoColors.success.withAlphaComponent(0.15)
+            } else if isLoggedIn {
+                statusPill.text = "  待校验  "
+                statusPill.textColor = MarcoColors.ratingGold
+                statusPill.backgroundColor = MarcoColors.ratingGold.withAlphaComponent(0.16)
+            } else {
+                statusPill.text = "  未登录  "
+                statusPill.textColor = MarcoColors.tertiaryText
+                statusPill.backgroundColor = MarcoColors.subtleFill
+            }
+            subtitleLabel.text = accountSummary
+            actionRowSecondary.isHidden = !isLoggedIn
         }
 
-        subtitleLabel.text = accountSummary
-        actionRowSecondary.isHidden = !isLoggedIn
-
         if !manualTextView.isFirstResponder {
-            if !existingCredential.isEmpty {
+            if provider == .uc {
+                let dual = NetdiskService.parseUcDualCredential(existingCredential)
+                manualTextView.text = dual.hasPcCookie ? dual.pcCookie : ""
+                manualTextView.textColor = MarcoColors.primaryText
+            } else if !existingCredential.isEmpty {
                 let extracted = NetdiskSessionValidator.extractCookieHeader(
                     driveKey: provider.rawValue,
                     credential: existingCredential
@@ -700,6 +761,20 @@ private final class ExpandableNetdiskCardView: UIView {
     @objc private func handleStartQr() {
         MarcoHaptics.selection()
         onStartQr?()
+    }
+
+    @objc private func handleStartUcTvQr() {
+        MarcoHaptics.selection()
+        onStartUcTvQr?()
+    }
+
+    @objc private func handleRefreshQr() {
+        MarcoHaptics.selection()
+        if let onRefreshQr = onRefreshQr {
+            onRefreshQr()
+        } else {
+            onStartQr?()
+        }
     }
 
     @objc private func handleCancelQr() {
@@ -797,7 +872,13 @@ public final class ConfigCenterViewController: UIViewController {
     private var lastDriveSnapshots: [NetdiskProvider: DriveCredentialSnapshot] = [:]
     private var expandedProviders: Set<NetdiskProvider> = []
     private var feedbackByProvider: [NetdiskProvider: (text: String, isError: Bool)] = [:]
+    private enum UcQrMode {
+        case pcCookie
+        case tvToken
+    }
+
     private var activeQrProvider: NetdiskProvider?
+    private var activeUcQrMode: UcQrMode = .pcCookie
     private var activeQrSession: NetdiskQrSession?
     private var activeQrImage: UIImage?
     private var qrPollTask: Task<Void, Never>?
@@ -923,6 +1004,7 @@ public final class ConfigCenterViewController: UIViewController {
 
     public override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
+        guard isViewLoaded else { return }
         if previousTraitCollection?.horizontalSizeClass != traitCollection.horizontalSizeClass {
             updateContentHorizontalMargins()
         }
@@ -1306,7 +1388,17 @@ public final class ConfigCenterViewController: UIViewController {
             }
             card.onOpenAppAuth = { [weak self] in self?.launchNativeAppAuth(for: provider) }
             card.onWebAuth = { [weak self] in self?.startWebAuth(for: provider) }
-            card.onStartQr = { [weak self] in self?.startQrLogin(for: provider, autoOpenNativeApp: false) }
+            card.onStartQr = { [weak self] in
+                self?.startQrLogin(for: provider, ucMode: .pcCookie, autoOpenNativeApp: false)
+            }
+            card.onStartUcTvQr = { [weak self] in
+                self?.startQrLogin(for: .uc, ucMode: .tvToken, autoOpenNativeApp: false)
+            }
+            card.onRefreshQr = { [weak self] in
+                guard let self = self else { return }
+                let mode: UcQrMode = (provider == .uc && self.activeQrProvider == .uc) ? self.activeUcQrMode : .pcCookie
+                self.startQrLogin(for: provider, ucMode: mode, autoOpenNativeApp: false)
+            }
             card.onCancelQr = { [weak self] in self?.cancelActiveQr() }
             card.onOpenQrApp = { [weak self] in self?.openNativeDriveAppForActiveQr() }
             card.onShareQr = { [weak self] anchor in self?.shareActiveQrImage(from: anchor) }
@@ -1341,7 +1433,13 @@ public final class ConfigCenterViewController: UIViewController {
     private func snapshotDriveCredential(for provider: NetdiskProvider) -> DriveCredentialSnapshot {
         let cred = store.storage.netdiskCredential(for: provider.rawValue)
         let loggedIn = !cred.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let usable = loggedIn && NetdiskSessionValidator.isUsable(driveKey: provider.rawValue, credential: cred)
+        let usable: Bool
+        if provider == .uc && loggedIn {
+            let dual = NetdiskService.parseUcDualCredential(cred)
+            usable = dual.hasPcCookie || dual.hasTvToken || NetdiskSessionValidator.isUsable(driveKey: provider.rawValue, credential: cred)
+        } else {
+            usable = loggedIn && NetdiskSessionValidator.isUsable(driveKey: provider.rawValue, credential: cred)
+        }
         return DriveCredentialSnapshot(credential: cred, isLoggedIn: loggedIn, isUsable: usable)
     }
 
@@ -1612,6 +1710,20 @@ public final class ConfigCenterViewController: UIViewController {
                     } catch {
                         self.feedbackByProvider[provider] = (error.localizedDescription, true)
                     }
+                } else if provider == .uc {
+                    let dual = NetdiskService.parseUcDualCredential(cred)
+                    if dual.isDualReady {
+                        self.feedbackByProvider[provider] = ("UC 双凭据原画有效（PC Cookie + TV 原画 Token 均已就绪）", false)
+                    } else if dual.hasPcCookie {
+                        self.feedbackByProvider[provider] = ("UC PC Cookie 有效（可补扫② TV 原画 Token 解锁免会员满速原画）", false)
+                    } else if dual.hasTvToken {
+                        self.feedbackByProvider[provider] = ("UC TV 原画 Token 有效（可补扫① 网页 Cookie 支持分享转存）", false)
+                    } else {
+                        let ok = NetdiskSessionValidator.isUsable(driveKey: provider.rawValue, credential: cred)
+                        self.feedbackByProvider[provider] = ok
+                            ? ("\(provider.displayName)本地凭证结构完整有效", false)
+                            : ("\(provider.displayName)凭证无效或已失效，请重新登录", true)
+                    }
                 } else {
                     let ok = NetdiskSessionValidator.isUsable(driveKey: provider.rawValue, credential: cred)
                     self.feedbackByProvider[provider] = ok
@@ -1648,13 +1760,13 @@ public final class ConfigCenterViewController: UIViewController {
         let brand = NetdiskBrandStyle.style(for: provider)
         if brand.supportsNativeQr {
             expandedProviders.insert(provider)
-            if activeQrProvider == provider, activeQrSession != nil {
+            if activeQrProvider == provider, activeQrSession != nil, !(provider == .uc && activeUcQrMode == .tvToken) {
                 refreshCard(for: provider)
                 openNativeDriveAppForActiveQr()
                 pollActiveQrSessionNow()
                 return
             }
-            startQrLogin(for: provider, autoOpenNativeApp: true)
+            startQrLogin(for: provider, ucMode: .pcCookie, autoOpenNativeApp: true)
             return
         }
 
@@ -1671,21 +1783,54 @@ public final class ConfigCenterViewController: UIViewController {
         refreshCard(for: provider)
     }
 
-    private func startQrLogin(for provider: NetdiskProvider, autoOpenNativeApp: Bool = false) {
+    private static func resolveQrImage(for qrUrl: String, size: CGSize) -> UIImage? {
+        let trimmed = qrUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("data:image/"),
+           let commaRange = trimmed.range(of: ",")
+        {
+            let b64Payload = String(trimmed[commaRange.upperBound...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let pngData = Data(base64Encoded: b64Payload, options: .ignoreUnknownCharacters),
+               let decodedImage = UIImage(data: pngData)
+            {
+                return decodedImage
+            }
+        }
+        return MarcoQrCodeGenerator.image(for: trimmed, size: size)
+    }
+
+    private func startQrLogin(
+        for provider: NetdiskProvider,
+        ucMode: UcQrMode = .pcCookie,
+        autoOpenNativeApp: Bool = false
+    ) {
         cancelActiveQr()
         expandedProviders.insert(provider)
+        let resolvedUcMode: UcQrMode = (provider == .uc) ? ucMode : .pcCookie
         activeQrProvider = provider
+        activeUcQrMode = resolvedUcMode
         activeQrSession = nil
         activeQrImage = nil
+
+        let loadingText: String = {
+            if provider == .uc && resolvedUcMode == .tvToken {
+                return "正在连接 UC TV 开放平台生成原画授权二维码…"
+            }
+            if autoOpenNativeApp {
+                return "正在创建 \(provider.displayName) 授权会话并唤起客户端…"
+            }
+            if provider == .uc {
+                return "正在连接 UC 网盘生成扫码①（网页 Cookie）二维码…"
+            }
+            return "正在连接 \(provider.displayName) 生成登录二维码…"
+        }()
 
         let card = driveCards[provider]
         card?.updateQrState(
             active: true,
             loading: true,
             qrImage: nil,
-            statusText: autoOpenNativeApp
-                ? "正在创建 \(provider.displayName) 授权会话并唤起客户端…"
-                : "正在连接 \(provider.displayName) 生成登录二维码…",
+            statusText: loadingText,
             canOpenApp: false
         )
         refreshCard(for: provider)
@@ -1693,16 +1838,36 @@ public final class ConfigCenterViewController: UIViewController {
         qrPollTask = Task { [weak self] in
             guard let self = self else { return }
             do {
-                let session = try await self.store.netdiskService.startQrSession(driveKey: provider.rawValue)
+                let session: NetdiskQrSession
+                if provider == .uc && resolvedUcMode == .tvToken {
+                    let existingDual = NetdiskService.parseUcDualCredential(
+                        self.store.storage.netdiskCredential(for: "uc")
+                    )
+                    session = try await self.store.netdiskService.startUcTvQrSession(
+                        existingDeviceId: existingDual.tvDeviceId.isEmpty ? nil : existingDual.tvDeviceId
+                    )
+                } else {
+                    session = try await self.store.netdiskService.startQrSession(driveKey: provider.rawValue)
+                }
                 guard !Task.isCancelled, self.activeQrProvider == provider else { return }
-                let img = MarcoQrCodeGenerator.image(for: session.qrUrl, size: CGSize(width: 240, height: 240))
+                let img = Self.resolveQrImage(for: session.qrUrl, size: CGSize(width: 240, height: 240))
+                let isDataImageQr = session.qrUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                    .hasPrefix("data:image/")
                 let isPad = self.traitCollection.userInterfaceIdiom == .pad
-                let deepLinks = NetdiskService.buildNativeAppDeepLinks(
-                    driveKey: provider.rawValue,
-                    qrContent: session.qrUrl,
-                    isTablet: isPad
-                )
-                let hint = NetdiskDriveInfo.info(for: provider.rawValue)?.appHint ?? "请使用对应网盘 App 扫码确认登录"
+                let deepLinks: [String] = isDataImageQr
+                    ? []
+                    : NetdiskService.buildNativeAppDeepLinks(
+                        driveKey: provider.rawValue,
+                        qrContent: session.qrUrl,
+                        isTablet: isPad
+                    )
+                let hint: String = {
+                    if provider == .uc && resolvedUcMode == .tvToken {
+                        return "请使用手机 UC 网盘 App 扫描此 TV 原画二维码，授权后自动解锁免会员满速原画"
+                    }
+                    return NetdiskDriveInfo.info(for: provider.rawValue)?.appHint ?? "请使用对应网盘 App 扫码确认登录"
+                }()
 
                 self.activeQrSession = session
                 self.activeQrImage = img
@@ -1710,18 +1875,29 @@ public final class ConfigCenterViewController: UIViewController {
                     active: true,
                     loading: false,
                     qrImage: img,
-                    statusText: autoOpenNativeApp ? "正在唤起 \(provider.displayName) App，授权确认后返回 Marco Movie 即自动完成" : hint,
+                    statusText: (autoOpenNativeApp && !deepLinks.isEmpty)
+                        ? "正在唤起 \(provider.displayName) App，授权确认后返回 Marco Movie 即自动完成"
+                        : hint,
                     canOpenApp: !deepLinks.isEmpty
                 )
 
-                if autoOpenNativeApp {
+                if autoOpenNativeApp && !deepLinks.isEmpty {
                     self.openNativeDriveAppForActiveQr()
                 }
 
                 for _ in 0..<75 {
                     try? await Task.sleep(nanoseconds: 2_500_000_000)
                     guard !Task.isCancelled, self.activeQrProvider == provider, self.activeQrSession?.token == session.token else { return }
-                    let poll = await self.store.netdiskService.pollQrSession(session)
+                    let poll: NetdiskPollResult
+                    if provider == .uc && resolvedUcMode == .tvToken {
+                        do {
+                            poll = try await self.store.netdiskService.pollUcTvQrSession(session)
+                        } catch {
+                            poll = NetdiskPollResult(state: .error, message: "TV 扫码状态检查失败：\(error.localizedDescription)")
+                        }
+                    } else {
+                        poll = await self.store.netdiskService.pollQrSession(session)
+                    }
                     guard !Task.isCancelled, self.activeQrProvider == provider, self.activeQrSession?.token == session.token else { return }
 
                     let shouldStop = self.applyQrPollResult(poll, for: provider, session: session, canOpenApp: !deepLinks.isEmpty)
@@ -1752,18 +1928,33 @@ public final class ConfigCenterViewController: UIViewController {
             return
         }
         isImmediateQrPollInFlight = true
+        let modeForPoll = activeUcQrMode
+        let isDataImageQr = session.qrUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .hasPrefix("data:image/")
         let isPad = traitCollection.userInterfaceIdiom == .pad
-        let canOpenApp = !NetdiskService.buildNativeAppDeepLinks(
-            driveKey: provider.rawValue,
-            qrContent: session.qrUrl,
-            isTablet: isPad
-        ).isEmpty
+        let canOpenApp = isDataImageQr
+            ? false
+            : !NetdiskService.buildNativeAppDeepLinks(
+                driveKey: provider.rawValue,
+                qrContent: session.qrUrl,
+                isTablet: isPad
+            ).isEmpty
 
         immediateQrPollTask?.cancel()
         immediateQrPollTask = Task { @MainActor [weak self] in
             guard let self = self else { return }
             defer { self.isImmediateQrPollInFlight = false }
-            let poll = await self.store.netdiskService.pollQrSession(session)
+            let poll: NetdiskPollResult
+            if provider == .uc && modeForPoll == .tvToken {
+                do {
+                    poll = try await self.store.netdiskService.pollUcTvQrSession(session)
+                } catch {
+                    poll = NetdiskPollResult(state: .error, message: "TV 扫码状态检查失败：\(error.localizedDescription)")
+                }
+            } else {
+                poll = await self.store.netdiskService.pollQrSession(session)
+            }
             guard !Task.isCancelled,
                   self.activeQrProvider == provider,
                   self.activeQrSession?.token == session.token
@@ -1794,14 +1985,50 @@ public final class ConfigCenterViewController: UIViewController {
         )
 
         if poll.state == .confirmed && !poll.credential.isEmpty {
-            let normalized = NetdiskSessionValidator.normalizeCredential(
-                driveKey: provider.rawValue,
-                rawCredential: poll.credential
-            )
             do {
-                try store.storage.setNetdiskCredential(normalized, for: provider.rawValue)
+                let credentialToStore: String
+                let feedbackText: String
+                if provider == .uc {
+                    let existingRaw = store.storage.netdiskCredential(for: "uc")
+                    if activeUcQrMode == .tvToken {
+                        let parsed = NetdiskService.parseUcDualCredential(poll.credential)
+                        credentialToStore = NetdiskService.mergeUcDualCredential(
+                            existing: existingRaw,
+                            tvAccessToken: parsed.tvAccessToken.isEmpty ? nil : parsed.tvAccessToken,
+                            tvRefreshToken: parsed.tvRefreshToken.isEmpty ? nil : parsed.tvRefreshToken,
+                            tvDeviceId: parsed.tvDeviceId.isEmpty ? nil : parsed.tvDeviceId,
+                            tvExpiresAtMs: parsed.tvExpiresAtMs > 0 ? parsed.tvExpiresAtMs : nil,
+                            tvRawTokenJson: parsed.tvRawTokenJson.isEmpty ? nil : parsed.tvRawTokenJson
+                        )
+                        let afterDual = NetdiskService.parseUcDualCredential(credentialToStore)
+                        feedbackText = afterDual.isDualReady
+                            ? "UC TV 原画 Token 已保存，双凭据原画已就绪（免会员满速原画）"
+                            : "UC TV 原画 Token 已保存，可继续扫码①网页 Cookie 支持分享转存"
+                    } else {
+                        let normalized = NetdiskSessionValidator.normalizeCredential(
+                            driveKey: provider.rawValue,
+                            rawCredential: poll.credential
+                        )
+                        credentialToStore = NetdiskService.mergeUcDualCredential(
+                            existing: existingRaw,
+                            pcCookie: normalized
+                        )
+                        let afterDual = NetdiskService.parseUcDualCredential(credentialToStore)
+                        feedbackText = afterDual.isDualReady
+                            ? "UC 网页 Cookie 已更新，双凭据原画已就绪（免会员满速原画）"
+                            : "UC 网页 Cookie 授权成功，可继续点击「扫码② TV原画」解锁免会员满速原画"
+                    }
+                } else {
+                    credentialToStore = NetdiskSessionValidator.normalizeCredential(
+                        driveKey: provider.rawValue,
+                        rawCredential: poll.credential
+                    )
+                    feedbackText = "\(provider.displayName)授权成功，凭证已安全存入钥匙串并同步至全部订阅源"
+                }
+
+                try store.storage.setNetdiskCredential(credentialToStore, for: provider.rawValue)
                 MarcoHaptics.success()
-                feedbackByProvider[provider] = ("\(provider.displayName)授权成功，凭证已安全存入钥匙串并同步至全部订阅源", false)
+                feedbackByProvider[provider] = (feedbackText, false)
                 cancelActiveQr()
                 syncAllCredentialsAfterMutation(receiptPrefix: "\(provider.displayName)授权成功")
                 if autoOpenBrowserOnLogin, !didAutoOpenBrowserAfterLogin, initialDriveFilter == provider {
@@ -1832,6 +2059,7 @@ public final class ConfigCenterViewController: UIViewController {
             driveCards[prev]?.updateQrState(active: false, loading: false, qrImage: nil, statusText: "", canOpenApp: false)
         }
         activeQrProvider = nil
+        activeUcQrMode = .pcCookie
         activeQrSession = nil
         activeQrImage = nil
     }
@@ -1883,16 +2111,46 @@ public final class ConfigCenterViewController: UIViewController {
             defer { self.driveCards[provider]?.setSavingManual(false) }
 
             do {
-                var normalized = NetdiskSessionValidator.normalizeCredential(
-                    driveKey: provider.rawValue,
-                    rawCredential: trimmed
-                )
-                if provider == .quark {
-                    normalized = try await self.store.netdiskService.validateQuarkSessionCookie(normalized)
-                } else if !NetdiskSessionValidator.isUsable(driveKey: provider.rawValue, credential: normalized) {
-                    throw MarcoError.invalidFormat("凭据格式不符合 \(provider.displayName) 要求，请检查后重试")
+                let credentialToStore: String
+                if provider == .uc {
+                    let existingRaw = self.store.storage.netdiskCredential(for: "uc")
+                    let incomingDual = NetdiskService.parseUcDualCredential(trimmed)
+                    if incomingDual.hasTvToken {
+                        credentialToStore = NetdiskService.mergeUcDualCredential(
+                            existing: existingRaw,
+                            pcCookie: incomingDual.hasPcCookie ? incomingDual.pcCookie : nil,
+                            tvAccessToken: incomingDual.tvAccessToken.isEmpty ? nil : incomingDual.tvAccessToken,
+                            tvRefreshToken: incomingDual.tvRefreshToken.isEmpty ? nil : incomingDual.tvRefreshToken,
+                            tvDeviceId: incomingDual.tvDeviceId.isEmpty ? nil : incomingDual.tvDeviceId,
+                            tvExpiresAtMs: incomingDual.tvExpiresAtMs > 0 ? incomingDual.tvExpiresAtMs : nil,
+                            tvRawTokenJson: incomingDual.tvRawTokenJson.isEmpty ? nil : incomingDual.tvRawTokenJson
+                        )
+                    } else {
+                        let normalized = NetdiskSessionValidator.normalizeCredential(
+                            driveKey: provider.rawValue,
+                            rawCredential: trimmed
+                        )
+                        guard NetdiskSessionValidator.isUsable(driveKey: provider.rawValue, credential: normalized) else {
+                            throw MarcoError.invalidFormat("凭据格式不符合 \(provider.displayName) 要求，请检查后重试")
+                        }
+                        credentialToStore = NetdiskService.mergeUcDualCredential(
+                            existing: existingRaw,
+                            pcCookie: normalized
+                        )
+                    }
+                } else {
+                    var normalized = NetdiskSessionValidator.normalizeCredential(
+                        driveKey: provider.rawValue,
+                        rawCredential: trimmed
+                    )
+                    if provider == .quark {
+                        normalized = try await self.store.netdiskService.validateQuarkSessionCookie(normalized)
+                    } else if !NetdiskSessionValidator.isUsable(driveKey: provider.rawValue, credential: normalized) {
+                        throw MarcoError.invalidFormat("凭据格式不符合 \(provider.displayName) 要求，请检查后重试")
+                    }
+                    credentialToStore = normalized
                 }
-                try self.store.storage.setNetdiskCredential(normalized, for: provider.rawValue)
+                try self.store.storage.setNetdiskCredential(credentialToStore, for: provider.rawValue)
                 MarcoHaptics.success()
                 self.feedbackByProvider[provider] = ("验证通过并已加密保存，已同步至全部订阅源", false)
                 self.syncAllCredentialsAfterMutation()

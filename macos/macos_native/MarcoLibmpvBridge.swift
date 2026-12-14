@@ -398,6 +398,30 @@ final class MarcoLibmpvLibrary: @unchecked Sendable {
 
 // MARK: - Hardware-Accelerated OpenGL 3.2 Core CAOpenGLLayer + CVDisplayLink VSync
 
+private final class MarcoMpvDisplayLinkBox {
+  private let lock = NSLock()
+  private weak var owner: MarcoMpvOpenGLLayer?
+  private var invalidated = false
+
+  init(owner: MarcoMpvOpenGLLayer) {
+    self.owner = owner
+  }
+
+  func invalidate() {
+    lock.lock()
+    invalidated = true
+    owner = nil
+    lock.unlock()
+  }
+
+  func tick() {
+    lock.lock()
+    let target = invalidated ? nil : owner
+    lock.unlock()
+    target?.handleDisplayLinkTick()
+  }
+}
+
 final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
   private static let displayChangedNotification = Notification.Name("MarcoMovieDisplayChanged")
   private static let maxIdleTicksBeforeStop = 360
@@ -422,7 +446,8 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
   /// `pendingSwapForRenderedFrame`, and GL/mpv teardown.
   /// Lock ordering: NEVER acquire `vsyncLock` while holding `renderLock`, NEVER acquire
   /// `CGLLockContext` while holding `renderLock` (lock hierarchy is always CGLContext -> renderLock),
-  /// and NEVER call `CVDisplayLinkStop` while holding either lock or on the CVDisplayLink callback thread.
+  /// and NEVER call `CVDisplayLinkStop` or `CVDisplayLinkSetCurrentCGDisplay` on the Main Thread,
+  /// while holding either lock, or on the CVDisplayLink callback thread.
   private let renderLock = NSLock()
   private var mpvHandle: OpaquePointer?
   private var library: MarcoLibmpvLibrary?
@@ -430,9 +455,20 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
   private var activeCGLContext: CGLContextObj?
   private var pendingSwapForRenderedFrame: Bool = false
 
+  /// Dedicated off-main-thread serial queue for all `CVDisplayLinkStart` / `CVDisplayLinkStop` /
+  /// `CVDisplayLinkSetCurrentCGDisplay` calls so CoreVideo can never deadlock the Main RunLoop
+  /// during macOS native fullscreen or Space transitions (#203).
+  private let displayLinkQueue = DispatchQueue(
+    label: "com.pilipala.marcomovie.mpv.displaylink",
+    qos: .userInteractive
+  )
+
   /// Guards CVDisplayLink state, renderability, and wake/idle bookkeeping.
   private let vsyncLock = NSLock()
   private var displayLink: CVDisplayLink?
+  private var displayLinkBox: MarcoMpvDisplayLinkBox?
+  private var displayLinkGeneration: UInt64 = 0
+  private var currentDisplayID: CGDirectDisplayID = 0
   private var displayObserver: NSObjectProtocol?
   private var vsyncPaced: Bool = false
   private var hasPendingUpdate: Bool = false
@@ -441,6 +477,7 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
   private var drawGeneration: UInt64 = 0
   private var isLayerRenderable: Bool = false
   private var idleTickCount: Int = 0
+  private var startDisplayLinkScheduled: Bool = false
   private var stopDisplayLinkScheduled: Bool = false
   private var isDetached: Bool = true
 
@@ -479,6 +516,29 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
     contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
   }
 
+  /// Stops and unbinds a retired `CVDisplayLink` strictly on `displayLinkQueue` while keeping its
+  /// callback box alive until `CVDisplayLinkStop` + callback clearing complete. Never captures `self`,
+  /// so it is safe to call from `deinit` and never blocks the Main Thread.
+  private func retireDisplayLinkOffMainThread(
+    _ link: CVDisplayLink?,
+    box: MarcoMpvDisplayLinkBox?
+  ) {
+    box?.invalidate()
+    guard let link = link else { return }
+    displayLinkQueue.async {
+      if CVDisplayLinkIsRunning(link) {
+        CVDisplayLinkStop(link)
+      }
+      _ = CVDisplayLinkSetOutputCallback(link, nil, nil)
+      if CVDisplayLinkIsRunning(link) {
+        CVDisplayLinkStop(link)
+      }
+      if let box = box {
+        withExtendedLifetime(box) {}
+      }
+    }
+  }
+
   // MARK: - Attach / Detach Lifecycle
 
   func attach(mpvHandle: OpaquePointer, library: MarcoLibmpvLibrary) {
@@ -496,6 +556,7 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
     self.frameRequestInFlight = false
     self.frameRequestTimestamp = 0
     self.idleTickCount = 0
+    self.startDisplayLinkScheduled = false
     self.stopDisplayLinkScheduled = false
     vsyncLock.unlock()
 
@@ -558,10 +619,11 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
     }
   }
 
-  /// Thread-safe teardown that unregisters the mpv update callback BEFORE stopping `CVDisplayLink`
-  /// (eliminating the `scheduleVsyncWake()` preemption race), clears the `CVDisplayLink` output callback,
-  /// captures and clears GL/mpv state outside `CGLLockContext` (preventing AB-BA lock inversion),
-  /// and frees `mpv_render_context` strictly BEFORE `mpv_terminate_destroy` runs.
+  /// Thread-safe teardown that unregisters the mpv update callback BEFORE retiring `CVDisplayLink`
+  /// asynchronously on `displayLinkQueue` (eliminating both the `scheduleVsyncWake()` preemption race
+  /// and main-thread `CVDisplayLinkStop` deadlocks), clears the callback box immediately, captures
+  /// and clears GL/mpv state outside `CGLLockContext` (preventing AB-BA lock inversion), and frees
+  /// `mpv_render_context` strictly BEFORE `mpv_terminate_destroy` runs.
   func detach() {
     vsyncLock.lock()
     let wasAlreadyDetached = isDetached
@@ -571,10 +633,15 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
     frameRequestTimestamp = 0
     isLayerRenderable = false
     idleTickCount = 0
+    startDisplayLinkScheduled = false
     stopDisplayLinkScheduled = false
     vsyncPaced = false
+    currentDisplayID = 0
+    displayLinkGeneration &+= 1
     let link = displayLink
     displayLink = nil
+    let box = displayLinkBox
+    displayLinkBox = nil
     let observer = displayObserver
     displayObserver = nil
     vsyncLock.unlock()
@@ -605,15 +672,7 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
       lib.mpv_render_context_set_update_callback(rc, nil, nil)
     }
 
-    if let link = link {
-      if CVDisplayLinkIsRunning(link) {
-        CVDisplayLinkStop(link)
-      }
-      _ = CVDisplayLinkSetOutputCallback(link, nil, nil)
-      if CVDisplayLinkIsRunning(link) {
-        CVDisplayLinkStop(link)
-      }
-    }
+    retireDisplayLinkOffMainThread(link, box: box)
 
     if let rc = rc, let lib = lib {
       if let ctx = ctx {
@@ -630,15 +689,37 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
   }
 
   func updateDisplay(_ displayID: CGDirectDisplayID) {
+    guard displayID != 0 else { return }
     vsyncLock.lock()
     let link = displayLink
     let detached = isDetached
+    let lastDisplayID = currentDisplayID
+    let gen = displayLinkGeneration
+    if detached || link == nil || lastDisplayID == displayID {
+      vsyncLock.unlock()
+      return
+    }
+    currentDisplayID = displayID
     vsyncLock.unlock()
-    guard !detached, let link = link else { return }
-    let status = CVDisplayLinkSetCurrentCGDisplay(link, displayID)
-    if status != kCVReturnSuccess {
-      DispatchQueue.main.async { [weak self] in
-        self?.recoverDisplayLinkAndRedraw(preferredDisplayID: displayID)
+
+    guard let link = link else { return }
+    displayLinkQueue.async { [weak self] in
+      guard let self = self else { return }
+      self.vsyncLock.lock()
+      let stillActive = (!self.isDetached && self.displayLinkGeneration == gen)
+      let desiredDisplayID = self.currentDisplayID
+      self.vsyncLock.unlock()
+      guard stillActive, desiredDisplayID == displayID else { return }
+      // Avoid calling CVDisplayLinkSetCurrentCGDisplay (which internally invokes CVDisplayLink::stop)
+      // when CoreVideo is already targeting this physical screen (e.g. fullscreen Space switch).
+      if CVDisplayLinkGetCurrentCGDisplay(link) == displayID {
+        return
+      }
+      let status = CVDisplayLinkSetCurrentCGDisplay(link, displayID)
+      if status != kCVReturnSuccess {
+        DispatchQueue.main.async { [weak self] in
+          self?.recoverDisplayLinkAndRedraw(preferredDisplayID: displayID)
+        }
       }
     }
   }
@@ -976,14 +1057,21 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
 
     var link: CVDisplayLink?
     var status: CVReturn = kCVReturnError
-    if let explicitID = preferredDisplayID {
+    var resolvedDisplayID: CGDirectDisplayID = 0
+    if let explicitID = preferredDisplayID, explicitID != 0 {
       status = CVDisplayLinkCreateWithCGDisplay(explicitID, &link)
+      if status == kCVReturnSuccess, link != nil {
+        resolvedDisplayID = explicitID
+      }
     }
     if (status != kCVReturnSuccess || link == nil),
        let screen = NSScreen.main ?? NSScreen.screens.first,
        let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
       let displayID = CGDirectDisplayID(num.uint32Value)
       status = CVDisplayLinkCreateWithCGDisplay(displayID, &link)
+      if status == kCVReturnSuccess, link != nil {
+        resolvedDisplayID = displayID
+      }
     }
     if status != kCVReturnSuccess || link == nil {
       status = CVDisplayLinkCreateWithActiveCGDisplays(&link)
@@ -991,25 +1079,30 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
     guard status == kCVReturnSuccess, let created = link else {
       return false
     }
+    if resolvedDisplayID == 0 {
+      resolvedDisplayID = CVDisplayLinkGetCurrentCGDisplay(created)
+    }
 
+    let box = MarcoMpvDisplayLinkBox(owner: self)
     let cbStatus = CVDisplayLinkSetOutputCallback(
       created,
       { (_, _, _, _, _, userInfo) -> CVReturn in
         guard let userInfo = userInfo else { return kCVReturnSuccess }
-        let layer = Unmanaged<MarcoMpvOpenGLLayer>.fromOpaque(userInfo).takeUnretainedValue()
-        layer.handleDisplayLinkTick()
+        let target = Unmanaged<MarcoMpvDisplayLinkBox>.fromOpaque(userInfo).takeUnretainedValue()
+        target.tick()
         return kCVReturnSuccess
       },
-      Unmanaged.passUnretained(self).toOpaque()
+      Unmanaged.passUnretained(box).toOpaque()
     )
     guard cbStatus == kCVReturnSuccess else {
+      box.invalidate()
       return false
     }
 
     let observer = NotificationCenter.default.addObserver(
       forName: Self.displayChangedNotification,
       object: nil,
-      queue: .main
+      queue: nil
     ) { [weak self] note in
       guard let self = self,
             let num = note.userInfo?["displayID"] as? NSNumber else {
@@ -1021,11 +1114,14 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
     vsyncLock.lock()
     if isDetached {
       vsyncLock.unlock()
-      _ = CVDisplayLinkSetOutputCallback(created, nil, nil)
       NotificationCenter.default.removeObserver(observer)
+      retireDisplayLinkOffMainThread(created, box: box)
       return false
     }
     self.displayLink = created
+    self.displayLinkBox = box
+    self.displayLinkGeneration &+= 1
+    self.currentDisplayID = resolvedDisplayID
     self.displayObserver = observer
     self.vsyncPaced = true
     vsyncLock.unlock()
@@ -1034,7 +1130,8 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
   }
 
   /// Recreates a stale/broken `CVDisplayLink` (e.g. after clamshell/sleep/monitor hotplug)
-  /// on the main thread and immediately renders any pending frame so video never freezes.
+  /// without ever calling `CVDisplayLinkStop` on the main thread, and immediately renders
+  /// any pending frame so video never freezes.
   private func recoverDisplayLinkAndRedraw(preferredDisplayID: CGDirectDisplayID? = nil) {
     vsyncLock.lock()
     if isDetached {
@@ -1042,9 +1139,15 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
       return
     }
     let oldLink = displayLink
+    let oldBox = displayLinkBox
     let oldObserver = displayObserver
     displayLink = nil
+    displayLinkBox = nil
     displayObserver = nil
+    currentDisplayID = 0
+    displayLinkGeneration &+= 1
+    startDisplayLinkScheduled = false
+    stopDisplayLinkScheduled = false
     frameRequestInFlight = false
     frameRequestTimestamp = 0
     vsyncLock.unlock()
@@ -1052,22 +1155,12 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
     if let oldObserver = oldObserver {
       NotificationCenter.default.removeObserver(oldObserver)
     }
-    if let oldLink = oldLink {
-      if CVDisplayLinkIsRunning(oldLink) {
-        CVDisplayLinkStop(oldLink)
-      }
-      _ = CVDisplayLinkSetOutputCallback(oldLink, nil, nil)
-    }
+    retireDisplayLinkOffMainThread(oldLink, box: oldBox)
 
     let paced = setupDisplayLinkIfNeeded(preferredDisplayID: preferredDisplayID)
     Self.setLatestVsyncPacedState(paced)
     if paced {
-      vsyncLock.lock()
-      let nextLink = displayLink
-      vsyncLock.unlock()
-      if let nextLink = nextLink, !CVDisplayLinkIsRunning(nextLink) {
-        _ = CVDisplayLinkStart(nextLink)
-      }
+      scheduleVsyncWake()
     }
     requestRedrawOnMainThread()
   }
@@ -1083,14 +1176,29 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
     stopDisplayLinkScheduled = false
     let link = displayLink
     let paced = vsyncPaced
+    let gen = displayLinkGeneration
+    let needsStart = (link != nil && paced && !startDisplayLinkScheduled && !CVDisplayLinkIsRunning(link!))
+    if needsStart {
+      startDisplayLinkScheduled = true
+    }
     vsyncLock.unlock()
 
     if let link = link, paced {
-      if !CVDisplayLinkIsRunning(link) {
-        let startStatus = CVDisplayLinkStart(link)
-        if startStatus != kCVReturnSuccess {
-          DispatchQueue.main.async { [weak self] in
-            self?.recoverDisplayLinkAndRedraw()
+      if needsStart {
+        displayLinkQueue.async { [weak self] in
+          guard let self = self else { return }
+          self.vsyncLock.lock()
+          self.startDisplayLinkScheduled = false
+          let stillActive = (!self.isDetached && self.displayLinkGeneration == gen)
+          self.vsyncLock.unlock()
+          guard stillActive else { return }
+          if !CVDisplayLinkIsRunning(link) {
+            let startStatus = CVDisplayLinkStart(link)
+            if startStatus != kCVReturnSuccess {
+              DispatchQueue.main.async { [weak self] in
+                self?.recoverDisplayLinkAndRedraw()
+              }
+            }
           }
         }
       }
@@ -1101,7 +1209,7 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
     }
   }
 
-  private func handleDisplayLinkTick() {
+  fileprivate func handleDisplayLinkTick() {
     let now = CACurrentMediaTime()
     vsyncLock.lock()
     if isDetached {
@@ -1111,7 +1219,7 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
       }
       vsyncLock.unlock()
       if shouldDispatchStop {
-        DispatchQueue.main.async { [weak self] in
+        displayLinkQueue.async { [weak self] in
           self?.stopDisplayLinkIfIdleOrDetached()
         }
       }
@@ -1127,7 +1235,7 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
       }
       vsyncLock.unlock()
       if shouldDispatchStop {
-        DispatchQueue.main.async { [weak self] in
+        displayLinkQueue.async { [weak self] in
           self?.stopDisplayLinkIfIdleOrDetached()
         }
       }
@@ -1149,7 +1257,7 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
       }
       vsyncLock.unlock()
       if shouldDispatchStop {
-        DispatchQueue.main.async { [weak self] in
+        displayLinkQueue.async { [weak self] in
           self?.stopDisplayLinkIfIdleOrDetached()
         }
       }
@@ -1199,7 +1307,7 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
         }
         vsyncLock.unlock()
         if shouldDispatchStop {
-          DispatchQueue.main.async { [weak self] in
+          displayLinkQueue.async { [weak self] in
             self?.stopDisplayLinkIfIdleOrDetached()
           }
         }
@@ -1228,23 +1336,31 @@ final class MarcoMpvOpenGLLayer: CAOpenGLLayer {
       }
       vsyncLock.unlock()
       if shouldDispatchStop {
-        DispatchQueue.main.async { [weak self] in
+        displayLinkQueue.async { [weak self] in
           self?.stopDisplayLinkIfIdleOrDetached()
         }
       }
     }
   }
 
+  /// Invoked exclusively on `displayLinkQueue` so `CVDisplayLinkStop` never blocks the Main Thread.
   private func stopDisplayLinkIfIdleOrDetached() {
     vsyncLock.lock()
     stopDisplayLinkScheduled = false
     let link = displayLink
+    let gen = displayLinkGeneration
     let shouldStop = isDetached
       || (!hasPendingUpdate && !frameRequestInFlight && idleTickCount >= Self.maxIdleTicksBeforeStop)
     vsyncLock.unlock()
 
     if shouldStop, let link = link, CVDisplayLinkIsRunning(link) {
       CVDisplayLinkStop(link)
+      vsyncLock.lock()
+      let restartNeeded = (!isDetached && displayLinkGeneration == gen && hasPendingUpdate)
+      vsyncLock.unlock()
+      if restartNeeded && !CVDisplayLinkIsRunning(link) {
+        _ = CVDisplayLinkStart(link)
+      }
     }
   }
 

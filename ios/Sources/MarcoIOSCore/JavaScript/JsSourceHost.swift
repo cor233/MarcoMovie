@@ -283,6 +283,18 @@ public final class JsSourceHost: @unchecked Sendable {
         bridge.signalImmediateAbort()
     }
 
+    /// Cancels only in-flight JS operations and rotates underlying `URLSession` pools on VPN switch
+    /// without destroying or poisoning the live QuickJS VM.
+    public func cancelInFlightOperationsAndRotateSessions() {
+        bridge.cancelInFlightOperationsAndRotateSessions()
+    }
+
+    public var isClosedForTesting: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return closed
+    }
+
     public func close() {
         stateLock.lock()
         let alreadyClosed = closed

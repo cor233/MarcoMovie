@@ -1465,7 +1465,7 @@ final class V3CompatAndMediaTests: XCTestCase {
         XCTAssertFalse(opaqueResult.isValid)
         XCTAssertEqual(opaqueResult.reason, "opaque-corner-pixel")
 
-        // 3. Narrow square PNG (trimmed 240x240, aspect 1.0 < 1.5) -> invalid
+        // 3. Narrow square PNG (trimmed 240x240, aspect 1.0 < 1.05) -> invalid
         let squarePng = try makeSyntheticRgbaPng(
             width: 400,
             height: 400,
@@ -1485,11 +1485,11 @@ final class V3CompatAndMediaTests: XCTestCase {
         XCTAssertFalse(tinyResult.isValid)
         XCTAssertEqual(tinyResult.reason, "trimmed-width-too-small")
 
-        // 5. Nearly empty PNG (transparent ratio 0.9625 > 0.94) -> invalid
+        // 5. Nearly empty PNG (transparent ratio 0.975 > 0.97) -> invalid
         let emptyPng = try makeSyntheticRgbaPng(
-            width: 400,
+            width: 600,
             height: 200,
-            opaqueRects: [(x: 50, y: 95, w: 300, h: 10)]
+            opaqueRects: [(x: 150, y: 95, w: 300, h: 10)]
         )
         let emptyResult = TransparentLogoValidator.validate(imageData: emptyPng, strict: true)
         XCTAssertFalse(emptyResult.isValid)
@@ -2006,7 +2006,8 @@ final class V3CompatAndMediaTests: XCTestCase {
         XCTAssertTrue(doubanPhotosCookie.value.hasPrefix("bid="))
         XCTAssertEqual(doubanPhotosReferer.value, "https://m.douban.com/movie/subject/35426925/")
 
-        // 7d. Tier 4 Bing widescreen stills: extracts BOTH `OIP-C.` AND `R-C.` while rejecting portrait `HaK`/`HaL` hashes
+        // 7d. V17 Zero-hallucination stills: `parseBingWidescreenStills` parser remains intact,
+        //     while `fetchEpisodeStills` no longer queries Bing when authoritative TMDB/Bilibili/Douban sources miss.
         let bingHtml = """
         <div class="dg_u">
           <a class="iusc" m='{"turl":"https://tse1-mm.cn.bing.net/th/id/OIP-C.wideLandscape01HaEK?pid=ImgRaw"}'></a>
@@ -2024,6 +2025,7 @@ final class V3CompatAndMediaTests: XCTestCase {
             ]
         )
 
+        let bingStillHits = LockedBox<Int>(0)
         V3CompatMockURLProtocol.setHandler { req in
             let url = try XCTUnwrap(req.url)
             if url.host == "api.bilibili.com" {
@@ -2032,7 +2034,8 @@ final class V3CompatAndMediaTests: XCTestCase {
             if url.host == "m.douban.com" {
                 return (try Self.makeHttpResponse(url: url), Data(#"{"subjects":{"items":[]}}"#.utf8))
             }
-            if url.host == "cn.bing.com" && url.path == "/images/async" {
+            if url.host == "cn.bing.com" {
+                bingStillHits.withLock { $0 += 1 }
                 return (
                     try Self.makeHttpResponse(url: url, headers: ["Content-Type": "text/html; charset=utf-8"]),
                     Data(bingHtml.utf8)
@@ -2040,7 +2043,7 @@ final class V3CompatAndMediaTests: XCTestCase {
             }
             return (try Self.makeHttpResponse(url: url, statusCode: 404), Data())
         }
-        let bingTierStills = await EpisodeScraperService.fetchEpisodeStills(
+        let missingAuthoritativeStills = await EpisodeScraperService.fetchEpisodeStills(
             title: "繁花",
             count: 2,
             year: "2023",
@@ -2048,6 +2051,14 @@ final class V3CompatAndMediaTests: XCTestCase {
             season: 1,
             session: mockSession
         )
-        XCTAssertEqual(bingTierStills, parsedBingDirect)
+        XCTAssertTrue(
+            missingAuthoritativeStills.isEmpty,
+            "V17 fetchEpisodeStills must return [] (zero hallucination) when authoritative sources miss"
+        )
+        XCTAssertEqual(
+            bingStillHits.value,
+            0,
+            "V17 fetchEpisodeStills must NOT query cn.bing.com for episode stills"
+        )
     }
 }

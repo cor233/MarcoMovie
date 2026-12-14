@@ -1667,7 +1667,8 @@ public final class MobileUiRedesignChecks {
                         && !PlaybackLoading.shouldSuppressCenterOverlay(false)
                         && playbackLoadingSrc.contains("shouldSuppressCenterOverlay(")
                         && playbackCtrlSrc.contains("boolean showOverlay = a.isTvDevice()")
-                        && playbackCtrlSrc.contains("if (showOverlay) {\n            a.root.addView(a.playbackLoading"),
+                        && playbackCtrlSrc.contains(
+                                "if (showOverlay) {\n            a.root.addView(a.playbackLoading"),
                 "Pillar 8 polish guard: mobile playback never attaches the center loading overlay");
 
         // 2. CrashReportStore ignores background cached LMK reclaims & ImageLoader bounds Native
@@ -3358,5 +3359,63 @@ public final class MobileUiRedesignChecks {
                         && settingsSrc.contains("buildCompactContactGridCard(")
                         && settingsSrc.contains("\"ms-netdisk-sync-all\""),
                 "Pillar 14: MobileSettingsScreen uses compact status badge, focused playback sheets, 2x2 contact grid & cookie sync row");
+
+        // 4. Global 4-category curated Hero (decoupled from active CMS site) & dynamic curated
+        // topics
+        Cms.Video mv = new Cms.Video();
+        mv.id = "curated:weekly_trending:1";
+        mv.title = "沙丘2";
+        mv.poster = "https://img3.doubanio.com/m1.jpg";
+        Cms.Video dv = new Cms.Video();
+        dv.id = "curated:cn_hot:2";
+        dv.title = "幕府将军";
+        dv.poster = "https://img3.doubanio.com/d1.jpg";
+        Cms.Video av = new Cms.Video();
+        av.id = "curated:hot_anime:bili_3";
+        av.title = "葬送的芙莉莲";
+        av.poster = "https://i0.hdslb.com/a1.jpg";
+        Cms.Video vv = new Cms.Video();
+        vv.id = "curated:cn_variety:4";
+        vv.title = "黑白大厨";
+        vv.poster = "https://img3.doubanio.com/v1.jpg";
+        List<Cms.Video> multiHero =
+                MobileCuratedDiscovery.buildMultiCategoryHeroItems(
+                        Collections.singletonList(mv),
+                        Collections.singletonList(dv),
+                        Collections.singletonList(av),
+                        Collections.singletonList(vv),
+                        8);
+        String biliJson =
+                "{\"code\":0,\"data\":{\"list\":[{\"season_id\":47654,\"title\":\"胆大党\","
+                        + "\"cover\":\"https://i0.hdslb.com/c.jpg\","
+                        + "\"horizontal_cover\":\"https://i0.hdslb.com/h.jpg\","
+                        + "\"rating\":{\"score\":9.6},\"new_ep\":{\"index_show\":\"全12话\"}}]}}";
+        List<Cms.Video> parsedBili =
+                MobileCuratedDiscovery.parseBilibiliPgcRankJson(
+                        biliJson, MobileCuratedDiscovery.ID_HOT_ANIME);
+        String mobileHomeSrc =
+                readUtf8(
+                        root,
+                        "android-mobile/src/main/java/com/pilipala/marcomovie/MobileHomePage.java");
+        String mobileCuratedSecSrc =
+                readUtf8(
+                        root,
+                        "android-mobile/src/main/java/com/pilipala/marcomovie/MobileCuratedSection.java");
+        check(
+                MobileCuratedDiscovery.MODULES.size() == 8
+                        && MobileCuratedDiscovery.ALL_MODULES.size() == 9
+                        && multiHero.size() == 4
+                        && MobileCuratedDiscovery.heroEyebrowFor(mv).contains("电影")
+                        && MobileCuratedDiscovery.heroEyebrowFor(dv).contains("电视剧")
+                        && MobileCuratedDiscovery.heroEyebrowFor(av).contains("动漫")
+                        && MobileCuratedDiscovery.heroEyebrowFor(vv).contains("综艺")
+                        && parsedBili.size() == 1
+                        && "胆大党".equals(parsedBili.get(0).title)
+                        && mobileHomeSrc.contains(
+                                "MobileCuratedDiscovery.buildMultiCategoryHeroItems()")
+                        && mobileHomeSrc.contains("MobileCuratedDiscovery.heroEyebrowFor(")
+                        && mobileCuratedSecSrc.contains("MobileCuratedDiscovery.ID_HOT_ANIME")
+                        && mobileCuratedSecSrc.contains("buildDynamicSpotlightItems()"),
+                "Pillar 14: Mobile top Hero uses global 4-category trending charts decoupled from active CMS source and below-hero curated topics rotate dynamically");
     }
 }

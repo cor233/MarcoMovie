@@ -9,7 +9,94 @@ public final class SeekGestureChecks {
         System.out.println("PASS " + name);
     }
 
+    static void movingFrameChecks(int direction) {
+        SeekGesture remote = new SeekGesture();
+        remote.begin(direction, 3600000, 7200000, 0);
+        check(
+                remote.frameReadPosition(200, 420) == remote.target
+                        && !remote.nearFrame(remote.target, 200),
+                "a tap reads its exact target, direction " + direction);
+        int visible = 0;
+        for (int dispatch = 800; dispatch <= 14000; dispatch += 700) {
+            remote.advance(dispatch);
+            int oldTarget = remote.target;
+            int sample = (remote.frameReadPosition(dispatch, 420) / 5000) * 5000;
+            if (remote.target != oldTarget) throw new AssertionError("read moved the cursor");
+            // A 420 ms worker return lands between two of the real 100 ms cursor pulses.
+            remote.advance(dispatch + 400);
+            if (remote.nearFrame(sample, dispatch + 420)) visible++;
+            if (dispatch > 7500 && remote.nearFrame(oldTarget, dispatch + 420))
+                throw new AssertionError("remote would show a sample about 100 seconds away");
+        }
+        check(
+                visible == 19,
+                "moving cursor can show samples before the end of a long film, direction "
+                        + direction);
+        remote.cancel();
+        check(
+                !remote.nearFrame(remote.target, 15000),
+                "cancel rejects pending nearby samples, direction " + direction);
+    }
+
     public static void main(String[] args) {
+        TvSeekCommitWindow window = new TvSeekCommitWindow();
+        window.open(100, false, false);
+        check(
+                window.reserve(true, 101)
+                        && !window.reserve(true, 102)
+                        && window.reserve(false, 103)
+                        && !window.reserve(false, 104),
+                "Committed point allows only one index and one frame read");
+        check(
+                !window.expired(2599)
+                        && window.drew(2599)
+                        && window.expiresAt() == 3100
+                        && !window.drew(2600),
+                "A late committed draw is readable with a three-second hard stop");
+        window.open(200, true, true);
+        check(
+                !window.reserve(true, 201) && !window.reserve(false, 202),
+                "Reuse an already running exact index or frame");
+        check(
+                !window.expired(2699) && window.expired(2700) && !window.drew(2700),
+                "No new frame can appear after the 2.5s acquisition deadline");
+        window.open(300, false, false);
+        check(
+                window.drew(310) && window.expiresAt() == 1160,
+                "An immediately available committed frame holds briefly");
+        window.clear();
+        check(
+                !window.active() && !window.drew(1100),
+                "Cancellation invalidates all committed display deadlines");
+        movingFrameChecks(1);
+        movingFrameChecks(-1);
+        for (int direction : new int[] {1, -1}) {
+            SeekGesture hls = new SeekGesture();
+            hls.begin(direction, direction == 1 ? 56000 : 574000, 634584, 0);
+            int reads = 0;
+            long estimate = 1800;
+            int dispatch = 1000;
+            for (int cost : new int[] {1871, 1656}) {
+                hls.advance(dispatch);
+                int key = hls.frameReadPosition(dispatch, estimate + 60) / 10000 * 10000;
+                int firstPulse = ((dispatch + cost + 99) / 100) * 100;
+                boolean inRange = false;
+                for (int pulse = firstPulse; pulse <= firstPulse + 400; pulse += 100) {
+                    hls.advance(pulse);
+                    if (hls.nearFrame(key, pulse)) {
+                        inRange = true;
+                        break;
+                    }
+                }
+                if (inRange) reads++;
+                estimate = cost;
+                dispatch += cost + 100;
+            }
+            check(
+                    reads == 2,
+                    "Both measured 1.87s/1.66s HLS decodes reach the cursor with truthful 10s segment labels, direction "
+                            + direction);
+        }
         SeekGesture s = new SeekGesture();
         s.begin(1, 120000, 3600000, 1000);
         s.advance(1100);

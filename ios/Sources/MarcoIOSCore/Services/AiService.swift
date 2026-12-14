@@ -1,5 +1,6 @@
 // Copyright (C) 2026 Pilipala. SPDX-License-Identifier: GPL-3.0-only
 
+import CoreFoundation
 import CryptoKit
 import Foundation
 
@@ -497,6 +498,27 @@ public struct AiEpisodeCuratePlan: Equatable, Sendable {
 
 // MARK: - AI Assistant Service
 
+private final class AiPasscodeKeyBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var keyHex: String
+
+    init(_ initial: String) {
+        self.keyHex = initial
+    }
+
+    func get() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return keyHex
+    }
+
+    func set(_ value: String) {
+        lock.lock()
+        keyHex = value
+        lock.unlock()
+    }
+}
+
 /// Bring-Your-Own-API (BYO-API) multi-protocol AI assistant client supporting:
 /// - OpenAI-compatible (`/chat/completions`)
 /// - Anthropic Messages (`/v1/messages`)
@@ -505,7 +527,18 @@ public struct AiEpisodeCuratePlan: Equatable, Sendable {
 /// - Strict zero-URL output filtering (`containsForbiddenUrl`) & diagnostic desensitization
 /// - Hard privacy-space gating (ALL AI requests are rejected in Privacy Space).
 public final class AiService: @unchecked Sendable {
-    private static let labPasscodeKeychainKey = "marco_ai_lab_token_v1"
+    private static let legacyDefaultInstanceId = "legacy_default"
+
+    private enum AiWireError: Error {
+        case unauthorized(statusCode: Int, detail: String)
+    }
+
+    private struct ResolvedAiAuthContext {
+        let token: String
+        let baseUrl: String
+        let extraHeaders: [String: String]
+        let isOAuth: Bool
+    }
 
     private static let forbiddenUrlRegex = try! NSRegularExpression(
         pattern: #"(?:https?://|ftp://|magnet:\?|ed2k://|thunder://|mms://|rtmp://|rtsp://|\bwww\.[a-z0-9-]+\.[a-z]{2,})"#,
@@ -642,6 +675,50 @@ public final class AiService: @unchecked Sendable {
             suggestedModels: ["gemini-2.5-flash", "gemini-2.5-pro"]
         ),
         AiProviderPreset(
+            id: "kimi_oauth",
+            name: "Kimi 订阅登录",
+            description: "通过设备码登录已有 Kimi 订阅账号（实验性，需确认条款风险）",
+            protocolType: .openaiCompatible,
+            authMode: .kimiOAuth,
+            defaultBaseUrl: "https://api.kimi.com/coding/v1",
+            defaultModel: "kimi-for-coding",
+            defaultFastModel: "kimi-for-coding",
+            suggestedModels: ["kimi-for-coding"]
+        ),
+        AiProviderPreset(
+            id: "codex_oauth",
+            name: "ChatGPT / Codex 订阅登录",
+            description: "通过 OAuth PKCE 登录已有 ChatGPT 订阅（实验性，需确认条款风险）",
+            protocolType: .openaiCompatible,
+            authMode: .codexOAuth,
+            defaultBaseUrl: "https://api.openai.com/v1",
+            defaultModel: "gpt-4o-mini",
+            defaultFastModel: "gpt-4o-mini",
+            suggestedModels: ["gpt-4o-mini", "gpt-4o", "o3-mini"]
+        ),
+        AiProviderPreset(
+            id: "claude_oauth",
+            name: "Claude 订阅登录",
+            description: "通过 OAuth PKCE 登录已有 Claude 订阅（实验性，需确认条款风险）",
+            protocolType: .anthropicMessages,
+            authMode: .claudeOAuth,
+            defaultBaseUrl: "https://api.anthropic.com",
+            defaultModel: "claude-3-5-haiku-latest",
+            defaultFastModel: "claude-3-5-haiku-latest",
+            suggestedModels: ["claude-3-5-haiku-latest", "claude-3-7-sonnet-latest"]
+        ),
+        AiProviderPreset(
+            id: "gemini_oauth",
+            name: "Gemini 订阅登录",
+            description: "通过 Google OAuth PKCE 登录已有 Gemini 订阅（实验性，需确认条款风险）",
+            protocolType: .geminiGenerateContent,
+            authMode: .geminiOAuth,
+            defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
+            defaultModel: "gemini-2.5-flash",
+            defaultFastModel: "gemini-2.5-flash",
+            suggestedModels: ["gemini-2.5-flash", "gemini-2.5-pro"]
+        ),
+        AiProviderPreset(
             id: "custom",
             name: "自定义兼容接口",
             description: "支持任意 OpenAI / Anthropic / Gemini 兼容服务或私有网关",
@@ -655,17 +732,52 @@ public final class AiService: @unchecked Sendable {
 
     public let storage: IOSStorageManager
     private let session: URLSession
+    private let passcodeKeyBox = AiPasscodeKeyBox(AiLabPasscodeVerifier.defaultPublicKeyHex)
+    public let oauthCoordinator: AiOAuthCoordinator
 
-    public init(storage: IOSStorageManager, session: URLSession? = nil) {
+    public var labPasscodePublicKeyHex: String {
+        get { passcodeKeyBox.get() }
+        set { passcodeKeyBox.set(newValue) }
+    }
+
+    public init(
+        storage: IOSStorageManager,
+        session: URLSession? = nil,
+        oauthCoordinator: AiOAuthCoordinator? = nil
+    ) {
         self.storage = storage
+        let resolvedSession: URLSession
         if let session = session {
-            self.session = session
+            resolvedSession = session
         } else {
             let cfg = URLSessionConfiguration.ephemeral
             cfg.timeoutIntervalForRequest = 30
             cfg.timeoutIntervalForResource = 120
             cfg.httpShouldSetCookies = false
-            self.session = URLSession(configuration: cfg)
+            resolvedSession = URLSession(configuration: cfg)
+        }
+        self.session = resolvedSession
+
+        let keyBox = self.passcodeKeyBox
+        if let injected = oauthCoordinator {
+            self.oauthCoordinator = injected
+        } else {
+            self.oauthCoordinator = AiOAuthCoordinator(
+                storage: storage,
+                session: resolvedSession,
+                passcodeGate: {
+                    guard let token = storage.aiLabPasscodeToken(),
+                          !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    else {
+                        return false
+                    }
+                    return AiLabPasscodeVerifier.verify(
+                        token,
+                        publicKeyHex: keyBox.get(),
+                        targetPlatform: "ios"
+                    ).isValid
+                }
+            )
         }
     }
 
@@ -679,9 +791,10 @@ public final class AiService: @unchecked Sendable {
         currentVersionCode: Int? = nil,
         now: Date = Date()
     ) throws -> AiLabPasscodeVerifyResult {
+        let effectiveKey = publicKeyHex ?? labPasscodePublicKeyHex
         let result = AiLabPasscodeVerifier.verify(
             rawPasscode,
-            publicKeyHex: publicKeyHex,
+            publicKeyHex: effectiveKey,
             targetPlatform: targetPlatform,
             currentVersionCode: currentVersionCode,
             now: now
@@ -689,7 +802,7 @@ public final class AiService: @unchecked Sendable {
         guard result.isValid else {
             throw MarcoError.invalidFormat(result.messageZh)
         }
-        try storage.keychain.setData(Data(result.canonicalToken.utf8), forAccount: Self.labPasscodeKeychainKey)
+        storage.saveAiLabPasscodeToken(result.canonicalToken)
         return result
     }
 
@@ -699,15 +812,15 @@ public final class AiService: @unchecked Sendable {
         currentVersionCode: Int? = nil,
         now: Date = Date()
     ) -> AiLabPasscodeVerifyResult {
-        guard let data = try? storage.keychain.data(forAccount: Self.labPasscodeKeychainKey),
-              let token = String(data: data, encoding: .utf8),
+        guard let token = storage.aiLabPasscodeToken(),
               !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else {
             return AiLabPasscodeVerifyResult(status: .empty, messageZh: "未设置 AI 观影实验室解锁口令")
         }
+        let effectiveKey = publicKeyHex ?? labPasscodePublicKeyHex
         return AiLabPasscodeVerifier.verify(
             token,
-            publicKeyHex: publicKeyHex,
+            publicKeyHex: effectiveKey,
             targetPlatform: targetPlatform,
             currentVersionCode: currentVersionCode,
             now: now
@@ -719,7 +832,98 @@ public final class AiService: @unchecked Sendable {
     }
 
     public func clearLabPasscode() {
-        try? storage.keychain.removeData(forAccount: Self.labPasscodeKeychainKey)
+        storage.saveAiLabPasscodeToken(nil)
+    }
+
+    // MARK: - Provider Instance & Credential Resolution
+
+    public func activeProviderInstance() -> AiProviderInstance {
+        let config = storage.aiConfig()
+        let instances = storage.aiProviderInstances()
+        let activeId = config.activeProfileId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !activeId.isEmpty, let matched = instances.first(where: { $0.id == activeId }) {
+            return matched
+        }
+        if let first = instances.first,
+           config.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           config.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return first
+        }
+        let matchedPreset = Self.presets.first(where: {
+            !$0.defaultBaseUrl.isEmpty && $0.defaultBaseUrl == config.baseUrl
+        })
+        return AiProviderInstance(
+            id: activeId.isEmpty ? Self.legacyDefaultInstanceId : activeId,
+            name: matchedPreset?.name ?? "默认 AI 服务",
+            presetId: matchedPreset?.id ?? "custom",
+            protocolType: config.protocolType,
+            authMode: config.authMode,
+            baseUrl: config.baseUrl,
+            model: config.model,
+            fastModel: config.fastModel,
+            appendV1Suffix: true
+        )
+    }
+
+    public func hasUsableCredentials(for instance: AiProviderInstance? = nil) -> Bool {
+        let target = instance ?? activeProviderInstance()
+        let resolvedBase = resolvedBaseUrl(for: target, overrideBaseUrl: nil)
+        if target.authMode == .localNoAuth
+            || Self.isLoopbackBaseUrl(resolvedBase)
+            || Self.isLoopbackBaseUrl(target.baseUrl)
+        {
+            return true
+        }
+        if target.authMode.isOAuthMode {
+            if let bundle = storage.aiOAuthTokenBundle(forInstanceId: target.id),
+               bundle.hasAccessToken || bundle.hasRefreshToken
+            {
+                return true
+            }
+            if target.authMode == .openRouterOAuth {
+                return !resolvedApiKey(for: target).isEmpty
+            }
+            return false
+        }
+        return !resolvedApiKey(for: target).isEmpty
+    }
+
+    private func resolvedApiKey(for instance: AiProviderInstance) -> String {
+        if instance.id == Self.legacyDefaultInstanceId {
+            return storage.aiSecret().trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return storage.aiSecret(forProfileId: instance.id).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func resolvedBaseUrl(for instance: AiProviderInstance, overrideBaseUrl: String?) -> String {
+        let trimTrailingSlash: (String) -> String = { raw in
+            var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            while s.hasSuffix("/") {
+                s.removeLast()
+            }
+            return s
+        }
+        let isCopilot = instance.authMode == .githubCopilotDeviceFlow
+            || instance.baseUrl.lowercased().contains("githubcopilot.com")
+            || (overrideBaseUrl?.lowercased().contains("githubcopilot.com") == true)
+        if let overrideUrl = overrideBaseUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !overrideUrl.isEmpty
+        {
+            return isCopilot
+                ? trimTrailingSlash(overrideUrl)
+                : instance.resolvedBaseUrlString(overrideBaseUrl: overrideUrl)
+        }
+        let trimmedRaw = instance.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedRaw.isEmpty {
+            return isCopilot ? trimTrailingSlash(trimmedRaw) : instance.resolvedBaseUrlString()
+        }
+        if instance.authMode.isOAuthMode,
+           let provider = AiOAuthProviderKind.from(authMode: instance.authMode, providerId: instance.oauthProviderId)
+        {
+            return trimTrailingSlash(provider.defaultBaseUrl)
+        }
+        return ""
     }
 
     // MARK: - Safety, Redaction & JSON Utilities
@@ -768,9 +972,12 @@ public final class AiService: @unchecked Sendable {
         let patterns: [(String, String)] = [
             (#"\bsk-(?:or-v1-|ant-|proj-)?[A-Za-z0-9_\-]{8,}"#, "[REDACTED]"),
             (#"\bgh[pousr]_[A-Za-z0-9]{10,}"#, "[REDACTED]"),
+            (#"\bgithub_pat_[A-Za-z0-9_]{10,}"#, "[REDACTED]"),
             (#"\bAIza[0-9A-Za-z\-_]{16,}"#, "[REDACTED]"),
             (#"(Bearer\s+)[A-Za-z0-9\-._~+/]+=*"#, "$1[REDACTED]"),
-            (#"((?:x-api-key|x-goog-api-key|api[_-]?key|access_token|token)\s*[:=]\s*)[^\s,;"}]+ "#, "$1[REDACTED] "),
+            (#"(\btoken\s+)[A-Za-z0-9\-._~+/;=]{10,}"#, "$1[REDACTED]"),
+            (#"("(?:access_token|refresh_token|id_token|api_key|key|code_verifier|device_code|token)"\s*:\s*")[^"]+"#, "$1[REDACTED]"),
+            (#"((?:x-api-key|x-goog-api-key|api[_-]?key|access_token|refresh_token|id_token|code_verifier|device_code|token)\s*[:=]\s*)[^\s,;"}']+"#, "$1[REDACTED]"),
         ]
         for (pattern, replacement) in patterns {
             if let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
@@ -780,7 +987,7 @@ public final class AiService: @unchecked Sendable {
         return out
     }
 
-    // MARK: - Core Completion & Multi-Protocol Adapters
+    // MARK: - Core Completion, Model Discovery & Connectivity Testing
 
     public func complete(
         systemPrompt: String,
@@ -791,32 +998,186 @@ public final class AiService: @unchecked Sendable {
         guard !isPrivateSpace else {
             throw MarcoError.unsupported("隐私空间已自动禁用 AI 网络请求以保护隐私")
         }
+        guard isLabUnlocked() else {
+            throw MarcoError.unsupported("AI 观影实验室需先输入有效的 Ed25519 内测口令（MMAILAB1）解锁")
+        }
         let config = storage.aiConfig()
         guard config.enabled else {
             throw MarcoError.unsupported("AI 助手尚未启用")
         }
 
-        let activeProfile = storage.aiProfiles().first(where: { $0.id == config.activeProfileId })
-        let baseUrl = (activeProfile?.baseUrl.isEmpty == false ? activeProfile!.baseUrl : config.baseUrl)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let proto = activeProfile?.protocolType ?? config.protocolType
-        let authMode = activeProfile?.authMode ?? config.authMode
-        let primaryModel = (activeProfile?.model.isEmpty == false ? activeProfile!.model : config.model)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let fastModel = (activeProfile?.fastModel.isEmpty == false ? activeProfile!.fastModel : config.fastModel)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let model = (preferFastModel && !fastModel.isEmpty) ? fastModel : primaryModel
+        let instance = activeProviderInstance()
+        return try await executeCompletion(
+            instance: instance,
+            systemPrompt: systemPrompt,
+            userPrompt: userPrompt,
+            preferFastModel: preferFastModel,
+            timeoutSeconds: config.timeoutSeconds,
+            isPrivateSpace: isPrivateSpace,
+            recordUsage: true
+        )
+    }
 
-        guard !baseUrl.isEmpty, !model.isEmpty else {
-            throw MarcoError.invalidFormat("请先在 AI 设置中填写接口地址与模型名称")
+    public func fetchModels(
+        for instance: AiProviderInstance? = nil,
+        isPrivateSpace: Bool = false
+    ) async throws -> [AiRemoteModelInfo] {
+        guard !isPrivateSpace else {
+            throw MarcoError.unsupported("隐私空间已自动禁用 AI 网络请求以保护隐私")
+        }
+        guard isLabUnlocked() else {
+            throw MarcoError.unsupported("AI 观影实验室需先输入有效的 Ed25519 内测口令（MMAILAB1）解锁")
         }
 
-        let requiresKey = authMode != .localNoAuth && !Self.isLoopbackBaseUrl(baseUrl)
-        let secret = activeProfile != nil
-            ? storage.aiSecret(forProfileId: activeProfile!.id)
-            : storage.aiSecret()
-        if requiresKey && secret.isEmpty {
-            throw MarcoError.invalidFormat("请先填写对应 AI 服务的 API Key 或完成授权")
+        let target = instance ?? activeProviderInstance()
+        let timeout = TimeInterval(min(max(storage.aiConfig().timeoutSeconds, 10), 45))
+
+        return try await executeWithOAuthRetry(instance: target, isPrivateSpace: isPrivateSpace) { authCtx, allowRetry in
+            guard !authCtx.baseUrl.isEmpty else {
+                throw MarcoError.invalidFormat("请先填写 AI 服务接口地址")
+            }
+
+            switch target.protocolType {
+            case .openaiCompatible:
+                var cleanBase = authCtx.baseUrl
+                if cleanBase.lowercased().hasSuffix("/chat/completions") {
+                    cleanBase = String(cleanBase.dropLast("/chat/completions".count))
+                }
+                while cleanBase.hasSuffix("/") { cleanBase.removeLast() }
+                let endpoint = cleanBase.lowercased().hasSuffix("/models") ? cleanBase : "\(cleanBase)/models"
+                guard let url = URL(string: endpoint) else {
+                    throw MarcoError.invalidFormat("AI 模型列表接口地址无效")
+                }
+                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+                req.httpMethod = "GET"
+                req.setValue("application/json", forHTTPHeaderField: "Accept")
+                if !authCtx.token.isEmpty {
+                    req.setValue("Bearer \(authCtx.token)", forHTTPHeaderField: "Authorization")
+                }
+                for (k, v) in authCtx.extraHeaders {
+                    req.setValue(v, forHTTPHeaderField: k)
+                }
+                let (data, resp) = try await self.session.marcoData(for: req)
+                try self.validateHttpStatus(resp, data: data, allowUnauthorizedRetry: allowRetry)
+                return Self.parseOpenAiModelsList(from: data)
+
+            case .anthropicMessages:
+                let cleanBase = authCtx.baseUrl
+                let lower = cleanBase.lowercased()
+                let endpoint: String
+                if lower.hasSuffix("/models") {
+                    endpoint = cleanBase
+                } else if lower.hasSuffix("/v1") {
+                    endpoint = "\(cleanBase)/models"
+                } else {
+                    endpoint = "\(cleanBase)/v1/models"
+                }
+                guard let url = URL(string: endpoint) else {
+                    throw MarcoError.invalidFormat("Anthropic 模型列表接口地址无效")
+                }
+                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+                req.httpMethod = "GET"
+                req.setValue("application/json", forHTTPHeaderField: "Accept")
+                req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+                if !authCtx.token.isEmpty {
+                    if authCtx.isOAuth {
+                        req.setValue("Bearer \(authCtx.token)", forHTTPHeaderField: "Authorization")
+                    } else {
+                        req.setValue(authCtx.token, forHTTPHeaderField: "x-api-key")
+                    }
+                }
+                for (k, v) in authCtx.extraHeaders {
+                    req.setValue(v, forHTTPHeaderField: k)
+                }
+                let (data, resp) = try await self.session.marcoData(for: req)
+                try self.validateHttpStatus(resp, data: data, allowUnauthorizedRetry: allowRetry)
+                return Self.parseAnthropicModelsList(from: data)
+
+            case .geminiGenerateContent:
+                let cleanBase = authCtx.baseUrl
+                let endpoint = cleanBase.lowercased().hasSuffix("/models") ? cleanBase : "\(cleanBase)/models"
+                guard let url = URL(string: endpoint) else {
+                    throw MarcoError.invalidFormat("Gemini 模型列表接口地址无效")
+                }
+                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+                req.httpMethod = "GET"
+                req.setValue("application/json", forHTTPHeaderField: "Accept")
+                if !authCtx.token.isEmpty {
+                    if authCtx.isOAuth {
+                        req.setValue("Bearer \(authCtx.token)", forHTTPHeaderField: "Authorization")
+                    } else {
+                        req.setValue(authCtx.token, forHTTPHeaderField: "x-goog-api-key")
+                    }
+                }
+                for (k, v) in authCtx.extraHeaders {
+                    req.setValue(v, forHTTPHeaderField: k)
+                }
+                let (data, resp) = try await self.session.marcoData(for: req)
+                try self.validateHttpStatus(resp, data: data, allowUnauthorizedRetry: allowRetry)
+                return Self.parseGeminiModelsList(from: data)
+            }
+        }
+    }
+
+    public func testConnectivity(
+        for instance: AiProviderInstance? = nil,
+        isPrivateSpace: Bool = false
+    ) async throws -> AiConnectivityTestResult {
+        guard !isPrivateSpace else {
+            throw MarcoError.unsupported("隐私空间已自动禁用 AI 网络请求以保护隐私")
+        }
+        guard isLabUnlocked() else {
+            throw MarcoError.unsupported("AI 观影实验室需先输入有效的 Ed25519 内测口令（MMAILAB1）解锁")
+        }
+
+        let target = instance ?? activeProviderInstance()
+        let config = storage.aiConfig()
+        let primaryModel = target.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fastModel = target.fastModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedModel = !fastModel.isEmpty ? fastModel : primaryModel
+        guard !resolvedModel.isEmpty else {
+            throw MarcoError.invalidFormat("请先填写模型名称后再测试连通性")
+        }
+
+        let startedAt = Date()
+        let timeout = min(max(config.timeoutSeconds, 10), 30)
+        let completion = try await executeCompletion(
+            instance: target,
+            systemPrompt: "Reply with OK only.",
+            userPrompt: "ping",
+            preferFastModel: true,
+            timeoutSeconds: timeout,
+            isPrivateSpace: isPrivateSpace,
+            recordUsage: false
+        )
+        let latencyMs = max(1, Int(Date().timeIntervalSince(startedAt) * 1000))
+        let preview = String(completion.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
+        let instanceName = target.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return AiConnectivityTestResult(
+            instanceName: instanceName.isEmpty ? "AI 服务" : instanceName,
+            resolvedModel: resolvedModel,
+            latencyMs: latencyMs,
+            replyPreview: preview
+        )
+    }
+
+    private func executeCompletion(
+        instance: AiProviderInstance,
+        systemPrompt: String,
+        userPrompt: String,
+        preferFastModel: Bool,
+        timeoutSeconds: Int,
+        isPrivateSpace: Bool,
+        recordUsage: Bool
+    ) async throws -> AiCompletionResult {
+        let config = storage.aiConfig()
+        let primaryModel = instance.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fastModel = instance.fastModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = (preferFastModel && !fastModel.isEmpty) ? fastModel : primaryModel
+
+        let probeBaseUrl = resolvedBaseUrl(for: instance, overrideBaseUrl: nil)
+        guard !model.isEmpty, (instance.authMode.isOAuthMode || !probeBaseUrl.isEmpty) else {
+            throw MarcoError.invalidFormat("请先在 AI 设置中填写接口地址与模型名称")
         }
 
         let monthKey = currentMonthKey()
@@ -824,47 +1185,140 @@ public final class AiService: @unchecked Sendable {
         if usage.monthKey != monthKey {
             usage = AiUsageSummary(monthKey: monthKey)
         }
-        if config.monthlyTokenBudget > 0 && usage.totalTokens >= config.monthlyTokenBudget {
+        if recordUsage && config.monthlyTokenBudget > 0 && usage.totalTokens >= config.monthlyTokenBudget {
             throw MarcoError.unsupported("本月 AI Token 预算已用尽，可在设置中调整上限")
         }
 
-        let result: AiCompletionResult
-        switch proto {
-        case .openaiCompatible:
-            result = try await callOpenAi(
-                baseUrl: baseUrl,
-                model: model,
-                apiKey: secret,
-                systemPrompt: systemPrompt,
-                userPrompt: userPrompt,
-                timeout: TimeInterval(config.timeoutSeconds)
+        let timeout = TimeInterval(max(5, timeoutSeconds))
+        let result = try await executeWithOAuthRetry(instance: instance, isPrivateSpace: isPrivateSpace) { authCtx, allowRetry in
+            guard !authCtx.baseUrl.isEmpty else {
+                throw MarcoError.invalidFormat("请先在 AI 设置中填写接口地址与模型名称")
+            }
+            switch instance.protocolType {
+            case .openaiCompatible:
+                return try await self.callOpenAi(
+                    baseUrl: authCtx.baseUrl,
+                    model: model,
+                    apiKey: authCtx.token,
+                    extraHeaders: authCtx.extraHeaders,
+                    systemPrompt: systemPrompt,
+                    userPrompt: userPrompt,
+                    timeout: timeout,
+                    allowUnauthorizedRetry: allowRetry
+                )
+            case .anthropicMessages:
+                return try await self.callAnthropic(
+                    baseUrl: authCtx.baseUrl,
+                    model: model,
+                    apiKey: authCtx.token,
+                    isOAuth: authCtx.isOAuth,
+                    extraHeaders: authCtx.extraHeaders,
+                    systemPrompt: systemPrompt,
+                    userPrompt: userPrompt,
+                    timeout: timeout,
+                    allowUnauthorizedRetry: allowRetry
+                )
+            case .geminiGenerateContent:
+                return try await self.callGemini(
+                    baseUrl: authCtx.baseUrl,
+                    model: model,
+                    apiKey: authCtx.token,
+                    isOAuth: authCtx.isOAuth,
+                    extraHeaders: authCtx.extraHeaders,
+                    systemPrompt: systemPrompt,
+                    userPrompt: userPrompt,
+                    timeout: timeout,
+                    allowUnauthorizedRetry: allowRetry
+                )
+            }
+        }
+
+        if recordUsage {
+            usage.promptTokens += result.promptTokens
+            usage.completionTokens += result.completionTokens
+            usage.requestCount += 1
+            usage.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+            storage.saveAiUsage(usage)
+        }
+        return result
+    }
+
+    private func resolveAuthContext(
+        for instance: AiProviderInstance,
+        forceRefresh: Bool,
+        invalidatedToken: String?,
+        isPrivateSpace: Bool
+    ) async throws -> ResolvedAiAuthContext {
+        var extraHeaders: [String: String] = [:]
+        let customUA = instance.customUserAgent.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !customUA.isEmpty {
+            extraHeaders["User-Agent"] = customUA
+        }
+        if instance.authMode == .githubCopilotDeviceFlow {
+            for (k, v) in AiOAuthCoordinator.copilotHeaders() {
+                extraHeaders[k] = v
+            }
+        }
+
+        if instance.authMode.isOAuthMode {
+            let (token, baseOverride) = try await oauthCoordinator.validBearerToken(
+                for: instance,
+                forceRefresh: forceRefresh,
+                invalidatedToken: invalidatedToken,
+                isPrivateSpace: isPrivateSpace
             )
-        case .anthropicMessages:
-            result = try await callAnthropic(
-                baseUrl: baseUrl,
-                model: model,
-                apiKey: secret,
-                systemPrompt: systemPrompt,
-                userPrompt: userPrompt,
-                timeout: TimeInterval(config.timeoutSeconds)
-            )
-        case .geminiGenerateContent:
-            result = try await callGemini(
-                baseUrl: baseUrl,
-                model: model,
-                apiKey: secret,
-                systemPrompt: systemPrompt,
-                userPrompt: userPrompt,
-                timeout: TimeInterval(config.timeoutSeconds)
+            let effectiveBase = resolvedBaseUrl(for: instance, overrideBaseUrl: baseOverride)
+            return ResolvedAiAuthContext(
+                token: token,
+                baseUrl: effectiveBase,
+                extraHeaders: extraHeaders,
+                isOAuth: true
             )
         }
 
-        usage.promptTokens += result.promptTokens
-        usage.completionTokens += result.completionTokens
-        usage.requestCount += 1
-        usage.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
-        storage.saveAiUsage(usage)
-        return result
+        let effectiveBase = resolvedBaseUrl(for: instance, overrideBaseUrl: nil)
+        let requiresKey = instance.authMode != .localNoAuth && !Self.isLoopbackBaseUrl(effectiveBase)
+        let secret = resolvedApiKey(for: instance)
+        if requiresKey && secret.isEmpty {
+            throw MarcoError.invalidFormat("请先填写对应 AI 服务的 API Key 或完成授权")
+        }
+        return ResolvedAiAuthContext(
+            token: secret,
+            baseUrl: effectiveBase,
+            extraHeaders: extraHeaders,
+            isOAuth: false
+        )
+    }
+
+    private func executeWithOAuthRetry<T>(
+        instance: AiProviderInstance,
+        isPrivateSpace: Bool,
+        operation: (ResolvedAiAuthContext, Bool) async throws -> T
+    ) async throws -> T {
+        let initialCtx = try await resolveAuthContext(
+            for: instance,
+            forceRefresh: false,
+            invalidatedToken: nil,
+            isPrivateSpace: isPrivateSpace
+        )
+        do {
+            return try await operation(initialCtx, initialCtx.isOAuth)
+        } catch AiWireError.unauthorized {
+            guard initialCtx.isOAuth else {
+                throw MarcoError.networkFailure("AI 服务鉴权失败（HTTP 401），请检查 API Key 或授权状态")
+            }
+            let refreshedCtx = try await resolveAuthContext(
+                for: instance,
+                forceRefresh: true,
+                invalidatedToken: initialCtx.token,
+                isPrivateSpace: isPrivateSpace
+            )
+            do {
+                return try await operation(refreshedCtx, false)
+            } catch AiWireError.unauthorized {
+                throw MarcoError.networkFailure("AI OAuth 令牌刷新后仍鉴权失败（HTTP 401），请重新登录授权")
+            }
+        }
     }
 
     // MARK: - AI Lab High-Level Flows (Zero-URL + Privacy Gated)
@@ -1096,9 +1550,11 @@ public final class AiService: @unchecked Sendable {
         baseUrl: String,
         model: String,
         apiKey: String,
+        extraHeaders: [String: String],
         systemPrompt: String,
         userPrompt: String,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        allowUnauthorizedRetry: Bool
     ) async throws -> AiCompletionResult {
         let cleanBase = baseUrl.hasSuffix("/") ? String(baseUrl.dropLast()) : baseUrl
         let endpoint = cleanBase.lowercased().hasSuffix("/chat/completions") ? cleanBase : "\(cleanBase)/chat/completions"
@@ -1108,6 +1564,9 @@ public final class AiService: @unchecked Sendable {
         req.httpMethod = "POST"
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         if !apiKey.isEmpty { req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
+        for (k, v) in extraHeaders {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
         let body: [String: Any] = [
             "model": model,
             "temperature": 0.3,
@@ -1118,7 +1577,7 @@ public final class AiService: @unchecked Sendable {
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, resp) = try await session.marcoData(for: req)
-        try validateHttpStatus(resp, data: data)
+        try validateHttpStatus(resp, data: data, allowUnauthorizedRetry: allowUnauthorizedRetry)
 
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let choices = obj["choices"] as? [[String: Any]],
@@ -1139,19 +1598,39 @@ public final class AiService: @unchecked Sendable {
         baseUrl: String,
         model: String,
         apiKey: String,
+        isOAuth: Bool,
+        extraHeaders: [String: String],
         systemPrompt: String,
         userPrompt: String,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        allowUnauthorizedRetry: Bool
     ) async throws -> AiCompletionResult {
         let cleanBase = baseUrl.hasSuffix("/") ? String(baseUrl.dropLast()) : baseUrl
-        let endpoint = cleanBase.lowercased().hasSuffix("/messages") ? cleanBase : "\(cleanBase)/v1/messages"
+        let lower = cleanBase.lowercased()
+        let endpoint: String
+        if lower.hasSuffix("/messages") {
+            endpoint = cleanBase
+        } else if lower.hasSuffix("/v1") {
+            endpoint = "\(cleanBase)/messages"
+        } else {
+            endpoint = "\(cleanBase)/v1/messages"
+        }
         guard let url = URL(string: endpoint) else { throw MarcoError.invalidFormat("Anthropic 接口地址无效") }
 
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = "POST"
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-        if !apiKey.isEmpty { req.setValue(apiKey, forHTTPHeaderField: "x-api-key") }
+        if !apiKey.isEmpty {
+            if isOAuth {
+                req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            } else {
+                req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+            }
+        }
+        for (k, v) in extraHeaders {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
         let body: [String: Any] = [
             "model": model,
             "max_tokens": 1024,
@@ -1160,7 +1639,7 @@ public final class AiService: @unchecked Sendable {
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, resp) = try await session.marcoData(for: req)
-        try validateHttpStatus(resp, data: data)
+        try validateHttpStatus(resp, data: data, allowUnauthorizedRetry: allowUnauthorizedRetry)
 
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let contentArr = obj["content"] as? [[String: Any]]
@@ -1180,9 +1659,12 @@ public final class AiService: @unchecked Sendable {
         baseUrl: String,
         model: String,
         apiKey: String,
+        isOAuth: Bool,
+        extraHeaders: [String: String],
         systemPrompt: String,
         userPrompt: String,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        allowUnauthorizedRetry: Bool
     ) async throws -> AiCompletionResult {
         let cleanBase = baseUrl.hasSuffix("/") ? String(baseUrl.dropLast()) : baseUrl
         let endpoint = "\(cleanBase)/models/\(model):generateContent"
@@ -1191,14 +1673,23 @@ public final class AiService: @unchecked Sendable {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = "POST"
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        if !apiKey.isEmpty { req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key") }
+        if !apiKey.isEmpty {
+            if isOAuth {
+                req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            } else {
+                req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+            }
+        }
+        for (k, v) in extraHeaders {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
         let body: [String: Any] = [
             "systemInstruction": ["parts": [["text": systemPrompt]]],
             "contents": [["role": "user", "parts": [["text": userPrompt]]]],
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, resp) = try await session.marcoData(for: req)
-        try validateHttpStatus(resp, data: data)
+        try validateHttpStatus(resp, data: data, allowUnauthorizedRetry: allowUnauthorizedRetry)
 
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let candidates = obj["candidates"] as? [[String: Any]],
@@ -1216,8 +1707,16 @@ public final class AiService: @unchecked Sendable {
         )
     }
 
-    private func validateHttpStatus(_ resp: URLResponse, data: Data) throws {
+    private func validateHttpStatus(
+        _ resp: URLResponse,
+        data: Data,
+        allowUnauthorizedRetry: Bool = false
+    ) throws {
         guard let http = resp as? HTTPURLResponse else { return }
+        if http.statusCode == 401 && allowUnauthorizedRetry {
+            let detail = Self.redactSecret(String(decoding: data.prefix(256), as: UTF8.self))
+            throw AiWireError.unauthorized(statusCode: 401, detail: detail)
+        }
         if http.statusCode == 401 || http.statusCode == 403 {
             throw MarcoError.networkFailure("AI 服务鉴权失败（HTTP \(http.statusCode)），请检查 API Key 或授权状态")
         }
@@ -1228,6 +1727,67 @@ public final class AiService: @unchecked Sendable {
             let detail = Self.redactSecret(String(decoding: data.prefix(256), as: UTF8.self))
             throw MarcoError.networkFailure("AI 接口异常（HTTP \(http.statusCode)）：\(detail)")
         }
+    }
+
+    private static func parseOpenAiModelsList(from data: Data) -> [AiRemoteModelInfo] {
+        guard let json = try? JSONSerialization.jsonObject(with: data) else { return [] }
+        var rawItems: [[String: Any]] = []
+        if let dict = json as? [String: Any] {
+            if let arr = dict["data"] as? [[String: Any]] {
+                rawItems = arr
+            } else if let arr = dict["models"] as? [[String: Any]] {
+                rawItems = arr
+            }
+        } else if let arr = json as? [[String: Any]] {
+            rawItems = arr
+        }
+        var seen = Set<String>()
+        var result: [AiRemoteModelInfo] = []
+        for item in rawItems {
+            let id = ((item["id"] as? String) ?? (item["name"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, seen.insert(id).inserted else { continue }
+            let name = ((item["name"] as? String) ?? (item["display_name"] as? String) ?? id)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let owner = ((item["owned_by"] as? String) ?? (item["provider"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            result.append(AiRemoteModelInfo(id: id, displayName: name, ownedBy: owner))
+        }
+        return result
+    }
+
+    private static func parseAnthropicModelsList(from data: Data) -> [AiRemoteModelInfo] {
+        guard let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let arr = dict["data"] as? [[String: Any]]
+        else { return [] }
+        var seen = Set<String>()
+        var result: [AiRemoteModelInfo] = []
+        for item in arr {
+            let id = ((item["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, seen.insert(id).inserted else { continue }
+            let display = ((item["display_name"] as? String) ?? id).trimmingCharacters(in: .whitespacesAndNewlines)
+            result.append(AiRemoteModelInfo(id: id, displayName: display, ownedBy: "anthropic"))
+        }
+        return result
+    }
+
+    private static func parseGeminiModelsList(from data: Data) -> [AiRemoteModelInfo] {
+        guard let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let arr = dict["models"] as? [[String: Any]]
+        else { return [] }
+        var seen = Set<String>()
+        var result: [AiRemoteModelInfo] = []
+        for item in arr {
+            var rawId = ((item["name"] as? String) ?? (item["baseModelId"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawId.hasPrefix("models/") {
+                rawId = String(rawId.dropFirst("models/".count))
+            }
+            guard !rawId.isEmpty, seen.insert(rawId).inserted else { continue }
+            let display = ((item["displayName"] as? String) ?? rawId).trimmingCharacters(in: .whitespacesAndNewlines)
+            result.append(AiRemoteModelInfo(id: rawId, displayName: display, ownedBy: "google"))
+        }
+        return result
     }
 
     private func currentMonthKey() -> String {
@@ -1663,16 +2223,218 @@ public struct AiSubtitleRefinementResult: Equatable, Sendable {
 }
 
 public enum SubtitleDocumentCodec {
+    private enum CandidateCharsetKind {
+        case gb18030
+        case big5
+        case shiftJis
+        case eucKr
+        case latin
+    }
+
+    private static let commonSimplifiedChars: Set<Character> = Set(
+        "的一是在不了有和人这中大为上个国我以要他时来用们生到作地于出就分对成会可主发年动同工也能下过子说产种面而方后多定行学法所民得经十三之进着等部度家电力里如水化高自二理起小物现实加量都两体制机当使点从业本去把性好应开它合还因由其些然前外天政四日那社义事平形相全表间样与关各重新线内数正心反你明看原又么利比或但质气第向道命此变条只没结解问意建月公无系军很情者最立代想已通并提直题党程展五果料象员革位入常文总次品式活设及管特件长求老头基资边流路级少图山统接知较将组见计别她手角期根论运农指几九区强放决西被干做必战先回则任取据处队南给色光门即保治北造百规热领七海口东导器压志世金增争济阶油思术极交受联什认六共权收证改清己美再采转更单风切打白教速花带安场身车例真务具万每目至达走积示议声报斗完类八离华名确才科张信马节话米整空元况今集温传土许步群广石记需段研界拉林律叫且究观越织装影算低持音众书布复容儿须际商非验连断深难近矿千周委素技备半办青省列习响约支般史感劳便团往酸历市克何除消构府称太准精值号率族维划选标写存候毛亲快效斯院查江型眼王按格养易置派层片始却专状育厂京识适属圆包火住调满县局照参红细引听该铁价严字幕电影视频欢迎测试编码语言翻译"
+    )
+
+    private static let commonTraditionalChars: Set<Character> = Set(
+        "這為個國來們時會發動過說產種面對現開還應從與關點樣經進著體機當實學後無義氣條結問意變無軍情最立題程展總設特長頭邊流級圖統接知較組見計別論運農指區強決幹戰先回則任據處隊給色門保治北導壓誌世金增爭濟階思術極交受聯認權收證改清己美採轉單風切打白教速花帶安場身車例真務具萬每目達積議聲報鬥完類離華名確張信馬節話米整空況集溫傳土許步群廣石記需段研界拉林律叫且究觀越織裝影算低持音眾書布復容兒須際商非驗連斷深難近礦週委素技備辦省列響約支般史感勞便團往酸歷市克除消構府稱準精值號率族維劃選標寫候親快效院查型眼按格養易置層片始卻專狀廠識適屬圓包調滿縣局照參紅細引聽該鐵價嚴字幕電影視歡迎測試編碼語言翻譯"
+    )
+
+    private static let commonCjkChars: Set<Character> = commonSimplifiedChars.union(commonTraditionalChars)
+    private static let commonCjkPunctuation: Set<Character> = Set("，。？！：；、“”‘’（）【】《》—…·「」『』")
+
+    /// Decodes raw subtitle file bytes into a clean UTF-8 `String` supporting:
+    /// UTF-8 (with/without BOM), UTF-16LE/UTF-16BE (with BOM and BOM-less zero-byte heuristic),
+    /// GB18030/GBK, BIG5/BIG5-HKSCS, Shift-JIS, EUC-KR, and Windows-1252/ISO-Latin-1.
+    public static func decodeSubtitleData(_ data: Data) -> String {
+        guard !data.isEmpty else { return "" }
+        let bytes = [UInt8](data)
+
+        // 1. Explicit BOM checks (UTF-8 / UTF-16LE / UTF-16BE)
+        if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+            let payload = data.dropFirst(3)
+            if let decoded = String(data: payload, encoding: .utf8), !decoded.contains("\u{FFFD}") {
+                return stripLeadingBom(decoded)
+            }
+        }
+        if bytes.count >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+            if let decoded = String(data: data.dropFirst(2), encoding: .utf16LittleEndian) {
+                return stripLeadingBom(decoded)
+            }
+        }
+        if bytes.count >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+            if let decoded = String(data: data.dropFirst(2), encoding: .utf16BigEndian) {
+                return stripLeadingBom(decoded)
+            }
+        }
+
+        // 2. Heuristic BOM-less UTF-16LE / UTF-16BE detection
+        let sampleLen = min(bytes.count, 512)
+        if sampleLen >= 4 {
+            var evenZeros = 0
+            var oddZeros = 0
+            var evenCount = 0
+            var oddCount = 0
+            for idx in 0..<sampleLen {
+                if (idx & 1) == 0 {
+                    evenCount += 1
+                    if bytes[idx] == 0 { evenZeros += 1 }
+                } else {
+                    oddCount += 1
+                    if bytes[idx] == 0 { oddZeros += 1 }
+                }
+            }
+            let evenRatio = Double(evenZeros) / Double(max(1, evenCount))
+            let oddRatio = Double(oddZeros) / Double(max(1, oddCount))
+            if oddRatio > 0.25 && evenRatio < 0.05,
+               let decoded = String(data: data, encoding: .utf16LittleEndian)
+            {
+                return stripLeadingBom(decoded)
+            }
+            if evenRatio > 0.25 && oddRatio < 0.05,
+               let decoded = String(data: data, encoding: .utf16BigEndian)
+            {
+                return stripLeadingBom(decoded)
+            }
+        }
+
+        // 3. Strict UTF-8 without replacement characters
+        if let strictUtf8 = String(data: data, encoding: .utf8), !strictUtf8.contains("\u{FFFD}") {
+            return stripLeadingBom(strictUtf8)
+        }
+
+        // 4. Legacy CJK & Latin charsets via CoreFoundation + heuristic scoring
+        let gb18030Enc = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+            )
+        )
+        let big5HkscsEnc = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(CFStringEncodings.big5_HKSCS_1999.rawValue)
+            )
+        )
+        let big5Enc = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(CFStringEncodings.big5.rawValue)
+            )
+        )
+        let eucKrEnc = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(CFStringEncodings.EUC_KR.rawValue)
+            )
+        )
+
+        let candidates: [(encoding: String.Encoding, kind: CandidateCharsetKind)] = [
+            (gb18030Enc, .gb18030),
+            (big5HkscsEnc, .big5),
+            (big5Enc, .big5),
+            (.shiftJIS, .shiftJis),
+            (eucKrEnc, .eucKr),
+            (.windowsCP1252, .latin),
+            (.isoLatin1, .latin),
+        ]
+
+        var bestText: String?
+        var bestScore = Int.min
+        for candidate in candidates {
+            guard let decoded = String(data: data, encoding: candidate.encoding),
+                  !decoded.contains("\u{FFFD}")
+            else { continue }
+            let score = scoreDecodedSubtitleCandidate(decoded, kind: candidate.kind)
+            if score > bestScore {
+                bestScore = score
+                bestText = decoded
+            }
+        }
+
+        if let winner = bestText {
+            return stripLeadingBom(winner)
+        }
+        return stripLeadingBom(String(decoding: data, as: UTF8.self))
+    }
+
+    private static func stripLeadingBom(_ text: String) -> String {
+        if text.hasPrefix("\u{FEFF}") {
+            return String(text.dropFirst())
+        }
+        return text
+    }
+
+    private static func scoreDecodedSubtitleCandidate(_ text: String, kind: CandidateCharsetKind) -> Int {
+        var score = 0
+        if text.contains("-->") { score += 25 }
+        if text.contains("[Script Info]") { score += 25 }
+        if text.contains("[Events]") { score += 25 }
+        if text.contains("Dialogue:") { score += 25 }
+        if text.contains("WEBVTT") { score += 20 }
+
+        var prevHighLatin = false
+        for ch in text {
+            guard let firstScalar = ch.unicodeScalars.first else {
+                prevHighLatin = false
+                continue
+            }
+            let cp = firstScalar.value
+            let isHighLatin = (0x00A0...0x024F).contains(cp)
+            if cp == 0xFFFD {
+                score -= 500
+            } else if (cp < 0x20 && cp != 0x09 && cp != 0x0A && cp != 0x0D)
+                || (0x7F...0x9F).contains(cp)
+                || (0xE000...0xF8FF).contains(cp)
+            {
+                score -= 40
+            } else if commonCjkPunctuation.contains(ch) {
+                score += 5
+            } else if commonCjkChars.contains(ch) {
+                score += 6
+                if kind == .gb18030 && commonSimplifiedChars.contains(ch) && !commonTraditionalChars.contains(ch) {
+                    score += 2
+                } else if kind == .big5 && commonTraditionalChars.contains(ch) && !commonSimplifiedChars.contains(ch) {
+                    score += 2
+                }
+            } else if (0x4E00...0x9FFF).contains(cp) {
+                score += (kind == .gb18030 || kind == .big5) ? 1 : -1
+            } else if (0x3400...0x4DBF).contains(cp) || (0xF900...0xFAFF).contains(cp) {
+                score -= 6
+            } else if (0x3040...0x30FF).contains(cp) {
+                score += (kind == .shiftJis) ? 7 : -5
+            } else if (0xAC00...0xD7AF).contains(cp) {
+                score += (kind == .eucKr) ? 7 : -5
+            } else if (0xFF61...0xFF9F).contains(cp) {
+                score -= 6
+            } else if isHighLatin {
+                if kind == .latin {
+                    score += prevHighLatin ? -6 : 4
+                } else {
+                    score -= 3
+                }
+            } else if (0x0400...0x04FF).contains(cp)
+                || (0x0370...0x03FF).contains(cp)
+                || (0x2500...0x259F).contains(cp)
+            {
+                score -= 8
+            }
+            prevHighLatin = isHighLatin
+        }
+        return score
+    }
+
     public static func parse(_ rawText: String) -> [SubtitleCueItem] {
         let normalized = rawText
             .replacingOccurrences(of: "\u{FEFF}", with: "")
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
+        if normalized.contains("[Script Info]")
+            || normalized.contains("[Events]")
+            || normalized.contains("Dialogue:")
+        {
+            let assCues = parseAss(normalized)
+            if !assCues.isEmpty {
+                return assCues
+            }
+        }
         if normalized.contains("-->") {
             return parseSrtOrVtt(normalized)
-        }
-        if normalized.contains("Dialogue:") {
-            return parseAss(normalized)
         }
         return []
     }
@@ -1702,16 +2464,25 @@ public enum SubtitleDocumentCodec {
 
     public static func activeCue(in cues: [SubtitleCueItem], at positionMs: Int64) -> SubtitleCueItem? {
         guard !cues.isEmpty else { return nil }
+        // Find the last cue whose startMs <= positionMs via binary search, then scan backward
+        // across overlapping cues (e.g. long ASS dialogue overlapping shorter on-screen signs).
         var low = 0
         var high = cues.count - 1
+        var lastStartedIdx = -1
         while low <= high {
             let mid = (low + high) >> 1
-            let cue = cues[mid]
-            if positionMs < cue.startMs {
-                high = mid - 1
-            } else if positionMs > cue.endMs {
+            if cues[mid].startMs <= positionMs {
+                lastStartedIdx = mid
                 low = mid + 1
             } else {
+                high = mid - 1
+            }
+        }
+        guard lastStartedIdx >= 0 else { return nil }
+        let scanFloor = max(0, lastStartedIdx - 64)
+        for idx in stride(from: lastStartedIdx, through: scanFloor, by: -1) {
+            let cue = cues[idx]
+            if positionMs >= cue.startMs && positionMs <= cue.endMs {
                 return cue
             }
         }
@@ -1725,6 +2496,16 @@ public enum SubtitleDocumentCodec {
         var cueSeq = 1
         while idx < lines.count {
             let line = lines[idx].trimmingCharacters(in: .whitespaces)
+            if line == "STYLE" || line == "REGION" || line == "NOTE"
+                || line.hasPrefix("NOTE ") || line.hasPrefix("NOTE\t")
+            {
+                idx += 1
+                while idx < lines.count && !lines[idx].trimmingCharacters(in: .whitespaces).isEmpty {
+                    idx += 1
+                }
+                idx += 1
+                continue
+            }
             if line.contains("-->") {
                 let parts = line.components(separatedBy: "-->")
                 if parts.count >= 2,
@@ -1747,12 +2528,17 @@ public enum SubtitleDocumentCodec {
                             idx -= 1
                             break
                         }
-                        bodyLines.append(stripMarkup(bodyLine))
+                        let stripped = stripMarkup(bodyLine)
+                        if !stripped.isEmpty {
+                            bodyLines.append(stripped)
+                        }
                         idx += 1
                     }
                     let joined = bodyLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                    items.append(SubtitleCueItem(index: cueSeq, startMs: start, endMs: max(start, end), text: joined))
-                    cueSeq += 1
+                    if !joined.isEmpty {
+                        items.append(SubtitleCueItem(index: cueSeq, startMs: start, endMs: max(start, end), text: joined))
+                        cueSeq += 1
+                    }
                 }
             }
             idx += 1
@@ -1777,16 +2563,41 @@ public enum SubtitleDocumentCodec {
                 String(fields[9])
                     .replacingOccurrences(of: "\\N", with: "\n")
                     .replacingOccurrences(of: "\\n", with: "\n")
+                    .replacingOccurrences(of: "\\h", with: " ")
             )
+            guard !dialogue.isEmpty else { continue }
             items.append(SubtitleCueItem(index: seq, startMs: start, endMs: max(start, end), text: dialogue))
             seq += 1
         }
         return items.sorted { $0.startMs < $1.startMs }
     }
 
-    private static func stripMarkup(_ raw: String) -> String {
-        var cleaned = raw.replacingOccurrences(of: #"\{[^}]*\}"#, with: "", options: .regularExpression)
-        cleaned = cleaned.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+    private static let assTagRegex = try? NSRegularExpression(pattern: #"\{[^}]*\}"#, options: [])
+    private static let htmlTagRegex = try? NSRegularExpression(pattern: #"<[^>]+>"#, options: [])
+
+    public static func stripMarkup(_ raw: String) -> String {
+        if raw.isEmpty { return "" }
+        let hasBackslash = raw.contains("\\")
+        let hasBrace = raw.contains("{")
+        let hasAngle = raw.contains("<")
+        if !hasBackslash && !hasBrace && !hasAngle {
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        var cleaned = raw
+        if hasBackslash {
+            cleaned = cleaned
+                .replacingOccurrences(of: "\\N", with: "\n")
+                .replacingOccurrences(of: "\\n", with: "\n")
+                .replacingOccurrences(of: "\\h", with: " ")
+        }
+        if hasBrace, let regex = assTagRegex {
+            let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+            cleaned = regex.stringByReplacingMatches(in: cleaned, options: [], range: range, withTemplate: "")
+        }
+        if hasAngle, let regex = htmlTagRegex {
+            let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+            cleaned = regex.stringByReplacingMatches(in: cleaned, options: [], range: range, withTemplate: "")
+        }
         return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -1923,6 +2734,51 @@ public final class AiSubtitleRefinementService: @unchecked Sendable {
         )
     }
 
+    /// Computes a forward-first sliding-window batch order centered on `priorityPositionMs`
+    /// so the subtitle cues at the user's current playback timestamp are refined on the very first batch.
+    public static func prioritizedBatchSlices(
+        targetIndices: [Int],
+        cues: [SubtitleCueItem],
+        batchSize: Int,
+        priorityPositionMs: Int64
+    ) -> [[Int]] {
+        let safeBatch = max(4, min(batchSize, 40))
+        let totalBatches = (targetIndices.count + safeBatch - 1) / safeBatch
+        guard totalBatches > 0 else { return [] }
+        var batches: [[Int]] = []
+        batches.reserveCapacity(totalBatches)
+        for batchIdx in 0..<totalBatches {
+            let start = batchIdx * safeBatch
+            let end = min(start + safeBatch, targetIndices.count)
+            batches.append(Array(targetIndices[start..<end]))
+        }
+        guard priorityPositionMs > 0, totalBatches > 1 else {
+            return batches
+        }
+        let anchorBatch: Int = {
+            for (bIdx, slice) in batches.enumerated() {
+                if let lastIdx = slice.last, cues.indices.contains(lastIdx),
+                   cues[lastIdx].endMs >= priorityPositionMs
+                {
+                    return bIdx
+                }
+            }
+            return totalBatches - 1
+        }()
+        if anchorBatch == 0 {
+            return batches
+        }
+        var ordered: [[Int]] = []
+        ordered.reserveCapacity(totalBatches)
+        for bIdx in anchorBatch..<totalBatches {
+            ordered.append(batches[bIdx])
+        }
+        for bIdx in stride(from: anchorBatch - 1, through: 0, by: -1) {
+            ordered.append(batches[bIdx])
+        }
+        return ordered
+    }
+
     public func refineSubtitleDocument(
         rawSubtitle: String,
         workTitle: String,
@@ -1931,6 +2787,7 @@ public final class AiSubtitleRefinementService: @unchecked Sendable {
         style: AiSubtitleDisplayStyle,
         videoDurationMs: Int64 = 0,
         batchSize: Int = 24,
+        priorityPositionMs: Int64 = 0,
         isPrivateSpace: Bool = false,
         onBatchProgress: (@Sendable (Int, Int, [SubtitleCueItem]) -> Void)? = nil
     ) async throws -> AiSubtitleRefinementResult {
@@ -1980,15 +2837,17 @@ public final class AiSubtitleRefinementService: @unchecked Sendable {
             )
         }
 
-        let safeBatch = max(4, min(batchSize, 40))
-        let totalBatches = (targetIndices.count + safeBatch - 1) / safeBatch
+        let orderedBatches = Self.prioritizedBatchSlices(
+            targetIndices: targetIndices,
+            cues: working,
+            batchSize: batchSize,
+            priorityPositionMs: priorityPositionMs
+        )
+        let totalBatches = orderedBatches.count
         var refinedCount = 0
 
-        for batchIdx in 0..<totalBatches {
+        for (stepIdx, batchSlice) in orderedBatches.enumerated() {
             try Task.checkCancellation()
-            let start = batchIdx * safeBatch
-            let end = min(start + safeBatch, targetIndices.count)
-            let batchSlice = Array(targetIndices[start..<end])
             let payloadItems: [[String: Any]] = batchSlice.map { idx in
                 ["i": idx, "t": working[idx].text]
             }
@@ -2001,7 +2860,7 @@ public final class AiSubtitleRefinementService: @unchecked Sendable {
             2) 保留专有名词一致性，对白简练符合银幕阅读节奏；
             3) 严格仅输出 JSON 对象：{"items":[{"i":原索引,"t":"精译中文"}]}，严禁输出任何网址或解释。
             """
-            let userPrompt = "影片：\(workTitle) \(episodeName)\n字幕批次(\(batchIdx + 1)/\(totalBatches))：\n\(payloadJson)"
+            let userPrompt = "影片：\(workTitle) \(episodeName)\n字幕批次(\(stepIdx + 1)/\(totalBatches))：\n\(payloadJson)"
             let completion = try await aiService.complete(
                 systemPrompt: sysPrompt,
                 userPrompt: userPrompt,
@@ -2018,7 +2877,7 @@ public final class AiSubtitleRefinementService: @unchecked Sendable {
                     refinedCount += 1
                 }
             }
-            onBatchProgress?(batchIdx + 1, totalBatches, working)
+            onBatchProgress?(stepIdx + 1, totalBatches, working)
         }
 
         let srt = SubtitleDocumentCodec.serializeSrt(working, style: style)

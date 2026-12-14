@@ -6243,16 +6243,34 @@ final class MarcoAppStore: ObservableObject {
     }
   }
 
-  func updateSubscription(id: String, enabled: Bool? = nil, group: String? = nil, isPrivate: Bool? = nil) async {
+  @discardableResult
+  func updateSubscription(
+    id: String,
+    name: String? = nil,
+    url: String? = nil,
+    enabled: Bool? = nil,
+    group: String? = nil,
+    isPrivate: Bool? = nil
+  ) async -> Bool {
     var params: [String: Any] = ["id": id]
+    if let n = name { params["name"] = n }
+    if let u = url { params["url"] = u }
     if let e = enabled { params["enabled"] = e }
     if let g = group { params["group"] = g }
     if let p = isPrivate { params["isPrivate"] = p }
     do {
       let snapshot: MarcoAppSnapshot = try await bridge.call("updateSubscription", params: params)
       applySnapshot(snapshot)
+      if url != nil {
+        showToast("订阅名称与链接已更新")
+        await loadHome(forceRefresh: true)
+      } else if name != nil {
+        showToast("订阅信息已更新")
+      }
+      return true
     } catch {
       showToast("更新订阅失败：\(error.localizedDescription)", isError: true)
+      return false
     }
   }
 
@@ -6264,6 +6282,22 @@ final class MarcoAppStore: ObservableObject {
       await loadHome(forceRefresh: true)
     } catch {
       showToast("删除订阅失败：\(error.localizedDescription)", isError: true)
+    }
+  }
+
+  @discardableResult
+  func deleteSubscriptions(ids: [String]) async -> Bool {
+    let cleaned = ids.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    guard !cleaned.isEmpty else { return false }
+    do {
+      let snapshot: MarcoAppSnapshot = try await bridge.call("deleteSubscriptions", params: ["ids": cleaned])
+      applySnapshot(snapshot)
+      showToast("已删除 \(cleaned.count) 个订阅")
+      await loadHome(forceRefresh: true)
+      return true
+    } catch {
+      showToast("批量删除订阅失败：\(error.localizedDescription)", isError: true)
+      return false
     }
   }
 

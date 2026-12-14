@@ -41,6 +41,13 @@ DUO_CAPTURED_SCREENS = (
     "24_duo_inner_landscape_vertical_dock.png",
 )
 
+MAIN_PLAYER_HUD_PREFIXES = (
+    "iphone_portrait",
+    "iphone_landscape",
+    "ipad_portrait",
+    "ipad_landscape",
+)
+
 
 def _run(
     cmd: list[str],
@@ -301,7 +308,98 @@ def _extract_container_screenshots(
         dst = shots_dir / png.name
         shutil.copy2(png, dst)
         copied.append(dst.name)
+    hud_json = app_shots / f"{prefix}_07_player_hud.json"
+    if hud_json.is_file():
+        shutil.copy2(hud_json, shots_dir / hud_json.name)
     return copied
+
+
+def _is_finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _validate_player_ai_hud_sidecars(
+    shots_dir: Path,
+    prefixes: tuple[str, ...] = MAIN_PLAYER_HUD_PREFIXES,
+) -> tuple[dict[str, dict[str, object]], list[str]]:
+    checks: dict[str, dict[str, object]] = {}
+    hud_failures: list[str] = []
+
+    for prefix in prefixes:
+        fname = f"{prefix}_07_player_hud.json"
+        path = shots_dir / fname
+        if not path.is_file():
+            checks[prefix] = {
+                "file": fname,
+                "exists": False,
+                "ok": False,
+                "errors": ["missing sidecar JSON"],
+            }
+            hud_failures.append(f"{fname}: missing sidecar JSON")
+            continue
+
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            err = f"invalid JSON ({exc})"
+            checks[prefix] = {
+                "file": fname,
+                "exists": True,
+                "ok": False,
+                "errors": [err],
+            }
+            hud_failures.append(f"{fname}: {err}")
+            continue
+
+        if not isinstance(payload, dict):
+            err = "JSON root must be an object"
+            checks[prefix] = {
+                "file": fname,
+                "exists": True,
+                "ok": False,
+                "errors": [err],
+            }
+            hud_failures.append(f"{fname}: {err}")
+            continue
+
+        errors: list[str] = []
+        ai_width = payload.get("ai_width")
+        ai_height = payload.get("ai_height")
+        center_y_delta = payload.get("center_y_delta")
+        ai_mid_x = payload.get("ai_mid_x")
+        lock_mid_x = payload.get("lock_mid_x")
+        ai_hidden = payload.get("ai_hidden")
+        shows_menu = payload.get("shows_menu_as_primary_action")
+        has_menu = payload.get("has_menu_mounted")
+
+        if not _is_finite_number(ai_width) or abs(float(ai_width) - 44.0) > 0.5:
+            errors.append(f"ai_width={ai_width!r} outside 44.0 +/- 0.5")
+        if not _is_finite_number(ai_height) or abs(float(ai_height) - 44.0) > 0.5:
+            errors.append(f"ai_height={ai_height!r} outside 44.0 +/- 0.5")
+        if not _is_finite_number(center_y_delta) or float(center_y_delta) > 1.0:
+            errors.append(f"center_y_delta={center_y_delta!r} > 1.0")
+        if not (_is_finite_number(ai_mid_x) and _is_finite_number(lock_mid_x)):
+            errors.append(f"invalid midX values ai_mid_x={ai_mid_x!r}, lock_mid_x={lock_mid_x!r}")
+        elif float(ai_mid_x) <= float(lock_mid_x):
+            errors.append(f"ai_mid_x ({ai_mid_x}) must be > lock_mid_x ({lock_mid_x})")
+        if ai_hidden is not False:
+            errors.append(f"ai_hidden={ai_hidden!r} (expected False)")
+        if shows_menu is not True:
+            errors.append(f"shows_menu_as_primary_action={shows_menu!r} (expected True)")
+        if has_menu is not True:
+            errors.append(f"has_menu_mounted={has_menu!r} (expected True)")
+
+        checks[prefix] = {
+            "file": fname,
+            "exists": True,
+            "ok": not errors,
+            "errors": errors,
+            "payload": payload,
+        }
+        if errors:
+            hud_failures.append(f"{fname}: {'; '.join(errors)}")
+
+    return checks, hud_failures
 
 
 def _run_cold_start_smoke(
@@ -520,7 +618,7 @@ def main() -> int:
     )
     ipad_land_extracted = _extract_container_screenshots(env, ipad_udid, "ipad_landscape", shots_dir)
 
-    # Step 4b: Pass 5 — iPhone Duo Full Posture Pass (Outer Vertical Dock + Inner Landscape Vertical Dock + Book 780x820 + Tabletop + Folded)
+    # Step 4b: Pass 5 — iPhone Duo Full Posture Pass (Outer Compact Dock + Inner Landscape Top Capsule + Book 780x820 + Tabletop + Folded)
     # Executed on the 820x1180 canvas with forced .phone trait override + MARCO_SIM_POSTURE=duoBookFolded
     # so 440x600, 820x740, and 780x820 Duo windows fit natively inside physical simulator framebuffer bounds.
     time.sleep(2.0)
@@ -575,6 +673,11 @@ def main() -> int:
                 f"{fname} (expected landscape width > height, got {info['width']}x{info['height']})"
             )
 
+    player_ai_hud_checks, player_ai_hud_failures = _validate_player_ai_hud_sidecars(
+        shots_dir,
+        MAIN_PLAYER_HUD_PREFIXES,
+    )
+
     report = {
         "host_arch": platform.machine(),
         "macos_version": platform.mac_ver()[0],
@@ -620,6 +723,8 @@ def main() -> int:
         "expected_screenshot_count": len(expected_pngs),
         "actual_screenshot_count": len(screenshots_meta),
         "missing_or_invalid_screenshots": missing_or_invalid,
+        "player_ai_hud_checks": player_ai_hud_checks,
+        "player_ai_hud_failures": player_ai_hud_failures,
         "screenshots": screenshots_meta,
     }
     report_path = out_dir / "simulator-report.json"
@@ -647,6 +752,8 @@ def main() -> int:
         failures.append(f"New MarcoMovieIOS crash reports detected: {new_crashes}")
     if missing_or_invalid:
         failures.append(f"Missing or invalid screenshots: {missing_or_invalid}")
+    if player_ai_hud_failures:
+        failures.append(f"Player 07_player AI HUD checks failed: {player_ai_hud_failures}")
 
     if failures:
         for msg in failures:

@@ -47,8 +47,7 @@ final class TvDialogFocusCoordinator {
                 String originTag,
                 int originGeneration) {
             this.dialogRef = new WeakReference<>(dialog);
-            this.parentDialogRef =
-                    parentDialog == null ? null : new WeakReference<>(parentDialog);
+            this.parentDialogRef = parentDialog == null ? null : new WeakReference<>(parentDialog);
             this.originViewRef = originView == null ? null : new WeakReference<>(originView);
             this.originTag = originTag == null ? "" : originTag;
             this.originGeneration = originGeneration;

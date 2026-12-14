@@ -22,6 +22,11 @@ import java.util.concurrent.Future;
 final class SourceController {
     static final int MAX_CACHED_ENGINES_TV = 14;
     static final int MAX_CACHED_ENGINES_MOBILE = 24;
+    // A live player or account dialog may finish using its existing engine. Reload it on the
+    // first lookup after that use ends; a source with the same key in a later config is distinct.
+    private static final java.util.Map<SourceEngine, Boolean> pendingAccountReload =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
     private static final java.util.concurrent.ExecutorService CLOSE_EXECUTOR =
             java.util.concurrent.Executors.newSingleThreadExecutor(
                     r -> {
@@ -85,9 +90,7 @@ final class SourceController {
                 || HttpT4Engine.eligible(s)
                 || s.supported()
                 || (a.prefs.getBoolean(Prefs.EXPERIMENTAL_CSP, true)
-                        && ((CspEngine.eligible(s)
-                                        && ((s.jar != null && !s.jar.isEmpty())
-                                                || (cfg != null && !cfg.spider.isEmpty())))
+                        && ((CspEngine.eligible(s) && !s.primaryJar(cfg).isEmpty())
                                 || ((JsEngine.eligible(s) || DrpyEngine.eligible(s))
                                         && cfg != null)));
     }
@@ -98,9 +101,7 @@ final class SourceController {
                 && (CspEngine.eligible(s) || JsEngine.eligible(s) || DrpyEngine.eligible(s))) {
             return "该线路依赖扩展插件支持，请先在设置中开启“启用来源扩展”。";
         }
-        if (CspEngine.eligible(s)
-                && (s.jar == null || s.jar.isEmpty())
-                && (cfg == null || cfg.spider == null || cfg.spider.isEmpty())) {
+        if (CspEngine.eligible(s) && s.primaryJar(cfg).isEmpty()) {
             return "该线路缺少独立 JAR 或配置级 spider，暂时无法加载。";
         }
         return "该线路类型暂不支持或缺少运行依赖，可点击“编辑线路”检查配置。";
@@ -120,29 +121,15 @@ final class SourceController {
         synchronized (a) {
             a.engineEpoch++;
             if (a.engines.isEmpty()) return 0;
-            boolean playing = a.player != null || (a.current != null && a.current.player);
-            String activeSiteKey =
-                    a.prefs != null ? a.prefs.getString(Prefs.SELECTED_SITE, "") : "";
-            String configCenterKey =
-                    a.prefs != null ? a.prefs.getString(Prefs.ACCOUNT_CONFIG_CENTER_KEY, "") : "";
-            boolean accountOpen = a.accountDialog != null && a.accountDialog.isShowing();
             java.util.Iterator<java.util.Map.Entry<String, SourceEngine>> it =
                     a.engines.entrySet().iterator();
             while (it.hasNext()) {
                 java.util.Map.Entry<String, SourceEngine> entry = it.next();
                 String key = entry.getKey();
-                if (playing && key.equals(activeSiteKey)) continue;
-                if (accountOpen && key.equals(configCenterKey)) continue;
-                Cms.Site matched = null;
-                if (a.config != null && a.config.sites != null) {
-                    for (Cms.Site s : a.config.sites) {
-                        if (s != null && key.equals(s.key)) {
-                            matched = s;
-                            break;
-                        }
-                    }
+                if (accountEngineInUse(a, key)) {
+                    pendingAccountReload.put(entry.getValue(), Boolean.TRUE);
+                    continue;
                 }
-                if (accountOpen && isDedicatedConfigSite(matched)) continue;
                 evicted.add(entry.getValue());
                 it.remove();
             }
@@ -153,28 +140,51 @@ final class SourceController {
         return evicted.size();
     }
 
+    private static boolean accountEngineInUse(MainActivity a, String key) {
+        if (a.player != null || (a.current != null && a.current.player)) {
+            String playingKey =
+                    a.playbackControls != null && a.playbackControls.site != null
+                            ? a.playbackControls.site.key
+                            : a.prefs != null ? a.prefs.getString(Prefs.SELECTED_SITE, "") : "";
+            if (key.equals(playingKey)) return true;
+        }
+        if (a.accountDialog == null || !a.accountDialog.isShowing()) return false;
+        if (a.prefs != null && key.equals(a.prefs.getString(Prefs.ACCOUNT_CONFIG_CENTER_KEY, "")))
+            return true;
+        if (a.config != null && a.config.sites != null) {
+            for (Cms.Site site : a.config.sites) {
+                if (site != null && key.equals(site.key)) return isDedicatedConfigSite(site);
+            }
+        }
+        return false;
+    }
+
     static SourceEngine engine(MainActivity a, Cms.Site s, TvSearchContext context)
             throws Exception {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
         final Cms.Config snapshot;
         final int epoch;
-        SourceEngine wedgedToClose = null;
+        SourceEngine retired = null;
         synchronized (a) {
             if (context != null && !context.matches(a.config, a.privateMode, a.engineEpoch))
                 throw new IOException("搜索上下文已失效");
             SourceEngine existing = a.engines.get(s.key);
-            if (existing instanceof QueuedSourceEngine
-                    && ((QueuedSourceEngine) existing).isWedged()) {
+            if (existing != null
+                    && ((existing instanceof QueuedSourceEngine
+                                    && ((QueuedSourceEngine) existing).isWedged())
+                            || (pendingAccountReload.containsKey(existing)
+                                    && !accountEngineInUse(a, s.key)))) {
+                pendingAccountReload.remove(existing);
                 a.engines.remove(s.key);
-                wedgedToClose = existing;
+                retired = existing;
                 existing = null;
             }
             if (existing != null) return existing;
             snapshot = a.config;
             epoch = a.engineEpoch;
         }
-        if (wedgedToClose != null) {
-            closeEnginesAsync(java.util.Collections.singletonList(wedgedToClose));
+        if (retired != null) {
+            closeEnginesAsync(java.util.Collections.singletonList(retired));
         }
         return a.engineInitializations.get(
                 epoch + ":" + s.key,
@@ -595,8 +605,7 @@ final class SourceController {
         }
         if (source == null) return;
         if (a.detailPrefetch != null && !a.detailPrefetch.isDone()) return;
-        if (video.lines != null
-                && !video.lines.isEmpty()
+        if (Cms.hasReadyLines(video)
                 && video.description != null
                 && !video.description.trim().isEmpty()) return;
         final int epoch = a.engineEpoch;
@@ -610,10 +619,9 @@ final class SourceController {
                         () -> {
                             try {
                                 if (a.detailCache.get(key) != null) return;
-                                String disk = readDetailDiskCache(a, site, id);
-                                if (disk != null
-                                        && epoch == a.engineEpoch
-                                        && !Cms.listing(disk).videos.isEmpty()) {
+                                String disk =
+                                        usableDetailResponse(readDetailDiskCache(a, site, id));
+                                if (disk != null && epoch == a.engineEpoch) {
                                     a.detailCache.put(key, disk);
                                     return;
                                 }
@@ -621,7 +629,9 @@ final class SourceController {
                                         a.detailFlights.get(
                                                 key,
                                                 () -> {
-                                                    String cached = a.detailCache.get(key);
+                                                    String cached =
+                                                            usableDetailResponse(
+                                                                    a.detailCache.get(key));
                                                     if (cached != null) return cached;
                                                     long[] phases = new long[2];
                                                     String fetched =
@@ -630,9 +640,8 @@ final class SourceController {
                                                                     () -> source.detail(id));
                                                     if (fetched != null
                                                             && epoch == a.engineEpoch
-                                                            && !Cms.listing(fetched)
-                                                                    .videos
-                                                                    .isEmpty()) {
+                                                            && usableDetailResponse(fetched)
+                                                                    != null) {
                                                         a.detailCache.put(key, fetched);
                                                         if (!privateAtStart && !a.privateMode) {
                                                             writeDetailDiskCache(
@@ -646,12 +655,16 @@ final class SourceController {
                         });
     }
 
-    private static boolean hasPlayableDetailLines(Cms.Video video) {
-        if (video == null || video.lines == null) return false;
-        for (Cms.Line line : video.lines) {
-            if (line != null && line.episodes != null && !line.episodes.isEmpty()) return true;
+    static String usableDetailResponse(String raw) {
+        if (raw == null) return null;
+        try {
+            Cms.Listing listing = Cms.listing(raw);
+            return !listing.videos.isEmpty() && Cms.hasReadyLines(listing.videos.get(0))
+                    ? raw
+                    : null;
+        } catch (Exception invalid) {
+            return null;
         }
-        return false;
     }
 
     static void loadDetail(
@@ -665,6 +678,16 @@ final class SourceController {
             String id,
             MainActivity.Done<Cms.Video> done,
             MainActivity.Done<Throwable> onError) {
+        loadDetail(a, site, id, done, onError, false);
+    }
+
+    static void loadDetail(
+            MainActivity a,
+            Cms.Site site,
+            String id,
+            MainActivity.Done<Cms.Video> done,
+            MainActivity.Done<Throwable> onError,
+            boolean refresh) {
         final int ticket = a.generation, epoch = a.engineEpoch;
         final TvSearchContext detailContext =
                 new TvSearchContext(a.config, a.privateMode, a.engineEpoch);
@@ -677,27 +700,19 @@ final class SourceController {
                             try {
                                 timing.dispatched = SystemClock.elapsedRealtime();
                                 final boolean skipDetailCache =
-                                        site != null && site.isNetdiskSite();
-                                String raw = skipDetailCache ? null : a.detailCache.get(key);
-                                if (raw != null) {
-                                    Cms.Listing memListing = Cms.listing(raw);
-                                    if (memListing.videos.isEmpty()
-                                            || !hasPlayableDetailLines(memListing.videos.get(0))) {
-                                        raw = null;
-                                    }
-                                }
+                                        refresh || site != null && site.isNetdiskSite();
+                                String raw =
+                                        skipDetailCache
+                                                ? null
+                                                : usableDetailResponse(a.detailCache.get(key));
                                 if (raw == null && !skipDetailCache) {
-                                    String disk = readDetailDiskCache(a, site, id);
+                                    String disk =
+                                            usableDetailResponse(readDetailDiskCache(a, site, id));
                                     if (disk != null) {
-                                        Cms.Listing diskListing = Cms.listing(disk);
-                                        if (!diskListing.videos.isEmpty()
-                                                && hasPlayableDetailLines(
-                                                        diskListing.videos.get(0))) {
-                                            raw = disk;
-                                            if (detailContext.matches(
-                                                    a.config, a.privateMode, a.engineEpoch)) {
-                                                a.detailCache.put(key, disk);
-                                            }
+                                        raw = disk;
+                                        if (detailContext.matches(
+                                                a.config, a.privateMode, a.engineEpoch)) {
+                                            a.detailCache.put(key, disk);
                                         }
                                     }
                                 }
@@ -706,12 +721,14 @@ final class SourceController {
                                     final long[] phases = new long[2];
                                     raw =
                                             a.detailFlights.get(
-                                                    key,
+                                                    refresh ? "manual-refresh:" + key : key,
                                                     () -> {
                                                         String cached =
                                                                 skipDetailCache
                                                                         ? null
-                                                                        : a.detailCache.get(key);
+                                                                        : usableDetailResponse(
+                                                                                a.detailCache.get(
+                                                                                        key));
                                                         if (cached != null) return cached;
                                                         SourceEngine source =
                                                                 engine(a, site, detailContext);
@@ -741,7 +758,7 @@ final class SourceController {
                                 }
                                 if (!timing.cached
                                         && (site == null || !site.isNetdiskSite())
-                                        && hasPlayableDetailLines(video)
+                                        && Cms.hasReadyLines(video)
                                         && detailContext.matches(
                                                 a.config, a.privateMode, a.engineEpoch)) {
                                     a.detailCache.put(key, raw);
@@ -1271,7 +1288,7 @@ final class SourceController {
                 a.showLanProxyConfigQr(qrText, title);
                 return true;
             }
-            if (NetdiskQrBubble.tryShowForStructuredAction(a, title, msg, qrImgUrl, qrText)) {
+            if (NetdiskQrBubble.tryShowForStructuredAction(a, site, title, msg, qrImgUrl, qrText)) {
                 return true;
             }
             android.widget.LinearLayout box = a.vertical();
@@ -1465,6 +1482,7 @@ final class SourceController {
             Intent intent = new Intent(action);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
             intent.setType("*/*");
+            if (requestCode == 41) intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
             android.content.pm.ResolveInfo ri = a.getPackageManager().resolveActivity(intent, 0);
             if (ri == null
                     || ri.activityInfo == null
@@ -2325,11 +2343,8 @@ final class SourceController {
             }
             return;
         }
-        if ((request == 41 || request == 47)
-                && result == Activity.RESULT_OK
-                && data != null
-                && data.getData() != null) {
-            importLocalUri(a, data.getData(), request == 47);
+        if ((request == 41 || request == 47) && result == Activity.RESULT_OK && data != null) {
+            TvLocalSourceImporter.importSelection(a, data, request == 47);
         }
     }
 
@@ -2632,28 +2647,70 @@ final class SourceController {
 
         if (a.config != null) {
             try {
-                List<LiveCatalog.Source> embedded = LiveCatalog.sources(a.config.raw, a.configOrigin);
-                if (!embedded.isEmpty()) panel.addView(liveDialogAction(a, "管理订阅自带直播源", false, () -> {
-                    LinearLayout feedList = a.vertical();
-                    for (LiveCatalog.Source feed : embedded) {
-                        String id = LiveController.liveFeedId(feed);
-                        android.widget.Button choice = a.navButton("", "feed-" + id, () -> {});
-                        Runnable label = () -> choice.setText((a.prefs.getStringSet(Prefs.TV_DISABLED_LIVE_FEEDS,
-                                java.util.Collections.emptySet()).contains(id) ? "已停用 · " : "已启用 · ") + feed.owner + " · " + feed.name);
-                        label.run();
-                        choice.setOnClickListener(v -> {
-                            java.util.Set<String> disabled = new java.util.HashSet<>(a.prefs.getStringSet(
-                                    Prefs.TV_DISABLED_LIVE_FEEDS, java.util.Collections.emptySet()));
-                            if (!disabled.remove(id)) disabled.add(id);
-                            a.prefs.edit().putStringSet(Prefs.TV_DISABLED_LIVE_FEEDS, disabled).apply();
-                            LiveController.invalidateFeedCache();
-                            label.run();
-                        });
-                        feedList.addView(choice);
-                    }
-                    new AppDialog.Builder(a).setTitle("订阅自带直播源").setView(feedList).setPositiveButton("完成", null).show();
-                }));
-            } catch (Exception ignored) { }
+                List<LiveCatalog.Source> embedded =
+                        LiveCatalog.sources(a.config.raw, a.configOrigin);
+                if (!embedded.isEmpty())
+                    panel.addView(
+                            liveDialogAction(
+                                    a,
+                                    "管理订阅自带直播源",
+                                    false,
+                                    () -> {
+                                        LinearLayout feedList = a.vertical();
+                                        for (LiveCatalog.Source feed : embedded) {
+                                            String id = LiveController.liveFeedId(feed);
+                                            android.widget.Button choice =
+                                                    a.navButton("", "feed-" + id, () -> {});
+                                            Runnable label =
+                                                    () ->
+                                                            choice.setText(
+                                                                    (a.prefs
+                                                                                            .getStringSet(
+                                                                                                    Prefs
+                                                                                                            .TV_DISABLED_LIVE_FEEDS,
+                                                                                                    java
+                                                                                                            .util
+                                                                                                            .Collections
+                                                                                                            .emptySet())
+                                                                                            .contains(
+                                                                                                    id)
+                                                                                    ? "已停用 · "
+                                                                                    : "已启用 · ")
+                                                                            + feed.owner
+                                                                            + " · "
+                                                                            + feed.name);
+                                            label.run();
+                                            choice.setOnClickListener(
+                                                    v -> {
+                                                        java.util.Set<String> disabled =
+                                                                new java.util.HashSet<>(
+                                                                        a.prefs.getStringSet(
+                                                                                Prefs
+                                                                                        .TV_DISABLED_LIVE_FEEDS,
+                                                                                java.util
+                                                                                        .Collections
+                                                                                        .emptySet()));
+                                                        if (!disabled.remove(id)) disabled.add(id);
+                                                        a.prefs
+                                                                .edit()
+                                                                .putStringSet(
+                                                                        Prefs
+                                                                                .TV_DISABLED_LIVE_FEEDS,
+                                                                        disabled)
+                                                                .apply();
+                                                        LiveController.invalidateFeedCache();
+                                                        label.run();
+                                                    });
+                                            feedList.addView(choice);
+                                        }
+                                        new AppDialog.Builder(a)
+                                                .setTitle("订阅自带直播源")
+                                                .setView(feedList)
+                                                .setPositiveButton("完成", null)
+                                                .show();
+                                    }));
+            } catch (Exception ignored) {
+            }
         }
         String epgCur = a.prefs.getString(Prefs.LIVE_EPG_URL, "");
         panel.addView(
@@ -2997,167 +3054,6 @@ final class SourceController {
             a.prefs.edit().putString(Prefs.SELECTED_SITE, incoming.sites.get(0).key).apply();
         }
         saveConfig(a, merged, a.configOrigin, false);
-    }
-
-    static void importLocalUri(MainActivity a, Uri uri, boolean preferLive) {
-        a.toast("正在读取本地文件…");
-        a.worker.execute(
-                () -> {
-                    try {
-                        String displayName = "imported";
-                        try (android.database.Cursor cursor =
-                                a.getContentResolver()
-                                        .query(
-                                                uri,
-                                                new String[] {
-                                                    android.provider.OpenableColumns.DISPLAY_NAME
-                                                },
-                                                null,
-                                                null,
-                                                null)) {
-                            if (cursor != null && cursor.moveToFirst()) {
-                                String n = cursor.getString(0);
-                                if (n != null && !n.trim().isEmpty()) displayName = n.trim();
-                            }
-                        } catch (Exception ignored) {
-                        }
-                        byte[] rawBytes;
-                        try (InputStream in = a.getContentResolver().openInputStream(uri);
-                                java.io.ByteArrayOutputStream bos =
-                                        new java.io.ByteArrayOutputStream()) {
-                            byte[] buf = new byte[8192];
-                            int n;
-                            while ((n = in.read(buf)) != -1) {
-                                if (bos.size() + n > 28 * 1024 * 1024)
-                                    throw new IOException("本地文件超过 28 MB 大小限制");
-                                bos.write(buf, 0, n);
-                            }
-                            rawBytes = bos.toByteArray();
-                        }
-                        String lowerName = displayName.toLowerCase(java.util.Locale.ROOT);
-                        boolean isZip =
-                                lowerName.endsWith(".zip")
-                                        || (rawBytes.length >= 4
-                                                && (rawBytes[0] & 0xff) == 0x50
-                                                && (rawBytes[1] & 0xff) == 0x4b
-                                                && (rawBytes[2] & 0xff) == 0x03
-                                                && (rawBytes[3] & 0xff) == 0x04);
-                        if (isZip && !lowerName.endsWith(".jar")) {
-                            LocalSourcePackage pkg =
-                                    LocalSourcePackage.open(a.getFilesDir(), rawBytes);
-                            a.ui.post(
-                                    () -> {
-                                        try {
-                                            applyLocalPackage(a, pkg);
-                                        } catch (Exception ex) {
-                                            a.toast("保存本地包配置失败：" + a.message(ex));
-                                        }
-                                    });
-                            return;
-                        }
-                        String text = Cms.document(rawBytes);
-                        if (preferLive
-                                || lowerName.endsWith(".m3u")
-                                || lowerName.endsWith(".m3u8")
-                                || lowerName.endsWith(".txt")) {
-                            try {
-                                LiveCatalog.Catalog cat = LiveCatalog.parse(text, "", null);
-                                String suffix = LiveQualityPolicy.metricKey(text);
-                                if (suffix.length() > 8) suffix = suffix.substring(0, 8);
-                                java.io.File liveFile =
-                                        new java.io.File(
-                                                a.getFilesDir(), "custom_live_" + suffix + ".txt");
-                                try (java.io.OutputStream out =
-                                        new java.io.FileOutputStream(liveFile)) {
-                                    out.write(text.getBytes("UTF-8"));
-                                }
-                                final String liveUrl = Cms.fileUri(liveFile);
-                                final int count = cat.channelCount();
-                                final String liveName = displayName + " (" + count + "台)";
-                                a.ui.post(
-                                        () -> {
-                                            upsertCustomLiveSource(a, liveName, liveUrl);
-                                            a.toast("直播源添加成功（共 " + count + " 个频道）");
-                                            if (!a.isTvDevice()) MobileShell.show(a);
-                                            else a.refresh();
-                                        });
-                                return;
-                            } catch (Exception liveErr) {
-                                if (preferLive) throw liveErr;
-                            }
-                        }
-                        if (lowerName.endsWith(".js")
-                                || lowerName.endsWith(".mjs")
-                                || lowerName.endsWith(".py")
-                                || Cms.looksLikeJsSpider(text, displayName)
-                                || Cms.looksLikePySpider(text, displayName)) {
-                            java.io.File spiderDir =
-                                    new java.io.File(a.getFilesDir(), "local_spiders");
-                            if (!spiderDir.exists()) spiderDir.mkdirs();
-                            String safeName =
-                                    displayName.replaceAll("[^A-Za-z0-9._\\-\\u4e00-\\u9fa5]", "_");
-                            java.io.File savedFile = new java.io.File(spiderDir, safeName);
-                            try (java.io.OutputStream out =
-                                    new java.io.FileOutputStream(savedFile)) {
-                                out.write(text.getBytes("UTF-8"));
-                            }
-                            String fileOrigin = Cms.fileUri(savedFile);
-                            Cms.Config singleCfg = Cms.parseConfig(text, fileOrigin);
-                            a.ui.post(
-                                    () -> {
-                                        try {
-                                            mergeOrSaveConfig(a, singleCfg, fileOrigin, true);
-                                            a.toast("已导入扩展片源：" + singleCfg.sites.get(0).name);
-                                        } catch (Exception ex) {
-                                            a.toast("保存扩展片源失败：" + a.message(ex));
-                                        }
-                                    });
-                            return;
-                        }
-                        final String finalOrigin =
-                                uri == null
-                                        ? ""
-                                        : Cms.localImportOrigin(uri.getScheme(), uri.toString());
-                        try {
-                            Cms.Config parsed =
-                                    Cms.parseConfig(
-                                            text, finalOrigin.isEmpty() ? null : finalOrigin);
-                            a.ui.post(
-                                    () -> {
-                                        try {
-                                            saveConfig(a, parsed, finalOrigin);
-                                        } catch (Exception ex) {
-                                            a.toast("保存配置失败：" + a.message(ex));
-                                        }
-                                    });
-                        } catch (Exception configErr) {
-                            // Fallback: check if the JSON/text file is actually a live channel list
-                            try {
-                                LiveCatalog.Catalog cat = LiveCatalog.parse(text, "", null);
-                                java.io.File liveFile =
-                                        new java.io.File(a.getFilesDir(), "custom_live.txt");
-                                try (java.io.OutputStream out =
-                                        new java.io.FileOutputStream(liveFile)) {
-                                    out.write(text.getBytes("UTF-8"));
-                                }
-                                final String liveUrl = Cms.fileUri(liveFile);
-                                final int count = cat.channelCount();
-                                a.ui.post(
-                                        () -> {
-                                            upsertCustomLiveSource(
-                                                    a, "本地直播 (" + count + "台)", liveUrl);
-                                            a.toast("已识别并添加直播源（共 " + count + " 个频道）");
-                                            if (!a.isTvDevice()) MobileShell.show(a);
-                                            else a.refresh();
-                                        });
-                            } catch (Exception ignored) {
-                                throw configErr;
-                            }
-                        }
-                    } catch (Exception e) {
-                        a.ui.post(() -> a.toast("文件读取失败：" + a.message(e)));
-                    }
-                });
     }
 
     static void applyLocalPackage(MainActivity a, LocalSourcePackage pkg) throws Exception {

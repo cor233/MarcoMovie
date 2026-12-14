@@ -212,6 +212,37 @@ class EmbyLibrary {
     return '';
   }
 
+  static const String _clientName = 'MarcoMovie';
+  static const String _clientVersion = '1.0.0';
+  static String get _deviceName =>
+      Platform.isMacOS ? 'macOS' : Platform.operatingSystem;
+
+  static Map<String, String> _embyClientMetaHeaders(String device) => {
+        'X-Emby-Client': _clientName,
+        'X-Emby-Device-Name': _deviceName,
+        'X-Emby-Device-Id': device,
+        'X-Emby-Client-Version': _clientVersion,
+      };
+
+  static String _buildEmbyAuthHeader(String device, {String token = ''}) =>
+      'MediaBrowser Client="$_clientName", Device="$_deviceName", DeviceId="$device", Version="$_clientVersion"${token.isNotEmpty ? ', Token="$token"' : ''}';
+
+  static String _sanitizeErrorBody(List<int> bytes) {
+    if (bytes.isEmpty) return '';
+    final raw = utf8.decode(bytes, allowMalformed: true);
+    final noTags = raw.replaceAll(RegExp(r'<[^>]*>'), ' ');
+    final compact = noTags.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (compact.length <= 160) return compact;
+    return '${compact.substring(0, 160)}…';
+  }
+
+  static bool _isPlainHttpToHttpsPort400(int statusCode, String bodySnippet) {
+    if (statusCode != 400) return false;
+    final lower = bodySnippet.toLowerCase();
+    return lower.contains('plain http request was sent to https port') ||
+        (lower.contains('http request') && lower.contains('https port'));
+  }
+
   static Future<SubscriptionEntry> login(
     String address,
     String username,
@@ -246,19 +277,61 @@ class EmbyLibrary {
     Uri activeBase = candidateBases.first;
     Map<String, dynamic>? authJson;
     Object? lastErr;
+    Object? preferredErr;
+    Future<(Uri, Map<String, dynamic>)> tryAuthenticate(Uri candidate) async {
+      final attempt = EmbyLibrary._(candidate, '', '', device);
+      final payload = {'Username': username.trim(), 'Pw': password};
+      try {
+        return await attempt._apiWithResolvedBase(
+          '/Users/AuthenticateByName',
+          body: payload,
+        );
+      } catch (e) {
+        if (e is HttpException && e.message.contains('Emby HTTP 400')) {
+          if (_isPlainHttpToHttpsPort400(400, e.message) &&
+              candidate.scheme == 'http') {
+            final httpsCandidate = candidate.replace(scheme: 'https');
+            final httpsAttempt = EmbyLibrary._(httpsCandidate, '', '', device);
+            try {
+              return await httpsAttempt._apiWithResolvedBase(
+                '/Users/AuthenticateByName',
+                body: payload,
+              );
+            } catch (_) {
+              throw StateError(
+                '该端口已启用 HTTPS（${httpsCandidate.host}:${_effectivePort(httpsCandidate)}），请切换为 HTTPS 后重试',
+              );
+            }
+          }
+          // Emby 4.10 / reverse proxies may reject standard `Authorization: MediaBrowser ...`
+          // or expect client metadata in query params (matching Emby Web / native clients).
+          return attempt._apiWithResolvedBase(
+            '/Users/AuthenticateByName',
+            params: _embyClientMetaHeaders(device),
+            body: payload,
+            omitStandardAuthorization: true,
+          );
+        }
+        rethrow;
+      }
+    }
+
     for (final candidate in candidateBases) {
       try {
-        final attempt = EmbyLibrary._(candidate, '', '', device);
-        final res = await attempt._apiWithResolvedBase(
-          '/Users/AuthenticateByName',
-          body: {'Username': username.trim(), 'Pw': password},
-        );
+        final res = await tryAuthenticate(candidate);
         activeBase = res.$1;
         authJson = res.$2;
         break;
       } catch (e) {
         lastErr = e;
-        if (e is StateError && e.message.contains('拒绝访问')) rethrow;
+        if (preferredErr == null &&
+            !(e is HttpException && e.message.startsWith('Emby HTTP 404'))) {
+          preferredErr = e;
+        }
+        if (e is StateError &&
+            (e.message.contains('拒绝访问') || e.message.contains('已启用 HTTPS'))) {
+          rethrow;
+        }
         if ((e is HandshakeException || e is TlsException) &&
             candidate.scheme == 'https') {
           final hint = await _probeHttpEmbyHint(candidate);
@@ -270,8 +343,9 @@ class EmbyLibrary {
       }
     }
     if (authJson == null) {
-      if (lastErr != null) {
-        Error.throwWithStackTrace(lastErr, StackTrace.current);
+      final err = preferredErr ?? lastErr;
+      if (err != null) {
+        Error.throwWithStackTrace(err, StackTrace.current);
       }
       throw StateError('无法连接到 Emby 服务器');
     }
@@ -372,6 +446,7 @@ class EmbyLibrary {
     String path, {
     Map<String, String>? params,
     Map? body,
+    bool omitStandardAuthorization = false,
   }) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
     final deadline = Timer(
@@ -383,18 +458,27 @@ class EmbyLibrary {
       var target = _url(path, params);
       final method = body == null ? 'GET' : 'POST';
       final bodyBytes = body == null ? null : utf8.encode(jsonEncode(body));
-      final authHeader =
-          'MediaBrowser Client="Marco Movie", Device="${Platform.operatingSystem}", DeviceId="$device", Version="1.0.0"${token.isNotEmpty ? ', Token="$token"' : ''}';
+      final authHeader = _buildEmbyAuthHeader(device, token: token);
+      final metaHeaders = _embyClientMetaHeaders(device);
       for (var hop = 0; hop < 6; hop++) {
         final r = await client.openUrl(method, target);
         r.followRedirects = false;
         r.headers.set('Accept', 'application/json');
-        r.headers.set('User-Agent', 'MarcoMovie/1.0');
-        r.headers.set('Authorization', authHeader);
+        r.headers.set('User-Agent', '$_clientName/$_clientVersion');
+        metaHeaders.forEach(r.headers.set);
+        if (!omitStandardAuthorization) {
+          r.headers.set('Authorization', authHeader);
+        }
         r.headers.set('X-Emby-Authorization', authHeader);
         if (token.isNotEmpty) r.headers.set('X-Emby-Token', token);
         if (bodyBytes != null) {
-          r.headers.contentType = ContentType.json;
+          // Set explicit Content-Length so Dart HttpClient never falls back to
+          // `Transfer-Encoding: chunked`, which Emby 4.10.x / reverse proxies can reject with 400.
+          r.headers.set(
+            HttpHeaders.contentTypeHeader,
+            'application/json; charset=utf-8',
+          );
+          r.contentLength = bodyBytes.length;
           r.add(bodyBytes);
         }
         final response = await r.close();
@@ -419,10 +503,27 @@ class EmbyLibrary {
           continue;
         }
         if (sc == 401 || sc == 403) {
+          await response.drain<void>();
           throw StateError('Emby 拒绝访问，请检查账号或重新登录');
         }
         if (sc < 200 || sc >= 300) {
-          throw HttpException('Emby HTTP $sc');
+          final errBytes = <int>[];
+          try {
+            await for (final chunk in response) {
+              final remaining = 4096 - errBytes.length;
+              if (remaining <= 0) break;
+              if (chunk.length <= remaining) {
+                errBytes.addAll(chunk);
+              } else {
+                errBytes.addAll(chunk.sublist(0, remaining));
+                break;
+              }
+            }
+          } catch (_) {}
+          final detail = _sanitizeErrorBody(errBytes);
+          throw HttpException(
+            detail.isEmpty ? 'Emby HTTP $sc' : 'Emby HTTP $sc: $detail',
+          );
         }
         final bytes = <int>[];
         await for (final chunk in response) {

@@ -7,6 +7,38 @@ import MarcoIOSCore
 import QuartzCore
 import UIKit
 
+/// Reference-counted screen awake guard controlling `UIApplication.shared.isIdleTimerDisabled`
+/// across Fullscreen Cinema Player, Stage 2 Split Mini-Player, and Live TV playback so the device
+/// never auto-locks during active playback or buffering, and cleanly restores auto-lock when paused/exited.
+@MainActor
+public final class MarcoScreenAwakeGuard {
+    public static let shared = MarcoScreenAwakeGuard()
+
+    private var activeOwners: Set<String> = []
+
+    public var isKeepingScreenAwake: Bool {
+        !activeOwners.isEmpty
+    }
+
+    public func setAwake(_ awake: Bool, owner: String) {
+        if awake {
+            let inserted = activeOwners.insert(owner).inserted
+            if inserted || !UIApplication.shared.isIdleTimerDisabled {
+                UIApplication.shared.isIdleTimerDisabled = true
+            }
+        } else {
+            activeOwners.remove(owner)
+            if activeOwners.isEmpty && UIApplication.shared.isIdleTimerDisabled {
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
+        }
+    }
+
+    public func release(owner: String) {
+        setAwake(false, owner: owner)
+    }
+}
+
 /// Single-instance active playback kernel shared seamlessly across `VideoDetailViewController`
 /// (upper half-screen mini-player) and `CinemaPlayerViewController` (portrait & landscape cinema).
 ///
@@ -40,8 +72,20 @@ public final class MarcoSharedPlaybackSession {
     public var currentPositionMs: Int64 = 0
     public var currentDurationMs: Int64 = 0
     public var currentBufferedMs: Int64 = 0
-    public var isPlaying: Bool = false
-    public var isBuffering: Bool = false
+    public var isPlaying: Bool = false {
+        didSet {
+            if isPlaying != oldValue {
+                syncScreenAwakeState()
+            }
+        }
+    }
+    public var isBuffering: Bool = false {
+        didSet {
+            if isBuffering != oldValue {
+                syncScreenAwakeState()
+            }
+        }
+    }
     public var isMuted: Bool = false
 
     public var currentResolvedPlayback: ResolvedPlayback?
@@ -77,6 +121,19 @@ public final class MarcoSharedPlaybackSession {
     public private(set) weak var currentHostView: UIView?
     private var stageConstraints: [NSLayoutConstraint] = []
     private var isTornDown: Bool = false
+    private let screenAwakeOwnerId = "MarcoSharedPlaybackSession.\(UUID().uuidString)"
+
+    private func syncScreenAwakeState() {
+        let shouldKeepAwake = !isTornDown && (isPlaying || isBuffering)
+        MarcoScreenAwakeGuard.shared.setAwake(shouldKeepAwake, owner: screenAwakeOwnerId)
+    }
+
+    deinit {
+        let ownerId = screenAwakeOwnerId
+        Task { @MainActor in
+            MarcoScreenAwakeGuard.shared.release(owner: ownerId)
+        }
+    }
 
     // MARK: - Init
 
@@ -192,6 +249,9 @@ public final class MarcoSharedPlaybackSession {
             avEngine.attach(to: avLayerView)
         }
         hostView.layoutIfNeeded()
+        if activeEngineMode == .mpv {
+            mpvMetalView.requestRender()
+        }
     }
 
     // MARK: - Emby / Jellyfin Bidirectional Playback Progress Reporting
@@ -334,6 +394,7 @@ public final class MarcoSharedPlaybackSession {
 
         isPlaying = false
         isBuffering = false
+        MarcoScreenAwakeGuard.shared.release(owner: screenAwakeOwnerId)
         isStreamLoaded = false
         loadedStreamKey = ""
         currentResolvedPlayback = nil

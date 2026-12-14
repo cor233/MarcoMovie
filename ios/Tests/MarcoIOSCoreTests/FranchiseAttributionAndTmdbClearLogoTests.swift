@@ -8,8 +8,14 @@ import XCTest
 #if canImport(CoreGraphics)
 import CoreGraphics
 #endif
+#if canImport(CoreText)
+import CoreText
+#endif
 #if canImport(ImageIO)
 import ImageIO
+#endif
+#if canImport(Vision)
+import Vision
 #endif
 
 // MARK: - Isolated Offline Mock URLProtocol
@@ -192,6 +198,84 @@ final class FranchiseAttributionAndTmdbClearLogoTests: XCTestCase {
         XCTAssertTrue(CGImageDestinationFinalize(dest))
         return mutable as Data
     }
+
+    #if canImport(CoreText)
+    private func makeCoreTextWordmarkPng(
+        lines: [String],
+        fontSize: CGFloat = 62.0,
+        yScale: CGFloat = 1.45,
+        width: Int = 520,
+        height: Int = 140
+    ) throws -> Data {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        let ctx = try XCTUnwrap(
+            CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            )
+        )
+        ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
+        let font = CTFontCreateWithName("Helvetica-Bold" as CFString, fontSize, nil)
+        let fgColor = try XCTUnwrap(CGColor(colorSpace: colorSpace, components: [1.0, 1.0, 1.0, 1.0]))
+        let attrs: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(rawValue: kCTFontAttributeName as String): font,
+            NSAttributedString.Key(rawValue: kCTForegroundColorAttributeName as String): fgColor,
+            NSAttributedString.Key(rawValue: kCTStrokeColorAttributeName as String): fgColor,
+            NSAttributedString.Key(rawValue: kCTStrokeWidthAttributeName as String): NSNumber(value: -3.0),
+        ]
+
+        let ctLines = lines.map {
+            CTLineCreateWithAttributedString(NSAttributedString(string: $0, attributes: attrs) as CFAttributedString)
+        }
+        var lineMetrics: [(line: CTLine, width: CGFloat, ascent: CGFloat, descent: CGFloat)] = []
+        for line in ctLines {
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            var leading: CGFloat = 0
+            let w = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+            lineMetrics.append((line, w, ascent, descent))
+        }
+
+        ctx.saveGState()
+        ctx.scaleBy(x: 1.0, y: yScale)
+        ctx.textMatrix = .identity
+        let scaledH = CGFloat(height) / yScale
+        if lineMetrics.count == 1, let single = lineMetrics.first {
+            let drawX = (CGFloat(width) - single.width) * 0.5
+            let drawY = (scaledH - (single.ascent + single.descent)) * 0.5 + single.descent
+            ctx.textPosition = CGPoint(x: drawX, y: drawY)
+            CTLineDraw(single.line, ctx)
+        } else if !lineMetrics.isEmpty {
+            let lineGap: CGFloat = fontSize * 0.25
+            let totalH = lineMetrics.reduce(CGFloat(0)) { $0 + $1.ascent + $1.descent }
+                + lineGap * CGFloat(max(0, lineMetrics.count - 1))
+            var cursorTop = (scaledH + totalH) * 0.5
+            for item in lineMetrics {
+                let baselineY = cursorTop - item.ascent
+                let drawX = (CGFloat(width) - item.width) * 0.5
+                ctx.textPosition = CGPoint(x: drawX, y: baselineY)
+                CTLineDraw(item.line, ctx)
+                cursorTop = baselineY - item.descent - lineGap
+            }
+        }
+        ctx.restoreGState()
+
+        let cg = try XCTUnwrap(ctx.makeImage())
+        let mutable = NSMutableData()
+        let dest = try XCTUnwrap(
+            CGImageDestinationCreateWithData(mutable as CFMutableData, "public.png" as CFString, 1, nil)
+        )
+        CGImageDestinationAddImage(dest, cg, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        return mutable as Data
+    }
+    #endif
     #endif
 
     // MARK: - 1. TMDB ClearLogo Original Primary, 400/404 -> w500 Fallback & Zero Breaker Trip
@@ -199,9 +283,21 @@ final class FranchiseAttributionAndTmdbClearLogoTests: XCTestCase {
     func testTmdbClearLogoPrefersOriginalFallsBackToW500On400And404WithoutTrippingBreaker() async throws {
         XCTAssertEqual(TransparentLogoValidator.validationMaxPixelSize, 1280)
 
-        #if canImport(CoreGraphics) && canImport(ImageIO)
-        let retinaLogoPng = try makeTransparentLogoPng(width: 960, height: 240)
-        let w500LogoPng = try makeTransparentLogoPng(width: 480, height: 120)
+        #if canImport(CoreGraphics) && canImport(CoreText) && canImport(ImageIO) && canImport(Vision)
+        let retinaLogoPng = try makeCoreTextWordmarkPng(
+            lines: ["BLADE RUNNER", "2049"],
+            fontSize: 72.0,
+            yScale: 1.0,
+            width: 800,
+            height: 220
+        )
+        let w500BladeRunnerPng = try makeCoreTextWordmarkPng(
+            lines: ["BLADE RUNNER", "2049"],
+            fontSize: 48.0,
+            yScale: 1.0,
+            width: 520,
+            height: 150
+        )
 
         // 1A. Primary ClearLogo requests /t/p/original/ (NEVER /t/p/w1280/)
         let sawW1280 = FranchiseLockedBox(false)
@@ -240,7 +336,7 @@ final class FranchiseAttributionAndTmdbClearLogoTests: XCTestCase {
             }
             if url.path.hasSuffix("/t/p/w500/br2049_logo.png") {
                 sawW500.withLock { $0 = true }
-                return .data(w500LogoPng, statusCode: 200, contentType: "image/png")
+                return .data(w500BladeRunnerPng, statusCode: 200, contentType: "image/png")
             }
             return .text("Not Found", statusCode: 404)
         }
@@ -258,18 +354,34 @@ final class FranchiseAttributionAndTmdbClearLogoTests: XCTestCase {
         )
         XCTAssertNotNil(resolvedA)
         XCTAssertFalse(sawW1280.withLock { $0 }, "TMDB ClearLogo must NEVER request invalid /t/p/w1280/ bucket")
-        XCTAssertTrue(sawOriginal.withLock { $0 }, "TMDB ClearLogo must request /t/p/original/ first")
-        XCTAssertFalse(sawW500.withLock { $0 })
-        XCTAssertEqual(resolvedA?.sourceUrl, "https://image.tmdb.org/t/p/original/br2049_logo.png")
+        XCTAssertTrue(sawW500.withLock { $0 }, "V21 TMDB ClearLogo must request fast /t/p/w500/ first")
+        XCTAssertFalse(sawOriginal.withLock { $0 }, "When w500 succeeds, slow /t/p/original/ fallback should not be needed")
+        XCTAssertEqual(resolvedA?.sourceUrl, "https://image.tmdb.org/t/p/w500/br2049_logo.png")
         XCTAssertFalse(TmdbNetworkCoordinator.shared.isCircuitOpen(for: .image))
 
-        // 1B. When /t/p/original/ returns HTTP 400, NEVER trip .image breaker & immediately fall back to w500
+        // 1B. When /t/p/w500/ returns HTTP 400/404, NEVER trip .image breaker & immediately fall back to /t/p/original/
         for statusCode in [400, 404] {
             TmdbNetworkCoordinator.shared.resetCircuitBreakers()
-            let sawOrigFail = FranchiseLockedBox(false)
-            let sawFallback500 = FranchiseLockedBox(false)
+            let sawW500Fail = FranchiseLockedBox(false)
+            let sawFallbackOriginal = FranchiseLockedBox(false)
             let movieId = 60200 + statusCode
             let title = statusCode == 400 ? "降临" : "火星救援"
+            let originalTitle = statusCode == 400 ? "Arrival" : "The Martian"
+            let fallbackLogoPng = try makeCoreTextWordmarkPng(
+                lines: statusCode == 400 ? ["ARRIVAL"] : ["THE", "MARTIAN"],
+                fontSize: statusCode == 400 ? 64.0 : 56.0,
+                yScale: 1.0,
+                width: 520,
+                height: statusCode == 400 ? 150 : 180
+            )
+            let preVal = TransparentLogoValidator.validate(imageData: fallbackLogoPng, strict: false)
+            XCTAssertTrue(preVal.isValid, "Fixture geometry invalid for \(originalTitle): \(preVal.reason)")
+            let preOcr = LogoTitleContentVerifier.verify(
+                imageData: fallbackLogoPng,
+                targetTitle: title,
+                originalTitle: originalTitle
+            )
+            XCTAssertTrue(preOcr.accepted, "Fixture OCR mismatch for \(originalTitle): \(preOcr.reason) recognized=\(preOcr.recognizedText)")
 
             FranchiseTmdbMockURLProtocol.setHandler { req in
                 guard let url = req.url else { return .text("Not Found", statusCode: 404) }
@@ -279,7 +391,7 @@ final class FranchiseAttributionAndTmdbClearLogoTests: XCTestCase {
                             "id": movieId,
                             "media_type": "movie",
                             "title": title,
-                            "original_title": title,
+                            "original_title": originalTitle,
                             "original_language": "en",
                             "release_date": "2016-11-11",
                             "popularity": 85.0,
@@ -293,13 +405,13 @@ final class FranchiseAttributionAndTmdbClearLogoTests: XCTestCase {
                         ],
                     ])
                 }
-                if url.path.hasSuffix("/t/p/original/fb_\(statusCode).png") {
-                    sawOrigFail.withLock { $0 = true }
+                if url.path.hasSuffix("/t/p/w500/fb_\(statusCode).png") {
+                    sawW500Fail.withLock { $0 = true }
                     return .text("Client Error \(statusCode)", statusCode: statusCode)
                 }
-                if url.path.hasSuffix("/t/p/w500/fb_\(statusCode).png") {
-                    sawFallback500.withLock { $0 = true }
-                    return .data(w500LogoPng, statusCode: 200, contentType: "image/png")
+                if url.path.hasSuffix("/t/p/original/fb_\(statusCode).png") {
+                    sawFallbackOriginal.withLock { $0 = true }
+                    return .data(fallbackLogoPng, statusCode: 200, contentType: "image/png")
                 }
                 return .text("Not Found", statusCode: 404)
             }
@@ -317,10 +429,10 @@ final class FranchiseAttributionAndTmdbClearLogoTests: XCTestCase {
                 isPrivate: false,
                 session: session
             )
-            XCTAssertNotNil(resolved, "HTTP \(statusCode) on /t/p/original/ must immediately fall back to /t/p/w500/")
-            XCTAssertTrue(sawOrigFail.withLock { $0 })
-            XCTAssertTrue(sawFallback500.withLock { $0 })
-            XCTAssertEqual(resolved?.sourceUrl, "https://image.tmdb.org/t/p/w500/fb_\(statusCode).png")
+            XCTAssertNotNil(resolved, "HTTP \(statusCode) on /t/p/w500/ must immediately fall back to /t/p/original/")
+            XCTAssertTrue(sawW500Fail.withLock { $0 })
+            XCTAssertTrue(sawFallbackOriginal.withLock { $0 })
+            XCTAssertEqual(resolved?.sourceUrl, "https://image.tmdb.org/t/p/original/fb_\(statusCode).png")
             XCTAssertFalse(
                 TmdbNetworkCoordinator.shared.isCircuitOpen(for: .image),
                 "HTTP \(statusCode) must NEVER trip .image circuit breaker"

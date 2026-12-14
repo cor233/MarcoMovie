@@ -1,5 +1,6 @@
 // Copyright (C) 2026 Pilipala. SPDX-License-Identifier: GPL-3.0-only
 
+import CryptoKit
 import Foundation
 
 /// Resolves Netdisk share links across all 11 drives (Quark, UC, AliyunDrive, Baidu, 115,
@@ -8,8 +9,13 @@ import Foundation
 /// playable 4K/1080P media streams backed by `NetdiskRangeProxyServer` or `LocalHeaderProxyServer`
 /// with origin-isolated credentials.
 public final class NetdiskShareResolver: @unchecked Sendable {
+    public static let shared = NetdiskShareResolver()
+
     private let session: URLSession
     private let cloudShareClient: CloudShareClient
+    private let upstreamFlightLock = NSLock()
+    private var inFlightUpstreamResolves: [String: Task<ResolvedPlayback, Error>] = [:]
+    private var inFlightUpstreamTokens: [String: UUID] = [:]
 
     public init(session: URLSession? = nil) {
         if let session = session {
@@ -330,6 +336,18 @@ public final class NetdiskShareResolver: @unchecked Sendable {
         return cloudShareClient.toEpisodes(listing)
     }
 
+    public func resolveSubtitleTrack(
+        rawUrl: String,
+        titleHint: String? = nil,
+        storage: IOSStorageManager?
+    ) async throws -> ExternalSubtitleTrack? {
+        try await cloudShareClient.resolveSubtitleDownload(
+            rawUrl: rawUrl,
+            titleHint: titleHint,
+            storage: storage
+        )
+    }
+
     // MARK: - Main Playback Resolution Entrypoint
 
     public func resolvePlayback(
@@ -373,10 +391,11 @@ public final class NetdiskShareResolver: @unchecked Sendable {
                 }
             }
 
-            let upstream = try await cloudShareClient.resolvePlayback(
+            let upstream = try await resolveUpstreamShareSingleFlight(
+                driveKey: driveKey,
                 rawUrl: trimmed,
                 storage: storage,
-                preferredQuality: qualityPreference
+                qualityPreference: qualityPreference
             )
 
             let strippedExtraKeys: Set<String> = [
@@ -452,6 +471,9 @@ public final class NetdiskShareResolver: @unchecked Sendable {
             if !up.isEmpty { return up }
             return containerHint.trimmingCharacters(in: .whitespacesAndNewlines)
         }()
+        let normalizedEffectiveHint = effectiveContainerHint
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n"))
+            .lowercased()
 
         let inferredMedia = NetdiskRangeProxyServer.inferMediaContentTypeAndExtension(
             contentTypeHint: effectiveContainerHint.isEmpty ? nil : effectiveContainerHint,
@@ -461,8 +483,7 @@ public final class NetdiskShareResolver: @unchecked Sendable {
             originalFileName: effectiveFileName.isEmpty ? nil : effectiveFileName
         )
         let inferredMime = inferredMedia.mimeType
-        let inferredContainer = inferredMedia.fileExtension
-            ?? effectiveContainerHint.trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n")).lowercased()
+        let inferredContainer = inferredMedia.fileExtension ?? normalizedEffectiveHint
 
         let lowerPath = resolvedTarget.streamUrl.path.lowercased()
         let lowerAbs = resolvedTarget.streamUrl.absoluteString.lowercased()
@@ -470,10 +491,12 @@ public final class NetdiskShareResolver: @unchecked Sendable {
         let isHls = lowerPath.hasSuffix(".m3u8")
             || lowerAbs.contains(".m3u8")
             || lowerPath.contains("/m3u8")
+            || lowerQuery.contains("type=m3u8_auto_4k")
             || lowerQuery.contains("type=m3u8")
             || lowerQuery.contains("format=m3u8")
             || lowerQuery.contains("type=hls")
             || lowerQuery.contains("format=hls")
+            || normalizedEffectiveHint == "m3u8"
             || inferredContainer == "m3u8"
 
         if isHls, let headerProxy = headerProxy {
@@ -502,14 +525,21 @@ public final class NetdiskShareResolver: @unchecked Sendable {
                 url: resolvedTarget.streamUrl,
                 policy: resolvedTarget.policy,
                 contentTypeHint: inferredMime,
-                originalFileName: effectiveFileName.isEmpty ? nil : effectiveFileName
+                originalFileName: effectiveFileName.isEmpty ? nil : effectiveFileName,
+                driveKey: driveKey
+            )
+            let effectiveWorkers = NetdiskRangeProxyServer.recommendedMaxWorkers(
+                for: resolvedTarget.streamUrl,
+                policy: resolvedTarget.policy,
+                driveKey: driveKey,
+                configuredWorkers: rangeProxy.workers
             )
             return ResolvedPlayback(
                 originalUrl: resolvedTarget.streamUrl.absoluteString,
                 playableUrl: proxyUrl,
                 headers: [:],
                 isProxied: true,
-                kernelLabel: "\(rangeProxy.workers) 线程分片代理",
+                kernelLabel: "\(effectiveWorkers) 线程分片代理",
                 resolutionBadge: resolvedTarget.badge,
                 rangeProxyResourceId: resourceId,
                 subtitleUrls: resolvedTarget.subtitleUrls,
@@ -552,6 +582,73 @@ public final class NetdiskShareResolver: @unchecked Sendable {
             containerHint: inferredContainer,
             audioCodecHint: resolvedTarget.audioCodecHint
         )
+    }
+
+    // MARK: - Single-Flight Upstream Coalescing
+
+    private func upstreamSingleFlightKey(
+        driveKey: String,
+        rawUrl: String,
+        storage: IOSStorageManager,
+        qualityPreference: String
+    ) -> String {
+        let normalizedShareUrl: String
+        let fid: String
+        if driveKey == "quark", let parsed = QuarkDriveClient.parseShareUrl(rawUrl) {
+            normalizedShareUrl = parsed.normalizedShareUrl
+            fid = parsed.fid
+        } else {
+            let descriptor = Self.parseShareDescriptor(rawUrl)
+            normalizedShareUrl = (try? CloudShareUrlNormalizer.normalizeExtendedCloudShareUrl(rawUrl)) ?? rawUrl
+            fid = descriptor.fid
+        }
+        let qualityKey = qualityPreference.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cred = storage.netdiskCredential(for: driveKey).trimmingCharacters(in: .whitespacesAndNewlines)
+        let credDigest = SHA256.hash(data: Data(cred.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+        return "\(driveKey)|\(normalizedShareUrl)|\(fid)|\(qualityKey)|\(credDigest)"
+    }
+
+    private func resolveUpstreamShareSingleFlight(
+        driveKey: String,
+        rawUrl: String,
+        storage: IOSStorageManager,
+        qualityPreference: String
+    ) async throws -> ResolvedPlayback {
+        let flightKey = upstreamSingleFlightKey(
+            driveKey: driveKey,
+            rawUrl: rawUrl,
+            storage: storage,
+            qualityPreference: qualityPreference
+        )
+
+        upstreamFlightLock.lock()
+        let sharedTask: Task<ResolvedPlayback, Error>
+        if let existing = inFlightUpstreamResolves[flightKey] {
+            sharedTask = existing
+        } else {
+            let flightToken = UUID()
+            let created = Task<ResolvedPlayback, Error> {
+                defer {
+                    self.upstreamFlightLock.lock()
+                    if self.inFlightUpstreamTokens[flightKey] == flightToken {
+                        self.inFlightUpstreamResolves.removeValue(forKey: flightKey)
+                        self.inFlightUpstreamTokens.removeValue(forKey: flightKey)
+                    }
+                    self.upstreamFlightLock.unlock()
+                }
+                return try await self.cloudShareClient.resolvePlayback(
+                    rawUrl: rawUrl,
+                    storage: storage,
+                    preferredQuality: qualityPreference
+                )
+            }
+            inFlightUpstreamResolves[flightKey] = created
+            inFlightUpstreamTokens[flightKey] = flightToken
+            sharedTask = created
+        }
+        upstreamFlightLock.unlock()
+
+        return try await sharedTask.value
     }
 
     // MARK: - Descriptor & Badge Helpers

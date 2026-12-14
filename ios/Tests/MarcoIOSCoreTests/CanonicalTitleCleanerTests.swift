@@ -351,8 +351,16 @@ final class CanonicalTitleCleanerTests: XCTestCase {
             title: "宝珠",
             year: "2026"
         )
-        XCTAssertEqual(keyFromDirty, "title|宝珠|2026")
+        XCTAssertEqual(keyFromDirty, "title|宝珠|2026|mc0")
         XCTAssertEqual(keyFromDirty, keyFromClean)
+
+        let keyMotionComic = StylizedTitleLogoService.normalizedTitleCacheKey(
+            title: "宝珠",
+            year: "2026",
+            wantMotionComic: true
+        )
+        XCTAssertEqual(keyMotionComic, "title|宝珠|2026|mc1")
+        XCTAssertNotEqual(keyFromClean, keyMotionComic)
     }
 
     func testWikimediaCircuitBreakerTripsAfterTwoNetworkFailuresAndResets() async {

@@ -129,7 +129,7 @@ public class LibvpxVideoRenderer extends DecoderVideoRenderer {
 
   @Override
   public final @Capabilities int supportsFormat(Format format) {
-    if (!VpxLibrary.isAvailable() || !MimeTypes.VIDEO_VP9.equalsIgnoreCase(format.sampleMimeType)) {
+    if (!MimeTypes.VIDEO_VP9.equalsIgnoreCase(format.sampleMimeType) || !VpxLibrary.isAvailable()) {
       return RendererCapabilities.create(C.FORMAT_UNSUPPORTED_TYPE);
     }
     boolean drmIsSupported = VpxLibrary.supportsCryptoType(format.cryptoType);
